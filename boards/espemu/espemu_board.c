@@ -1,0 +1,20 @@
+/* Copyright (C) 2026 Midworld Kim
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include "pcsx_board.h"
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_psram.h"
+
+esp_err_t pcsx_board_init(void)
+{
+    if (!esp_psram_is_initialized())
+        return ESP_ERR_INVALID_STATE;
+
+    ESP_LOGI("pcsx", "ESP-EMU: PSRAM %zu MiB, free %zu KiB",
+            esp_psram_get_size() / (1024 * 1024),
+            heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
+    return ESP_OK;
+}

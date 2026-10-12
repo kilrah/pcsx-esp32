@@ -1,0 +1,5 @@
+Repository: https://github.com/notaz/pcsx_rearmed.git
+Branch: master
+Revision: 8b6c163575e6ce9a0537553e0d4ed4225315955e
+Prefix: components/pcsx/core
+Import: git subtree --squash

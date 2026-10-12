@@ -1,0 +1,21 @@
+[submodule "libpicofe"]
+	path = components/pcsx/core/frontend/libpicofe
+	url = https://github.com/notaz/libpicofe.git
+[submodule "warm"]
+	path = components/pcsx/core/frontend/warm
+	url = https://github.com/notaz/warm.git
+[submodule "libchdr"]
+	path = components/pcsx/core/deps/libchdr
+	url = https://github.com/rtissera/libchdr.git
+[submodule "deps/lightrec"]
+	path = components/pcsx/core/deps/lightrec
+	url = https://github.com/pcercuei/lightrec.git
+[submodule "deps/lightning"]
+	path = components/pcsx/core/deps/lightning
+	url = https://github.com/notaz/gnu_lightning.git
+[submodule "deps/libretro-common"]
+	path = components/pcsx/core/deps/libretro-common
+	url = https://github.com/libretro/libretro-common.git
+[submodule "deps/mman"]
+	path = components/pcsx/core/deps/mman
+	url = https://github.com/witwall/mman-win32
