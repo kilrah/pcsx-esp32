@@ -1286,6 +1286,10 @@ static void setupCop(u32 sr)
 
 void intApplyConfig() {
 	int cycle_mult;
+	int interpreter_only = psxCpu == &psxInt;
+#ifdef RV32REC_INTERPRETER
+	interpreter_only |= psxCpu == &psxRec;
+#endif
 
 	assert(psxSPC[16] == psxMFHI  || psxSPC[16] == psxMFHI_stall);
 	assert(psxSPC[18] == psxMFLO  || psxSPC[18] == psxMFLO_stall);
@@ -1358,7 +1362,7 @@ void intApplyConfig() {
 
 	// the dynarec may occasionally call the interpreter, in such a case the
 	// cache won't work (cache only works right if all fetches go through it)
-	if (!Config.icache_emulation || psxCpu != &psxInt) {
+	if (!Config.icache_emulation || !interpreter_only) {
 		psxRegs.ptrs.intFetch = fetchNoCache;
 		memset(&ICache, 0xff, sizeof(ICache));
 	}
@@ -1388,6 +1392,40 @@ void execI(psxRegisters *regs) {
 		loop = regs->dloadReg[0] | regs->dloadReg[1];
 #endif
 	} while (loop);
+}
+
+// one instruction as the configured interpreter runs it, without running
+// further instructions for a pending load; intApplyConfig() sets the
+// opcode tables for the same PreciseExceptions
+void execIOne(psxRegisters *regs) {
+	if (Config.PreciseExceptions)
+		execIbp(regs->ptrs.intFetch, regs->ptrs.memRLUT, regs);
+	else
+		execI_(regs->ptrs.intFetch, regs->ptrs.memRLUT, regs);
+}
+
+// execI() that runs the fetched word without the decode when it is the
+// HLE op code; returns nonzero when it did
+int execIHle(psxRegisters *regs, u32 code) {
+	u32 pc = regs->pc;
+	int hle = 0;
+
+	addCycle(regs);
+	dloadStep(regs);
+	if (!execBreakCheck(regs, pc)) {
+		regs->pc += 4;
+		regs->code = regs->ptrs.intFetch(regs, regs->ptrs.memRLUT, pc);
+		hle = regs->code == code;
+		if (hle)
+			psxHLE(regs, code);
+		else
+			psxBSC[regs->code >> 26](regs, regs->code);
+	}
+#ifdef HANDLE_LOAD_DELAY
+	if (regs->dloadReg[0] | regs->dloadReg[1])
+		execI(regs);
+#endif
+	return hle;
 }
 
 R3000Acpu psxInt = {

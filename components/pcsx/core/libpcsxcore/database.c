@@ -161,7 +161,7 @@ cycle_multiplier_overrides[] =
 	{ 174, { "SLES00477" } },
 	/* Brave Fencer Musashi - cd sectors arrive too fast */
 	{ 170, { "SLUS00726", "SLPS01490" } },
-#if defined(DRC_DISABLE) || defined(LIGHTREC) /* ari64 drc has a hack for this game */
+#if defined(DRC_DISABLE) || defined(LIGHTREC) || defined(RV32REC) /* ari64 drc has a hack for this game */
 	/* Parasite Eve II - internal timer checks */
 	{ 125, { "SLUS01042", "SLUS01055", "SLES02558", "SLES12558" } },
 	{ 125, { "SLES02559", "SLES12559", "SLES02560", "SLES12560" } },
@@ -176,7 +176,7 @@ cycle_multiplier_overrides[] =
 	{ 310, { "SLUS01114", "SLES03286" } },
 	/* Syphon Filter - reportedly hangs under unknown conditions */
 	{ 169, { "SCUS94240" } },
-#ifndef DRC_DISABLE
+#if !defined(DRC_DISABLE) && !defined(RV32REC)
 	/* Psychic Detective - some weird race condition in the game's cdrom code */
 	{ 181, { "SLUS00165", "SLUS00166", "SLUS00167" } },
 	{ 181, { "SLES00070", "SLES10070", "SLES20070" } },

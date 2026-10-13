@@ -1151,6 +1151,8 @@ const char *get_build_info(void)
 #endif
 #if defined(LIGHTREC)
 		"lightrec "
+#elif defined(RV32REC)
+		"rv32rec "
 #elif !defined(DRC_DISABLE)
 		"ari64 "
 #endif
