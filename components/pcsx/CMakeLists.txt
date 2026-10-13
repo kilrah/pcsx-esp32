@@ -46,6 +46,15 @@ set(pcsx_core_sources
     "core/deps/libchdr/deps/miniz-3.1.2/miniz.c"
 )
 
+# The RV32 recompiler takes the place of the ARM recompiler interface.
+if(CONFIG_PCSX_RV32REC)
+    list(REMOVE_ITEM pcsx_core_sources "core/libpcsxcore/new_dynarec/emu_if.c")
+    list(APPEND pcsx_core_sources
+        "rv32rec/rv32rec.c"
+        "rv32rec/rv32rec_gen.c"
+        "rv32rec/rv32rec_esp.c")
+endif()
+
 foreach(required_file
         "core/deps/libretro-common/include/libretro.h"
         "core/deps/libchdr/deps/miniz-3.1.2/miniz.c")
@@ -72,7 +81,7 @@ idf_component_register(
         "core/deps/libchdr/deps/miniz-3.1.2"
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
     LDFRAGMENTS "pcsx_memory.lf"
-    PRIV_REQUIRES vfs
+    PRIV_REQUIRES vfs esp_mm heap esp_timer
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
@@ -80,7 +89,6 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     HAVE_NO_LANGEXTRA
     NO_FRONTEND
     NO_DYLIB
-    DRC_DISABLE
     GPU_UNAI
     GPU_UNAI_NO_OLD
     USE_GPULIB=1
@@ -91,6 +99,14 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     P_HAVE_POSIX_MEMALIGN=0
     DISABLE_MEM_LUTS=0
 )
+if(CONFIG_PCSX_RV32REC)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC)
+    if(CONFIG_PCSX_RV32REC_STATS)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_STATS)
+    endif()
+else()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE DRC_DISABLE)
+endif()
 
 set_source_files_properties("core/deps/libchdr/deps/miniz-3.1.2/miniz.c"
     PROPERTIES COMPILE_DEFINITIONS

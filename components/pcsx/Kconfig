@@ -1,0 +1,19 @@
+menu "PCSX core"
+
+config PCSX_RV32REC
+    bool "RV32 recompiler (in development)"
+    default n
+    depends on !ESP_SYSTEM_MEMPROT
+    help
+        Translates guest RAM code to RV32 code in PSRAM and runs the rest
+        with the interpreter. Needs ESP_SYSTEM_MEMPROT disabled, because
+        generated code runs from data memory.
+
+config PCSX_RV32REC_STATS
+    bool "RV32 recompiler statistics"
+    default n
+    depends on PCSX_RV32REC
+    help
+        Prints block, link and code cache counters every 128 frames.
+
+endmenu

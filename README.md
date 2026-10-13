@@ -7,7 +7,7 @@
     browser viewer.
   - P4 Nano: 320x240 SPI LCD, SD card.
 - Features on the P4 boards:
-  - MIPS interpreter and UNAI renderer.
+  - Optional RV32 dynamic recompiler.
   - HLE BIOS; no BIOS file is needed.
   - Games on the SD card.
   - Status overlay: CPU use, FPS, speed and memory.
@@ -16,11 +16,13 @@
 
 - `components/pcsx/core/`: upstream PCSX ReARMed (subtree); `deps/` holds
   its submodules.
+- `components/pcsx/rv32rec/`: RV32 dynamic recompiler.
 - `main/`: application and libretro frontend.
 - `components/pcsx_platform/`: board interface and profiling.
 - `boards/`: `espemu`, `p4_nano`.
 - `tools/`: host tools, run scripts and tests (`tools/tests/`).
 - `docs/`: [P4 boards](docs/p4-boards.md),
+  [RV32 dynamic recompiler](docs/rv32rec.md),
   [profiling](docs/profiling.md).
 
 ## Build

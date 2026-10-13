@@ -195,7 +195,7 @@ esp_err_t pcsx_frontend_run(const char *path)
     retro_set_input_poll(input_poll);
     retro_set_input_state(input_state);
     retro_get_system_info(&info);
-    ESP_LOGI("pcsx", "%s %s: initializing interpreter core",
+    ESP_LOGI("pcsx", "%s %s: initializing core",
             info.library_name, info.library_version);
 
     retro_init();
