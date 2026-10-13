@@ -1,0 +1,34 @@
+menu "PCSX P4 Nano"
+
+config PCSX_P4_NANO
+    bool
+    default y
+    select PCSX_VIDEO_RGB565
+    select PCSX_PROFILE_NO_DISC
+
+config PCSX_LCD_SPI_MHZ
+    int "LCD SPI clock (MHz)"
+    range 10 80
+    default 80
+    help
+        320x240 ST7789 panel on SPI2: SCLK=20, MOSI=21, CS=5, DC=26,
+        RST=25, BL=32.
+
+config PCSX_LCD_BGR
+    bool "Use BGR color order"
+    default n
+
+config PCSX_LCD_INVERT_COLORS
+    bool "Enable panel color inversion"
+    default y
+
+config PCSX_LCD_ROTATE_180
+    bool "Rotate the LCD by 180 degrees"
+    default y
+
+config PCSX_SD_LDO_CHAN
+    int "On-chip LDO channel for SD power (-1 for none)"
+    range -1 4
+    default 4
+
+endmenu

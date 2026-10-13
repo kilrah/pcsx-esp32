@@ -1,0 +1,14 @@
+# Copyright (C) 2026 Midworld Kim
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[scheme:pcsx_extram_bss]
+entries:
+    bss -> extern_ram
+    common -> extern_ram
+
+[mapping:pcsx_memory_cards]
+archive: libpcsx.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        sio:Mcd1Data (pcsx_extram_bss)
+        sio:Mcd2Data (pcsx_extram_bss)

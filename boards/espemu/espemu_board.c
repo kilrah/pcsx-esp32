@@ -8,6 +8,11 @@
 #include "esp_log.h"
 #include "esp_psram.h"
 
+bool pcsx_board_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch)
+{
+    return false;
+}
+
 esp_err_t pcsx_board_init(void)
 {
     if (!esp_psram_is_initialized())

@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PCSX ESP32</title>
+<style>
+  body { margin: 32px auto; max-width: 960px; padding: 0 20px; background: #15181d; color: #eceff4; font: 16px system-ui; }
+  h1 { font-size: 24px; }
+  /* ReARMed reports a 4:3 display aspect, independent of its frame dimensions. */
+  #screen { display: block; width: min(100%, 640px); height: auto; aspect-ratio: 4/3; background: #000; image-rendering: pixelated; }
+  p { color: #b9c1ce; line-height: 1.6; }
+  a { color: #8dc9ff; }
+  h2 { font-size: 19px; margin-top: 28px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+  .card { background: #222831; border-radius: 8px; padding: 16px; white-space: pre-line; line-height: 1.7; }
+  .card strong { display: block; font-size: 22px; }
+  #timings { width: 100%; height: auto; background: #1b2027; }
+  #legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 7px 10px; text-align: right; border-bottom: 1px solid #343c49; }
+  th:first-child, td:first-child { text-align: left; }
+</style>
+<h1>PCSX ESP32</h1>
+<p id="status">Waiting for ESP-EMU…</p>
+<canvas id="screen" width="320" height="240"></canvas>
+<p>Arrows: D-pad · Enter: Start · Backspace: Select<br>
+Z: Cross · X: Circle · A: Square · S: Triangle · Q/W: L1/R1 · 1/2: L2/R2</p>
+<p>Keep this window focused to control the game. Audio is not connected yet.
+<a href="/frame.png" target="_blank">Screenshot</a></p>
+<section id="profile" hidden>
+<h2>Performance</h2>
+<p id="window"></p>
+<div class="cards">
+  <div class="card"><strong id="guest-fps"></strong><span id="guest-detail"></span></div>
+  <div class="card"><strong id="wall-fps"></strong><span id="wall-detail"></span></div>
+  <div class="card" id="cpu"></div><div class="card" id="memory"></div>
+</div>
+<h2>Time per executed frame</h2>
+<p>Guest milliseconds, averaged over each sample window. Run includes core, copy, scale wait and RPC time.</p>
+<canvas id="timings" width="920" height="210" aria-label="History of guest time per executed frame"></canvas>
+<p id="legend"></p>
+<table><thead><tr><th>Phase</th><th>Sample unit</th><th>Samples</th><th>Mean / sample</th><th>Max / sample</th><th>Mean / frame</th></tr></thead><tbody id="phases"></tbody></table>
+<p>Core remainder = run − measured copy, scale wait and RPC time; includes CPU, GPU and SPU.
+Core parts have one sample per executed frame, including frames with no work in that part.
+Their maxima are per-frame totals.
+RPC time includes the host reply. Wait is the scheduler yield; frame pacing is not implemented.</p>
+<h2>Disc, video and audio</h2>
+<div class="cards"><div class="card" id="disc"></div><div class="card" id="video"></div></div>
+<p>Audio samples are generated but not played. CPU use and timings describe ESP-EMU's guest clock;
+they do not predict physical board performance. <a href="/metrics.csv">Recent samples CSV</a></p>
+</section>
+<script>
+const screen = document.getElementById('screen');
+const ctx = screen.getContext('2d');
+const status = document.getElementById('status');
+const keys = {ArrowUp:4, ArrowDown:5, ArrowLeft:6, ArrowRight:7, Enter:3,
+  Backspace:2, KeyZ:0, KeyX:8, KeyA:1, KeyS:9, KeyQ:10, KeyW:11, Digit1:12, Digit2:13};
+let buttons = 0, sequence = 0, session = 0, profileSequence = -1, image = null, sending = false;
+let frameSize = '';
+const phases = [
+  ['cpu', 'CPU', '#f37878'], ['gte', 'GTE', '#e58fc7'], ['gpu', 'GPU', '#f0a35e'],
+  ['spu', 'SPU', '#b7d65f'], ['mdec', 'MDEC', '#8fb3e5'], ['cd', 'CD', '#d6b25f'],
+  ['vout', 'Video conversion', '#7fd6c4'], ['hw', 'HW registers', '#c9a0ff'],
+  ['rcnt', 'Root counters', '#ff9fb0'], ['wait', 'Wait', '#79aaff'],
+  ['copy', 'Copy', '#eac85d'], ['scale', 'Scale', '#5fc9d6'],
+  ['scale_wait', 'Scale wait', '#9fd65f'],
+  ['video_rpc', 'Video RPC', '#6ed7a1'],
+  ['input_rpc', 'Input RPC', '#c294f3'], ['disc_rpc', 'Disc RPC', '#ffa868'],
+  ['report', 'Report overhead', '#aab3c2']
+];
+const framePhases = new Set(['run', 'core', 'cpu', 'gte', 'gpu', 'spu', 'mdec', 'cd',
+  'vout', 'hw', 'rcnt', 'wait']);
+const text = (id, value) => { document.getElementById(id).textContent = value; };
+const fixed = (v, digits = 2) => v == null ? '—' : v.toFixed(digits);
+const kib = v => `${fixed(v / 1024, 1)} KiB`;
+const mib = v => `${fixed(v / 1048576, 2)} MiB`;
+for (const [, name, color] of phases) {
+  const label = document.createElement('span');
+  label.textContent = name; label.style.color = color;
+  document.getElementById('legend').appendChild(label);
+}
+function showProfile(info) {
+  const p = info.profile;
+  document.getElementById('profile').hidden = !p || !p.sequence;
+  if (!p || !p.sequence) return;
+  text('window', `Last window: ${fixed(p.interval_us / 1e6)} guest s / ${fixed(p.wall_interval_s)} wall s · ` +
+    `${p.frames} executed frames · updated ${fixed(info.profile_age_s, 1)} s ago`);
+  if (p.sequence === profileSequence) return;
+  profileSequence = p.sequence;
+  text('guest-fps', `${fixed(p.guest_fps)} FPS · guest`);
+  text('guest-detail', `${fixed(p.guest_speed, 1)}% speed · ${fixed(p.fps_millihz / 1000, 3)} Hz target\n` +
+    `${p.region ? 'PAL' : 'NTSC'} · MIPS interpreter · GPU UNAI`);
+  text('wall-fps', `${fixed(p.wall_fps)} FPS · wall clock`);
+  text('wall-detail', `${fixed(p.wall_speed, 1)}% speed\n${fixed(p.received_video_fps)} video frames/s received by host`);
+  text('cpu', `CPU0 ${p.cpu0}% · CPU1 ${p.cpu1}%\nMain stack minimum free: ${kib(p.stack_free)}\nTemperature: unavailable in this viewer`);
+  text('memory', `SRAM free / minimum / largest block\n${kib(p.sram_free)} / ${kib(p.sram_min)} / ${kib(p.sram_block)}\n` +
+    `PSRAM free / minimum / total\n${mib(p.psram_free)} / ${mib(p.psram_min)} / ${mib(p.psram_total)}`);
+  text('disc', `Disc reads: ${p.read_calls} · seek/tell calls: ${p.seek_calls}\n${kib(p.read_bytes)} read · ${p.disc_errors} errors\n` +
+    `${fixed(p.disc_rpc.total_us / 1000)} ms in file RPCs\nCounts cover host file operations, including CUE metadata.`);
+  text('video', `${p.width}×${p.height} · XRGB8888 · video output ${p.video_output ? 'on' : 'off'}\n` +
+    `${p.video} new + ${p.duplicates} duplicate frames · ${p.video_rpc.count} sent\n` +
+    `${p.audio_frames} stereo sample frames at ${p.sample_rate} Hz\n${p.total_frames} total executed frames`);
+  const table = document.getElementById('phases');
+  table.replaceChildren();
+  for (const [key, label] of [['run', 'Run (inclusive)'], ['core', 'Core remainder'], ...phases]) {
+    const s = p[key], row = document.createElement('tr');
+    for (const value of [label, framePhases.has(key) ? 'Frame' : 'Call', s.count,
+      `${fixed(s.count ? s.total_us / s.count / 1000 : null)} ms`,
+      `${fixed(s.count ? s.max_us / 1000 : null)} ms`, `${fixed(p.frames ? s.total_us / p.frames / 1000 : null)} ms`]) {
+      const cell = document.createElement('td'); cell.textContent = value; row.appendChild(cell);
+    }
+    table.appendChild(row);
+  }
+  const graph = document.getElementById('timings'), g = graph.getContext('2d');
+  const history = info.history.filter(v => v.frames > 0), n = history.length;
+  const limit = Math.max(1, ...history.flatMap(v => phases.map(([key]) => v[key].total_us / v.frames / 1000))) * 1.1;
+  g.clearRect(0, 0, graph.width, graph.height);
+  g.font = '12px system-ui'; g.fillStyle = '#b9c1ce';
+  g.fillText(`${limit.toFixed(1)} ms`, 8, 17); g.fillText('0', 8, 188);
+  g.strokeStyle = '#39424f'; g.beginPath(); g.moveTo(72, 20); g.lineTo(72, 185); g.lineTo(905, 185); g.stroke();
+  for (const [key, , color] of phases) {
+    g.strokeStyle = color; g.fillStyle = color; g.lineWidth = 2; g.beginPath();
+    history.forEach((v, i) => {
+      const x = 76 + i * 825 / Math.max(1, n - 1), y = 185 - v[key].total_us / v.frames / 1000 / limit * 165;
+      if (i) g.lineTo(x, y); else g.moveTo(x, y);
+      g.fillRect(x - 2, y - 2, 4, 4);
+    });
+    g.stroke();
+  }
+}
+async function sendInput() {
+  if (sending) return;
+  sending = true;
+  try { await fetch('/input', {method:'POST', body:String(buttons)}); }
+  catch (_) {} finally { sending = false; }
+}
+for (const event of ['keydown', 'keyup']) {
+  window.addEventListener(event, e => {
+    if (!(e.code in keys)) return;
+    e.preventDefault();
+    const bit = 1 << keys[e.code];
+    buttons = event === 'keydown' ? buttons | bit : buttons & ~bit;
+    sendInput();
+  });
+}
+window.addEventListener('blur', () => { buttons = 0; sendInput(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { buttons = 0; sendInput(); }
+});
+setInterval(sendInput, 100);
+async function refresh() {
+  try {
+    const info = await (await fetch('/status')).json();
+    if (info.session !== session) {
+      session = info.session; sequence = 0; profileSequence = -1; frameSize = '';
+      ctx.clearRect(0, 0, screen.width, screen.height);
+    }
+    const response = info.frames !== sequence ? await fetch('/frame') : null;
+    if (response && response.status === 200) {
+      const buffer = await response.arrayBuffer();
+      const view = new DataView(buffer);
+      const next = view.getUint32(0, true), width = view.getUint32(4, true), height = view.getUint32(8, true);
+      if (next !== sequence) {
+        sequence = next;
+        frameSize = `${width}×${height} source · 4:3 display · XRGB8888`;
+        if (!image || screen.width !== width || screen.height !== height) {
+          screen.width = width; screen.height = height;
+          image = ctx.createImageData(width, height);
+        }
+        for (let i = 0; i < width * height; i++) {
+          const offset = 12 + i * 4;
+          image.data[i * 4] = view.getUint8(offset + 2);
+          image.data[i * 4 + 1] = view.getUint8(offset + 1);
+          image.data[i * 4 + 2] = view.getUint8(offset);
+          image.data[i * 4 + 3] = 255;
+        }
+        ctx.putImageData(image, 0, 0);
+      }
+    }
+    status.textContent = `${info.game} · ${info.connected ? 'Connected' : 'Disconnected'} · ` +
+      `${frameSize} · ${info.frames} video frames · ${(info.read_bytes / 1048576).toFixed(1)} MiB read`;
+    showProfile(info);
+  } catch (_) { status.textContent = 'Host viewer unavailable'; }
+  setTimeout(refresh, 100);
+}
+refresh();
+</script>
+</html>

@@ -14,4 +14,4 @@ fi
 
 exec esp-emu --chip esp32p4 \
     --firmware "$build_dir/merged-binary.bin" \
-    --psram-size 32M "$@"
+    --psram-size 32M --net user "$@"

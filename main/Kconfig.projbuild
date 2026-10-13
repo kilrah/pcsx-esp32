@@ -1,0 +1,30 @@
+menu "PCSX ESP32"
+
+config PCSX_PROFILE
+    bool
+    default y
+    select FREERTOS_GENERATE_RUN_TIME_STATS
+    select FREERTOS_USE_STATS_FORMATTING_FUNCTIONS
+
+config PCSX_PROFILE_NO_DISC
+    bool
+    help
+        Selected by boards that do not count disc reads.
+
+config PCSX_VIDEO_RGB565
+    bool
+    help
+        Selected by boards that take RGB565 frames.
+
+config PCSX_VIDEO_OUTPUT
+    bool "Output video frames"
+    default y
+    help
+        Disable to measure execution without video copy and output.
+        Software rendering and video callbacks still run.
+
+config PCSX_CORE_CHECK_ONLY
+    bool "Run the core startup check without a host connection"
+    default n
+
+endmenu

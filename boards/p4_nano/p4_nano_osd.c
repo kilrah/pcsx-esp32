@@ -1,0 +1,200 @@
+/* Copyright (C) 2026 Midworld Kim
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include "p4_nano_osd.h"
+#include "pcsx_profile.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "driver/temperature_sensor.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_psram.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#define OSD_WIDTH 320
+#define OSD_CHARS 24
+#define OSD_PERIOD_US 1000000
+
+/* RGB565. Normal values are light gray; warnings and critical values stand
+   out. */
+#define COLOR_LABEL 0x8410
+#define COLOR_GOOD 0xd69a
+#define COLOR_WARN 0xffe0
+#define COLOR_BAD 0xf800
+#define COLOR_SHADOW 0x0000
+/* Halves each RGB565 channel after a right shift. */
+#define DARKEN_MASK 0x7bef
+
+enum box_place
+{
+    BOX_TOP_LEFT,
+    BOX_TOP_RIGHT,
+    BOX_BOTTOM_LEFT,
+    BOX_BOTTOM_RIGHT,
+    BOXES
+};
+
+struct box
+{
+    char text[OSD_CHARS + 1];
+    uint16_t color[OSD_CHARS];
+    int length;
+};
+
+static const char *TAG = "p4_nano_osd";
+static temperature_sensor_handle_t sensor;
+static struct box boxes[BOXES];
+static int64_t start_us;
+static uint32_t start_sent, start_frames;
+static configRUN_TIME_COUNTER_TYPE idle[portNUM_PROCESSORS];
+
+static void append(struct box *box, uint16_t color, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    int added = vsnprintf(box->text + box->length, sizeof(box->text) - box->length,
+            format, args);
+    va_end(args);
+    if (added < 0)
+        return;
+    int end = box->length + added;
+    if (end > OSD_CHARS)
+        end = OSD_CHARS;
+    for (int i = box->length; i < end; i++)
+        box->color[i] = color;
+    box->length = end;
+}
+
+static uint16_t level(unsigned value, unsigned warn, unsigned bad, bool high_is_bad)
+{
+    if (high_is_bad)
+        return value >= bad ? COLOR_BAD : value >= warn ? COLOR_WARN : COLOR_GOOD;
+    return value < bad ? COLOR_BAD : value < warn ? COLOR_WARN : COLOR_GOOD;
+}
+
+static void draw_box(uint16_t *frame, const struct box *box, enum box_place place)
+{
+    int width = box->length * P4_NANO_FONT_WIDTH + 2;
+    int x0 = place == BOX_TOP_LEFT || place == BOX_BOTTOM_LEFT ? 0 : OSD_WIDTH - width;
+    int y0 = place == BOX_TOP_LEFT || place == BOX_TOP_RIGHT ? 0 : P4_NANO_OSD_BOTTOM;
+
+    /* The game shows through at half brightness. */
+    for (int y = 0; y < P4_NANO_OSD_ROWS; y++)
+    {
+        uint16_t *row = frame + (y0 + y) * OSD_WIDTH + x0;
+        for (int x = 0; x < width; x++)
+            row[x] = row[x] >> 1 & DARKEN_MASK;
+    }
+    /* A shadow one pixel down and right; it stays inside the box padding. */
+    for (int pass = 0; pass < 2; pass++)
+        for (int c = 0; c < box->length; c++)
+        {
+            const uint8_t *glyph = p4_nano_font_glyph(box->text[c]);
+            uint16_t color = pass ? box->color[c] : COLOR_SHADOW;
+            uint16_t *cell = frame + (y0 + 1 + !pass) * OSD_WIDTH + x0 + 1 + !pass
+                    + c * P4_NANO_FONT_WIDTH;
+
+            for (int row = 0; row < P4_NANO_FONT_HEIGHT; row++, cell += OSD_WIDTH)
+                for (int column = 0; column < P4_NANO_FONT_WIDTH; column++)
+                    if (glyph[row] >> column & 1)
+                        cell[column] = color;
+        }
+}
+
+void p4_nano_osd_draw(uint16_t *frame)
+{
+    for (int i = 0; i < BOXES; i++)
+        draw_box(frame, &boxes[i], i);
+}
+
+bool p4_nano_osd_update(uint32_t sent)
+{
+    int64_t now = esp_timer_get_time();
+    uint32_t elapsed = now - start_us;
+    unsigned cpu[2] = {0, 0};
+    float celsius = 0;
+
+    if (start_us && elapsed < OSD_PERIOD_US)
+        return false;
+
+    uint32_t frames = pcsx_profile_frame_count();
+    uint32_t rate = pcsx_profile_rate_millihz();
+    unsigned fps = 0, speed = 0;
+    if (start_us && elapsed)
+    {
+        fps = (uint64_t)(sent - start_sent) * 10000000u / elapsed;
+        if (rate)
+            speed = (uint64_t)(frames - start_frames) * 100000000000ull / elapsed / rate;
+    }
+    for (int core = 0; core < portNUM_PROCESSORS && core < 2; core++)
+    {
+        configRUN_TIME_COUNTER_TYPE current = ulTaskGetIdleRunTimeCounterForCore(core);
+        uint32_t idle_us = current - idle[core];
+        idle[core] = current;
+        if (start_us && elapsed && idle_us < elapsed)
+            cpu[core] = 100 - (uint64_t)idle_us * 100 / elapsed;
+    }
+    bool have_celsius = sensor && temperature_sensor_get_celsius(sensor, &celsius) == ESP_OK;
+    size_t ram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024;
+    size_t ram_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024;
+    size_t psram_total = esp_psram_get_size();
+    size_t psram_used = psram_total - heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+
+    start_us = now;
+    start_sent = sent;
+    start_frames = frames;
+    if (fps > 999)
+        fps = 999;
+    if (speed > 999)
+        speed = 999;
+
+    struct box next[BOXES] = {0};
+    /* CPU  99%   1% 40.8C         FPS  8.0 SPD  13%
+       RAM 196K MIN 177K              PS  4.6/32M */
+    append(&next[BOX_TOP_LEFT], COLOR_LABEL, "CPU");
+    append(&next[BOX_TOP_LEFT], level(cpu[0], 80, 95, true), " %3u%%", cpu[0]);
+    append(&next[BOX_TOP_LEFT], level(cpu[1], 80, 95, true), " %3u%%", cpu[1]);
+    if (have_celsius)
+        append(&next[BOX_TOP_LEFT], level((unsigned)celsius, 70, 80, true), " %4.1fC",
+                celsius);
+    else
+        append(&next[BOX_TOP_LEFT], COLOR_LABEL, "   --C");
+    /* Games often draw at half the video rate, so FPS is not colored. */
+    append(&next[BOX_TOP_RIGHT], COLOR_LABEL, "FPS");
+    append(&next[BOX_TOP_RIGHT], COLOR_GOOD, " %2u.%u", fps / 10, fps % 10);
+    append(&next[BOX_TOP_RIGHT], COLOR_LABEL, " SPD");
+    append(&next[BOX_TOP_RIGHT], level(speed, 97, 84, false), " %3u%%", speed);
+    append(&next[BOX_BOTTOM_LEFT], COLOR_LABEL, "RAM");
+    append(&next[BOX_BOTTOM_LEFT], level(ram, 32, 16, false), " %3uK", (unsigned)ram);
+    append(&next[BOX_BOTTOM_LEFT], COLOR_LABEL, " MIN");
+    append(&next[BOX_BOTTOM_LEFT], level(ram_min, 32, 16, false), " %3uK",
+            (unsigned)ram_min);
+    append(&next[BOX_BOTTOM_RIGHT], COLOR_LABEL, "PS");
+    append(&next[BOX_BOTTOM_RIGHT], COLOR_GOOD, " %4.1f/%uM",
+            psram_used / (1024.0 * 1024.0), (unsigned)(psram_total / (1024 * 1024)));
+
+    bool changed = memcmp(next, boxes, sizeof(boxes)) != 0;
+    memcpy(boxes, next, sizeof(boxes));
+    return changed;
+}
+
+void p4_nano_osd_init(void)
+{
+    const temperature_sensor_config_t config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 80);
+
+    if (temperature_sensor_install(&config, &sensor) != ESP_OK ||
+            temperature_sensor_enable(sensor) != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Temperature sensor unavailable");
+        if (sensor)
+            temperature_sensor_uninstall(sensor);
+        sensor = NULL;
+    }
+    p4_nano_osd_update(0);
+}

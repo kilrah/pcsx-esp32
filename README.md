@@ -1,25 +1,91 @@
 # PCSX ESP32
 
-- ESP-IDF v6.1 project for ESP32-P4 with 32 MiB PSRAM.
-- The ESP-EMU firmware initializes PSRAM and prints a startup message.
+- PCSX ReARMed port for ESP32-P4, using ESP-IDF v6.1.
 - Upstream: [notaz/pcsx_rearmed](https://github.com/notaz/pcsx_rearmed).
+- Boards (ESP32-P4 with 32 MiB PSRAM):
+  - ESP-EMU (default build target): disc images from a host mount, video in a
+    browser viewer.
+  - P4 Nano: 320x240 SPI LCD, SD card.
+- Features on the P4 boards:
+  - MIPS interpreter and UNAI renderer.
+  - HLE BIOS; no BIOS file is needed.
+  - Games on the SD card.
+  - Status overlay: CPU use, FPS, speed and memory.
 
 ## Layout
 
-- `main/`: startup code.
-- `boards/espemu/`: ESP-EMU board backend.
-- `tools/`: ESP-EMU run script.
+- `components/pcsx/core/`: upstream PCSX ReARMed (subtree); `deps/` holds
+  its submodules.
+- `main/`: application and libretro frontend.
+- `components/pcsx_platform/`: board interface and profiling.
+- `boards/`: `espemu`, `p4_nano`.
+- `tools/`: host tools, run scripts and tests (`tools/tests/`).
+- `docs/`: [P4 boards](docs/p4-boards.md),
+  [profiling](docs/profiling.md).
 
 ## Build
 
-- Requires ESP-IDF v6.1 and ESP-EMU.
+- Requires ESP-IDF v6.1 and Python 3.9 or later.
+- Initialize the submodules once:
 
 ```sh
-idf.py -B build-espemu build merge-bin
-tools/run-espemu.sh --timeout 30s --exit-on 'PCSX ESP32 scaffold ready'
+git submodule update --init -- \
+  components/pcsx/core/deps/libretro-common \
+  components/pcsx/core/deps/libchdr
 ```
+
+- Choose the board with `PCSX_BOARD`.
+
+| Board | `PCSX_BOARD` | Example |
+| --- | --- | --- |
+| ESP-EMU | `espemu` (default) | `idf.py -B build-espemu build merge-bin` |
+| P4 Nano | `p4_nano` | `idf.py -B build-p4 -D PCSX_BOARD=p4_nano build` |
+
+- Flash with `idf.py -B BUILD_DIR -D PCSX_BOARD=BOARD -p PORT flash`.
+- Board notes: [P4 boards](docs/p4-boards.md).
+
+### ESP-EMU
+
+- Place each CUE and its BIN files together under `roms/`.
+- Start the host service, then the firmware, in two terminals:
+
+```sh
+python3 tools/espemu-host.py "roms/Game Name/Game Name.cue"
+tools/run-espemu.sh
+```
+
+- Open `http://127.0.0.1:8765` for video and keyboard input.
+  - Arrows: D-pad. Enter: Start. Backspace: Select.
+  - Z/X: Cross/Circle. A/S: Square/Triangle. Q/W: L1/R1. 1/2: L2/R2.
+
+### Tests
+
+- Host tests: `python3 -m unittest discover -s tools/tests -v`.
+
+## Build options
+
+- Set in menuconfig (`idf.py -B BUILD_DIR menuconfig`).
+- `-`: not in that build.
+
+| Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano |
+| --- | --- | --- | --- |
+| `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 |
+| `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 |
+| `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on |
+
+## Use on the P4 boards
+
+- SD card (FAT):
+  - Games: `/sdcard/roms/Game Name/Game Name.cue` with its BIN files.
+    By default, the first CUE starts.
+- Console: a serial port at 115200 baud. Common commands:
+  - `status`, `stop`, `resume`, `screenshot`.
+- Host tools in `tools/`: `p4-screenshot.py`.
+  See [P4 boards](docs/p4-boards.md).
 
 ## License
 
 - The original port code is licensed under GPL-3.0-or-later. See
   [COPYING](COPYING).
+- Upstream and bundled files retain their copyright and license notices. See
+  [core COPYING](components/pcsx/core/COPYING).
