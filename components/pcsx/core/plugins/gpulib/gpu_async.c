@@ -17,6 +17,7 @@
 #include "../../include/arm_features.h"
 #include "../../include/compiler_features.h"
 #include "../../frontend/pcsxr-threads.h"
+#include "../../frontend/plugin_lib.h"
 
 //#define agpu_log gpu_log
 #define agpu_log(...)
@@ -26,6 +27,8 @@
 #define AGPU_BUF_MASK   (AGPU_BUF_LEN - 1)
 #define AGPU_AREAS_CNT  8u
 #define AGPU_AREAS_MASK (AGPU_AREAS_CNT - 1)
+// queued flips not yet converted; bounds the display latency
+#define AGPU_FLIPS_MAX  2u
 
 #ifndef min
 #define min(a, b) ((b) < (a) ? (b) : (a))
@@ -37,22 +40,41 @@
 #define FAKECMD_SET_INTERLACE 0xdeu
 #define FAKECMD_DMA_WRITE     0xddu
 #define FAKECMD_BREAK         0xdcu
+#define FAKECMD_FLIP          0xdbu
 
 #if defined(__aarch64__) || defined(HAVE_ARMV7)
 #define BARRIER() __asm__ __volatile__ ("dmb ishst" ::: "memory")
 #elif defined(HAVE_ARMV6)
 #define BARRIER() __asm__ __volatile__ ("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory")
+#elif defined(__riscv)
+// RVWMO: shared positions are read with acquire and written with release
+// WRPOS supplies the release fence.
+#define BARRIER() __asm__ __volatile__ ("" ::: "memory")
+static inline uint32_t rdpos_acquire(const uint32_t *pos)
+{
+  uint32_t v = *(const volatile uint32_t *)pos;
+  __asm__ __volatile__ ("fence r,rw" ::: "memory");
+  return v;
+}
+#define RDPOS(pos_) rdpos_acquire(&(pos_))
+#define WRPOS(pos_, d_) do { \
+  __asm__ __volatile__ ("fence rw,w" ::: "memory"); \
+  *(volatile uint32_t *)&(pos_) = (d_); \
+} while (0)
 #else
 #define BARRIER() __asm__ __volatile__ ("" ::: "memory")
 #endif
+#ifndef RDPOS
 #define RDPOS(pos_) *(volatile uint32_t *)&(pos_)
 #define WRPOS(pos_, d_) *(volatile uint32_t *)&(pos_) = (d_)
+#endif
 
 enum waitmode {
   waitmode_none = 0,
   waitmode_progress,
   waitmode_target,
   waitmode_full,
+  waitmode_flip,
 };
 
 struct pos_drawarea {
@@ -76,6 +98,7 @@ struct psx_gpu_async
   uint32_t ex_regs[8]; // state at render time, native endian
   uint32_t cmd_buffer[AGPU_BUF_LEN];
   uint32_t pos_area;
+  uint32_t flips_added, flips_done; // flips_done is updated under lock
   struct pos_drawarea draw_areas[AGPU_AREAS_CNT];
   struct {
     int src_x, src_y;
@@ -117,12 +140,21 @@ struct cmd_break
   uint32_t u32s[3];
 };
 
+// copied out before use, the queue only keeps 4 byte alignment
+struct cmd_flip
+{
+  uint32_t cmd;
+  void (*flip)(const struct pl_vout_frame *frame);
+  struct pl_vout_frame frame;
+};
+
 static int noinline do_notify_screen_change(struct psx_gpu *gpu,
     const union cmd_screen_change *cmd);
 static int do_set_interlace(struct psx_gpu *gpu,
     const union cmd_set_interlace *cmd);
 static int do_dma_write(struct psx_gpu *gpu,
     const union cmd_dma_write *cmd, uint32_t pos);
+static int do_flip(const void *list);
 
 static void run_thread_nolock(struct psx_gpu_async *agpu)
 {
@@ -485,12 +517,13 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
   {
     int len = RDPOS(agpu->pos_added) - agpu->pos_used;
     int pos = agpu->pos_used & AGPU_BUF_MASK;
-    int done, cycles_dummy = 0, cmd = -1;
+    int done, cycles_dummy = 0, cmd = -1, flipped = 0;
     assert(len >= 0);
     if (len == 0 && !renderer_dirty) {
       switch (agpu->wait_mode) {
         case waitmode_full:
         case waitmode_target:
+        case waitmode_flip:
           agpu->wait_mode = waitmode_none;
           scond_signal(agpu->cond_add);
           break;
@@ -499,7 +532,7 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
         default:
           assert(0);
       }
-      agpu->idle = 1;
+      WRPOS(agpu->idle, 1);
       //agpu_log(&gpu, "%u/%u sleep\n", agpu->pos_used, RDPOS(agpu->pos_added));
       scond_wait(agpu->cond_use, agpu->lock);
       continue;
@@ -539,6 +572,11 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
           renderer_flush_queues();
           renderer_dirty = 0;
           break;
+        case FAKECMD_FLIP:
+          done += do_flip(list);
+          renderer_dirty = 0;
+          flipped = 1;
+          break;
         default:
           assert(0);
           if (!done)
@@ -549,8 +587,15 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
 
     assert(done > 0);
     slock_lock(agpu->lock);
-    agpu->pos_used += done;
+    WRPOS(agpu->pos_used, agpu->pos_used + done);
+    agpu->flips_done += flipped;
     switch (agpu->wait_mode) {
+      case waitmode_flip:
+        if (!flipped)
+          break;
+        agpu->wait_mode = waitmode_none;
+        scond_signal(agpu->cond_add);
+        break;
       case waitmode_target:
         if ((int32_t)(agpu->pos_used - agpu->pos_target) < 0)
           break;
@@ -656,6 +701,42 @@ static int do_dma_write(struct psx_gpu *gpu,
   }
   renderer_update_caches(x, cmd->y, w, cmd->h, 0);
   return done;
+}
+
+// the frame is converted after earlier commands, before later ones
+void gpu_async_flip(struct psx_gpu *gpu,
+    void (*flip)(const struct pl_vout_frame *frame), const struct pl_vout_frame *frame)
+{
+  struct psx_gpu_async *agpu = gpu->async;
+  struct cmd_flip cmd;
+
+  if (!agpu)
+    return;
+  slock_lock(agpu->lock);
+  while (agpu->flips_added - agpu->flips_done >= AGPU_FLIPS_MAX) {
+    run_thread_nolock(agpu);
+    assert(agpu->wait_mode == waitmode_none);
+    agpu->wait_mode = waitmode_flip;
+    scond_wait(agpu->cond_add, agpu->lock);
+  }
+  slock_unlock(agpu->lock);
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.cmd = HTOLE32(FAKECMD_FLIP << 24);
+  cmd.flip = flip;
+  cmd.frame = *frame;
+  do_add_with_wait(agpu, &cmd, sizeof(cmd) / 4);
+  agpu->flips_added++;
+  run_thread(agpu);
+}
+
+static int do_flip(const void *list)
+{
+  struct cmd_flip cmd;
+
+  memcpy(&cmd, list, sizeof(cmd));
+  renderer_flush_queues();
+  cmd.flip(&cmd.frame);
+  return sizeof(cmd) / 4;
 }
 
 static void gpu_async_sync_nocheck(struct psx_gpu *gpu)

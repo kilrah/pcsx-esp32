@@ -1158,10 +1158,11 @@ static void GPUupdateLace(void)
   }
 #endif
 
-  if (gpu_async_enabled(&gpu))
-    delay_vout_update = gpu_async_sync_scanout(&gpu);
-  else
+  // queued flips keep order without waiting for the renderer
+  if (!gpu_async_enabled(&gpu))
     renderer_flush_queues();
+  else if (!vout_flip_is_async(&gpu))
+    delay_vout_update = gpu_async_sync_scanout(&gpu);
 
   if (!delay_vout_update)
     updated = vout_update(&gpu, gpu.screen.src_x, gpu.screen.src_y);

@@ -11,6 +11,7 @@
 
 #include <string.h>
 #include "gpu.h"
+#include "gpu_async.h"
 #include "../../frontend/plugin_lib.h"
 
 static const struct rearmed_cbs *cbs;
@@ -107,10 +108,27 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
   offset = (src_y * 1024 + src_x) * 2;
   offset += src_x2 * bpp / 8;
 
-  cbs->pl_vout_flip(vram, offset, !!(gpu->status & PSX_GPU_STATUS_RGB24),
-      x, y, w, h, gpu->state.dims_changed);
+  if (vout_flip_is_async(gpu)) {
+    struct pl_vout_frame frame = {
+      vram, offset, !!(gpu->status & PSX_GPU_STATUS_RGB24),
+      x, y, w, h, gpu->state.dims_changed,
+      gpu->state.w_out_old, gpu->state.h_out_old, gpu->screen.hres,
+      gpu->state.downscale_enable, *gpu->state.frame_count,
+    };
+    gpu_async_flip(gpu, cbs->pl_vout_flip_async, &frame);
+  }
+  else
+    cbs->pl_vout_flip(vram, offset, !!(gpu->status & PSX_GPU_STATUS_RGB24),
+        x, y, w, h, gpu->state.dims_changed);
   gpu->state.dims_changed = 0;
   return 1;
+}
+
+// the enhancement buffer is not drawn in queue order
+int vout_flip_is_async(struct psx_gpu *gpu)
+{
+  return gpu_async_enabled(gpu) && cbs->pl_vout_flip_async
+    && !gpu->state.enhancement_active;
 }
 
 void vout_blank(struct psx_gpu *gpu)
@@ -123,7 +141,16 @@ void vout_blank(struct psx_gpu *gpu)
     w *= 2;
     h *= 2;
   }
-  cbs->pl_vout_flip(NULL, 0, !!(gpu->status & PSX_GPU_STATUS_RGB24), 0, 0, w, h, 0);
+  if (vout_flip_is_async(gpu)) {
+    struct pl_vout_frame frame = {
+      NULL, 0, !!(gpu->status & PSX_GPU_STATUS_RGB24), 0, 0, w, h, 0,
+      gpu->state.w_out_old, gpu->state.h_out_old, gpu->screen.hres,
+      gpu->state.downscale_enable, *gpu->state.frame_count,
+    };
+    gpu_async_flip(gpu, cbs->pl_vout_flip_async, &frame);
+  }
+  else
+    cbs->pl_vout_flip(NULL, 0, !!(gpu->status & PSX_GPU_STATUS_RGB24), 0, 0, w, h, 0);
 }
 
 long GPUopen(unsigned long *disp, char *cap, char *cfg)

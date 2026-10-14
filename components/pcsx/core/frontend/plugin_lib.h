@@ -47,6 +47,17 @@ void  pl_frame_limit(void);
 void  pl_update_layer_size(int w, int h, int fw, int fh);
 
 // for communication with gpulib
+// a frame for pl_vout_flip_async, as pl_vout_flip arguments
+struct pl_vout_frame {
+	const void *vram;	// NULL blanks
+	int vram_offset, bgr24;
+	int x, y, w, h, dims_changed;
+	int out_w, out_h;	// output mode when requested
+	int mode_w;		// pl_vout_set_mode raw_w
+	int downscale;		// hires modes are drawn without odd lines
+	unsigned int frame;	// gpu_frame_count when requested
+};
+
 struct rearmed_cbs {
 	void  (*pl_get_layer_pos)(int *x, int *y, int *w, int *h);
 	int   (*pl_vout_open)(void);
@@ -115,6 +126,9 @@ struct rearmed_cbs {
 	int screen_centering_y;
 	int screen_centering_h_adj;
 	int show_overscan;
+	// if set, threaded rendering converts frames on its thread, in order
+	// with drawing, instead of pl_vout_flip on the emulation thread
+	void  (*pl_vout_flip_async)(const struct pl_vout_frame *frame);
 };
 
 extern struct rearmed_cbs pl_rearmed_cbs;
