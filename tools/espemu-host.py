@@ -33,8 +33,8 @@ RESPONSE = struct.Struct("<iI")
 FRAME = struct.Struct("<III")
 MAX_FRAME = 1024 * 512 * 4
 PROFILE_PHASES = ("run", "core", "cpu", "gte", "gpu", "spu", "mdec", "cd", "vout", "hw",
-                  "rcnt", "wait", "copy", "scale", "scale_wait", "video_rpc", "input_rpc",
-                  "disc_rpc", "report")
+                  "rcnt", "wait", "gpu_wait", "copy", "scale", "scale_wait",
+                  "scale_submit", "video_rpc", "input_rpc", "disc_rpc", "report")
 PROFILE_FIELDS = ("version", "sequence", "guest_us", "interval_us", "frames", "total_frames",
                   "video", "duplicates", "audio_frames", "read_calls", "read_bytes", "seek_calls",
                   "disc_errors", "width", "height", "fps_millihz", "sample_rate", "region",

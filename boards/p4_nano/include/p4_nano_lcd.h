@@ -7,6 +7,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -16,6 +17,15 @@ bool p4_nano_lcd_framebuffer(unsigned width, unsigned height, void **pixels, siz
 /* Scales an RGB565 frame to the panel and queues it for sending. */
 esp_err_t p4_nano_lcd_present(const void *pixels, unsigned width, unsigned height,
         size_t pitch);
+
+/* Converted frames from CPU1: acquire returns a source buffer index, or -1
+   without output. A frame waiting for the PPA can be dropped for a new one. */
+int p4_nano_lcd_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch);
+/* Queues an acquired buffer for scaling; frame is the request frame. */
+void p4_nano_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
+        uint32_t frame);
+/* The task that sends panel buffers. */
+void *p4_nano_lcd_task(void);
 
 /* Captures a completed panel frame and prints it as base64 RGB565. */
 esp_err_t p4_nano_lcd_screenshot(void);

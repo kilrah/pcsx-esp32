@@ -11,6 +11,9 @@
 #include "esp_clk_tree.h"
 #include "esp_cpu.h"
 #include "plugin_lib.h"
+#include "sdkconfig.h"
+
+#if CONFIG_PCSX_PROFILE_SPLIT
 
 /* Splits core time into units. Plugin calls are hooked through the core's
    function pointers; other units use linker wrapping. Nested calls are
@@ -241,3 +244,17 @@ void pcsx_core_time_frame(uint32_t core_us)
     }
     pcsx_profile_record(PCSX_PROFILE_CPU, used < core_us ? core_us - used : 0);
 }
+
+#else
+
+void pcsx_core_time_hook(void)
+{
+}
+
+/* Without unit timing, all core time is CPU time. */
+void pcsx_core_time_frame(uint32_t core_us)
+{
+    pcsx_profile_record(PCSX_PROFILE_CPU, core_us);
+}
+
+#endif

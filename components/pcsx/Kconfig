@@ -9,6 +9,23 @@ config PCSX_RV32REC
         with the interpreter. Needs ESP_SYSTEM_MEMPROT disabled, because
         generated code runs from data memory.
 
+config PCSX_GPU_THREAD
+    bool "Render GPU commands on CPU1"
+    default n
+    depends on !FREERTOS_UNICORE
+    help
+        Runs the GPU renderer in a thread pinned to CPU1. The emulator
+        queues drawing commands and waits where it needs their results.
+
+config PCSX_GPU_THREAD_VOUT
+    bool "Convert frames on the GPU thread"
+    default n
+    depends on PCSX_GPU_THREAD
+    help
+        Queues display updates with the drawing commands. The GPU thread
+        converts each frame, so the emulator does not wait for drawing
+        before an update. CPU1 then does the conversion as well.
+
 config PCSX_RV32REC_STATS
     bool "RV32 recompiler statistics"
     default n

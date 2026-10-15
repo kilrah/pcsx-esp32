@@ -5,6 +5,7 @@ config PCSX_P4_NANO
     default y
     select PCSX_VIDEO_RGB565
     select PCSX_PROFILE_NO_DISC
+    select PCSX_PROFILE_NO_JSON
 
 config PCSX_LCD_SPI_MHZ
     int "LCD SPI clock (MHz)"
@@ -25,6 +26,28 @@ config PCSX_LCD_INVERT_COLORS
 config PCSX_LCD_ROTATE_180
     bool "Rotate the LCD by 180 degrees"
     default y
+
+config PCSX_P4_GAME_DIR
+    string "Game folder in /sdcard/roms"
+    default ""
+    help
+        Loads the first CUE file in this folder. When empty, loads the
+        first CUE file by path in /sdcard/roms and its folders.
+
+config PCSX_P4_OSD
+    bool "Draw the status overlay"
+    default y
+    help
+        Disable to measure output without the overlay.
+
+config PCSX_P4_OUTPUT_NO_DROP
+    bool "Keep every frame converted on CPU1"
+    depends on PCSX_GPU_THREAD_VOUT
+    default n
+    help
+        For checking output. Conversion waits for a free source buffer and
+        a frame waits for the panel to take the previous one, so emulation
+        slows to the panel rate.
 
 config PCSX_SD_LDO_CHAN
     int "On-chip LDO channel for SD power (-1 for none)"

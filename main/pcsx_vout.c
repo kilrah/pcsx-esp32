@@ -1,0 +1,200 @@
+/* Copyright (C) 2026 Midworld Kim
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+/* Frames converted on the GPU thread, in order with its drawing. The frame
+   buffer of the frontend task is not used then. */
+
+#include "pcsx_vout.h"
+#include "pcsx_board.h"
+#include "pcsx_profile.h"
+#include "sdkconfig.h"
+
+#include <stdint.h>
+#include <string.h>
+
+#include "cspace.h"
+#include "esp_cpu.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "plugin_lib.h"
+
+/* Layouts kept for this many board buffers; others are cleared each time. */
+#define LAYOUTS 4
+
+struct layout
+{
+    int x, y, w, h, out_w, out_h;
+};
+
+static bool enabled;
+static uint32_t converted, seen;
+static unsigned last_width, last_height;
+#if CONFIG_PCSX_GPU_THREAD_VOUT && CONFIG_PCSX_VIDEO_RGB565 && CONFIG_PCSX_VIDEO_OUTPUT
+/* Area last drawn into each buffer; borders stay black until it changes. */
+static struct layout drawn[LAYOUTS];
+
+/* Run time of the idle and board tasks on this core. Their counters are
+   current while this task runs; interrupts are not separated. */
+static uint32_t other_time(void)
+{
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS && CONFIG_FREERTOS_USE_TRACE_FACILITY
+    TaskHandle_t task = pcsx_board_frame_task();
+    uint32_t time = ulTaskGetIdleRunTimeCounterForCore(esp_cpu_get_core_id());
+
+    if (task)
+    {
+        TaskStatus_t status;
+        vTaskGetInfo(task, &status, pdFALSE, eReady);
+        time += status.ulRunTimeCounter;
+    }
+    return time;
+#else
+    return 0;
+#endif
+}
+
+/* Output size of the libretro frontend with scale_hires; the panel shows
+   320x240 at most. */
+static void output_size(const struct pl_vout_frame *frame, int *width, int *height)
+{
+    *width = frame->out_w;
+    *height = frame->out_h;
+    if (frame->downscale)
+    {
+        if (frame->mode_w >= 512 - 4 && *width > 320)
+            *width = 320;
+        if (*height > 256)
+            *height /= 2;
+    }
+}
+
+/* Mirrors the RGB565 path of the libretro frontend. */
+static void convert(uint8_t *dest, size_t pitch, const struct pl_vout_frame *frame,
+        int out_w, int out_h)
+{
+    void (*blit)(void *dst, const void *src, int pixels) =
+            frame->bgr24 ? bgr888_to_rgb565 : bgr555_to_rgb565;
+    const uint8_t *vram = frame->vram;
+    int bytes = frame->bgr24 ? 3 : 2;
+    int offset = frame->vram_offset, stride = 2048, h = frame->h;
+    int w = frame->w < out_w ? frame->w : out_w;
+
+    if (out_w == 320 && frame->mode_w >= 640 - 4)
+        blit = frame->bgr24 ? bgr888_to_rgb565_640_to_320 : bgr555_to_rgb565_640_to_320;
+    else if (out_w == 320 && frame->mode_w >= 512 - 4)
+        blit = frame->bgr24 ? bgr888_to_rgb565_512_to_320 : bgr555_to_rgb565_512_to_320;
+    /* Interlaced or downscaled frames read every other line. */
+    if (h >= out_h * 3 / 2)
+    {
+        stride = 4096;
+        h /= 2;
+    }
+    if (h > out_h)
+        h = out_h;
+    dest += frame->x * 2 + frame->y * pitch;
+    for (int i = 0; i < h; i++, dest += pitch)
+    {
+        blit(dest, vram + offset, w);
+        offset = (offset + stride) & 0xfffff;
+    }
+
+    /* Lines that wrap at the right edge of VRAM. */
+    int wrapped = (offset & 2047) + frame->w * bytes - 2048;
+    if (wrapped > 0)
+    {
+        w = wrapped / bytes;
+        offset = (offset - h * stride) & 0xff800;
+        dest -= pitch * h;
+        dest += (frame->w - w) * 2;
+        for (int i = 0; i < h; i++, dest += pitch)
+        {
+            blit(dest, vram + offset, w);
+            offset = (offset + stride) & 0xfffff;
+        }
+    }
+}
+
+static void flip(const struct pl_vout_frame *frame)
+{
+    int64_t start = esp_timer_get_time();
+    int out_w, out_h;
+    void *pixels;
+    size_t pitch;
+
+    output_size(frame, &out_w, &out_h);
+    const struct layout layout = {frame->x, frame->y, frame->w, frame->h, out_w, out_h};
+    pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT_AGE, pcsx_profile_output_age(frame->frame));
+    int index = pcsx_board_frame_acquire(out_w, out_h, &pixels, &pitch);
+    if (index < 0)
+        return;
+    pcsx_profile_output(PCSX_PROFILE_OUT_WAIT, esp_timer_get_time() - start);
+    /* dims_changed is set whenever the game writes the display range, often
+       every frame; the layout of each buffer shows real changes. */
+    if (!frame->vram || index >= LAYOUTS || memcmp(&drawn[index], &layout, sizeof(layout)) != 0)
+    {
+        int64_t clear = esp_timer_get_time();
+        memset(pixels, 0, pitch * out_h);
+        if (index < LAYOUTS)
+            drawn[index] = layout;
+        pcsx_profile_output(PCSX_PROFILE_OUT_CLEAR, esp_timer_get_time() - clear);
+    }
+    if (frame->vram)
+    {
+        uint32_t others = other_time();
+        int64_t blit = esp_timer_get_time();
+        convert(pixels, pitch, frame, out_w, out_h);
+        uint32_t elapsed = esp_timer_get_time() - blit;
+        others = other_time() - others;
+        pcsx_profile_output(PCSX_PROFILE_OUT_BLIT, elapsed);
+        pcsx_profile_output(PCSX_PROFILE_OUT_BLIT_RUN, elapsed > others ? elapsed - others : 0);
+    }
+    else if (index < LAYOUTS)
+        memset(&drawn[index], 0xff, sizeof(drawn[index]));
+
+    unsigned width = __atomic_load_n(&last_width, __ATOMIC_RELAXED);
+    unsigned height = __atomic_load_n(&last_height, __ATOMIC_RELAXED);
+    if (width != (unsigned)out_w || height != (unsigned)out_h)
+    {
+        if (pcsx_profile_quiet())
+            pcsx_profile_skip_log();
+        else
+            ESP_LOGI("pcsx", "Video: %dx%d RGB565 on the GPU thread", out_w, out_h);
+        __atomic_store_n(&last_width, out_w, __ATOMIC_RELAXED);
+        __atomic_store_n(&last_height, out_h, __ATOMIC_RELAXED);
+    }
+    pcsx_board_frame_submit(index, out_w, out_h, pitch, frame->frame);
+    __atomic_fetch_add(&converted, 1, __ATOMIC_RELAXED);
+    pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT, esp_timer_get_time() - start);
+}
+
+#endif
+
+void pcsx_vout_init(void)
+{
+#if CONFIG_PCSX_GPU_THREAD_VOUT && CONFIG_PCSX_VIDEO_RGB565 && CONFIG_PCSX_VIDEO_OUTPUT
+    /* Crosshairs are not drawn; the frontend keeps them disabled. */
+    enabled = pcsx_board_frame_output();
+    pl_rearmed_cbs.pl_vout_flip_async = enabled ? flip : NULL;
+#endif
+}
+
+bool pcsx_vout_async(void)
+{
+    return enabled;
+}
+
+bool pcsx_vout_frames(unsigned *width, unsigned *height)
+{
+    uint32_t count = __atomic_load_n(&converted, __ATOMIC_RELAXED);
+    bool fresh = count != seen;
+
+    seen = count;
+    if (enabled)
+        pcsx_profile_output_clock(*pl_rearmed_cbs.gpu_frame_count);
+    *width = __atomic_load_n(&last_width, __ATOMIC_RELAXED);
+    *height = __atomic_load_n(&last_height, __ATOMIC_RELAXED);
+    return fresh;
+}

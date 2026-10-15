@@ -62,6 +62,7 @@ static struct {
 	u32 link_free, link_used;
 	struct rv32rec_env env;
 	int enabled, failed;
+	u32 full_flushes;	/* flushes because the code cache was full */
 	u32 block_count, guest_words, covered_words;	/* since the last flush */
 #ifdef RV32REC_STATS
 	struct {
@@ -436,6 +437,7 @@ static u8 *compile(u32 pc, u32 word)
 	if (rec.code_end - rec.code_ptr < 4 * RV32REC_INSN_ROOM) {
 		SysPrintf("RV32 recompiler: code cache full, flushing\n");
 		flush_all();
+		rec.full_flushes++;
 	}
 	if (count > RV32REC_BLOCK_INSNS)
 		count = RV32REC_BLOCK_INSNS;
@@ -710,6 +712,13 @@ static void jit_free(void)
 
 #endif
 
+void rv32rec_code_usage(uint32_t *used, uint32_t *size, uint32_t *flushes)
+{
+	*used = rec.enabled ? rec.code_ptr - rec.code_start : 0;
+	*size = rec.enabled ? rec.code_end - rec.code_start : 0;
+	*flushes = rec.full_flushes;
+}
+
 static void env_setup(void)
 {
 	rec.env.exec_one = (uintptr_t)exec_one;
@@ -748,6 +757,7 @@ static void stats_frame(void)
 {
 	if (++rec.stats.frames < 128)
 		return;
+#ifndef RV32REC_STATS_QUIET
 	SysPrintf("RV32 recompiler: %u frames: %u enters, %u compiles, %u exits, "
 		"%u links, %u unlinks, %u full, %u publishes %lld us, %u pages, "
 		"%u flushes, code %u KiB, %u blocks, %u guest words, %u covered words, "
@@ -769,6 +779,7 @@ static void stats_frame(void)
 		rec.stats.reason[RV32REC_X_END], rec.stats.reason[RV32REC_X_PC],
 		rec.stats.reason[RV32REC_X_STOP], rec.stats.reason[RV32REC_X_DIRTY],
 		rec.stats.reason[RV32REC_X_EXC]);
+#endif
 	memset(&rec.stats, 0, sizeof(rec.stats));
 }
 #endif

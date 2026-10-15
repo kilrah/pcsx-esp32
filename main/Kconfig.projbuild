@@ -11,6 +11,27 @@ config PCSX_PROFILE_NO_DISC
     help
         Selected by boards that do not count disc reads.
 
+config PCSX_PROFILE_NO_JSON
+    bool
+    help
+        Selected by boards that drop profile reports.
+
+config PCSX_PROFILE_SPLIT
+    bool "Time core units"
+    default y
+    help
+        Times plugin calls, hardware registers and other core units for
+        SPLIT reports. Disable to measure without these timing wrappers;
+        SPLIT then counts all core time as CPU.
+
+config PCSX_PROFILE_FRAMES
+    string "Frame ranges to measure"
+    default ""
+    help
+        Comma-separated frame ranges, such as "1000-2000,3000-4200". When
+        set, periodic reports stop. After the last range, the results are
+        printed and the game stops.
+
 config PCSX_VIDEO_RGB565
     bool
     help

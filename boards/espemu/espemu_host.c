@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -278,4 +279,29 @@ int pcsx_board_input(void)
 esp_err_t pcsx_board_profile(const char *json, size_t size)
 {
     return request(HOST_PROFILE, 0, 0, 0, json, size, NULL, 0) < 0 ? ESP_FAIL : ESP_OK;
+}
+
+bool pcsx_board_frame_output(void)
+{
+    return false;
+}
+
+int pcsx_board_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch)
+{
+    return -1;
+}
+
+void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
+        uint32_t frame)
+{
+}
+
+void *pcsx_board_frame_task(void)
+{
+    return NULL;
+}
+
+void pcsx_board_drain_output(void)
+{
+    fflush(stdout);
 }

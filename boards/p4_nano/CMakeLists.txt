@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 idf_component_register(
-    SRCS "p4_nano_board.c" "p4_nano_font.c" "p4_nano_lcd.c" "p4_nano_osd.c"
+    SRCS "p4_nano_board.c" "p4_nano_console.c" "p4_nano_font.c" "p4_nano_frames.c" "p4_nano_lcd.c" "p4_nano_osd.c"
     PRIV_INCLUDE_DIRS "include"
     REQUIRED_IDF_TARGETS esp32p4
     REQUIRES pcsx_platform

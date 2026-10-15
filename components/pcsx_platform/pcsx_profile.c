@@ -3,9 +3,12 @@
  */
 
 #include "pcsx_profile.h"
+#include "pcsx_control.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_heap_caps.h"
@@ -26,16 +29,82 @@ struct phase
     uint32_t count, max_us;
 };
 
-static struct
+/* Frontend GPU waits by call site. */
+#define WAIT_SITES 8
+struct wait_site
+{
+    const void *caller;
+    bool cond;
+    uint32_t count;
+    uint64_t total_us;
+};
+
+struct window
 {
     struct phase phase[PCSX_PROFILE_PHASES];
     uint32_t frames, video, duplicates, audio_frames;
     uint32_t read_calls, read_bytes, seek_calls, disc_errors;
-} window;
+    struct wait_site sites[WAIT_SITES];
+    uint32_t other_site_us;
+};
+
+static struct window window;
+static uint32_t code_used, code_size, code_flushes;
 static uint32_t total_frames, sequence, width, height, fps_millihz, sample_rate, region;
 static int64_t start_us;
 static pcsx_profile_sink report_sink;
+static pcsx_profile_drain drain_output;
 static configRUN_TIME_COUNTER_TYPE idle[portNUM_PROCESSORS];
+/* Reports always show two cores; a missing core reads 0. */
+#define CPUS 2
+
+/* Run time of the busiest tasks in a range. */
+#define TASKS 32
+#define RANGE_TASKS 10
+struct task_time
+{
+    char name[configMAX_TASK_NAME_LEN];
+    uint32_t us;
+};
+static TaskStatus_t task_start[TASKS];
+static UBaseType_t task_start_count;
+
+/* Output events from any task; 32-bit totals cover ranges up to 71 minutes. */
+struct output_stat
+{
+    uint32_t count, total, max;
+};
+static struct output_stat outputs[PCSX_PROFILE_OUTPUTS];
+/* Keeps each event and range snapshot whole; events come from interrupts too. */
+static portMUX_TYPE output_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t output_clock;
+
+/* Frame ranges from CONFIG_PCSX_PROFILE_FRAMES; see measure_frame(). */
+#define RANGES 8
+static struct range
+{
+    uint32_t start, end, elapsed;
+    unsigned cpu[CPUS];
+    bool interrupted, too_long;
+    unsigned disturbed, skipped_logs;
+    uint32_t watchdogs;
+    struct window window;
+    /* Sum over all tasks; counters of running tasks lag at both edges. */
+    uint64_t task_total_us;
+    unsigned task_count;
+    bool tasks_unavailable, tasks_changed;
+    struct task_time tasks[RANGE_TASKS];
+    /* Totals at the start, then the range values. */
+    struct output_stat outputs[PCSX_PROFILE_OUTPUTS];
+} ranges[RANGES];
+static unsigned range_count, range_next;
+/* Orders marks from other tasks with the end of a range. */
+static portMUX_TYPE range_lock = portMUX_INITIALIZER_UNLOCKED;
+static unsigned active_range = RANGES;
+/* Log and screenshot writers, including those waiting for the console. */
+static unsigned output_active[2], output_started[2];
+/* Dump completion is not reported; later ranges stay disturbed until reboot. */
+static uint32_t watchdogs;
 
 void pcsx_profile_record(enum pcsx_profile_phase phase, uint32_t duration_us)
 {
@@ -46,10 +115,80 @@ void pcsx_profile_record(enum pcsx_profile_phase phase, uint32_t duration_us)
         p->max_us = duration_us;
 }
 
+void pcsx_profile_output(enum pcsx_profile_output event, uint32_t value)
+{
+    struct output_stat *stat = &outputs[event];
+
+    portENTER_CRITICAL_SAFE(&output_lock);
+    stat->count++;
+    stat->total += value;
+    if (value > stat->max)
+        stat->max = value;
+    portEXIT_CRITICAL_SAFE(&output_lock);
+}
+
+void pcsx_profile_output_clock(uint32_t frame)
+{
+    __atomic_store_n(&output_clock, frame, __ATOMIC_RELAXED);
+}
+
+uint32_t pcsx_profile_output_age(uint32_t frame)
+{
+    /* A request is made at the end of a frontend frame, before the clock of
+       that frame is set. */
+    int32_t age = __atomic_load_n(&output_clock, __ATOMIC_RELAXED) - frame;
+    return age > 0 ? age : 0;
+}
+
+static void sample_outputs(struct output_stat *saved)
+{
+    portENTER_CRITICAL_SAFE(&output_lock);
+    for (unsigned i = 0; i < PCSX_PROFILE_OUTPUTS; i++)
+    {
+        saved[i] = outputs[i];
+        saved[i].max = 0;
+        outputs[i].max = 0;
+    }
+    portEXIT_CRITICAL_SAFE(&output_lock);
+}
+
+static void end_outputs(struct output_stat *range)
+{
+    portENTER_CRITICAL_SAFE(&output_lock);
+    for (unsigned i = 0; i < PCSX_PROFILE_OUTPUTS; i++)
+    {
+        range[i].count = outputs[i].count - range[i].count;
+        range[i].total = outputs[i].total - range[i].total;
+        range[i].max = outputs[i].max;
+    }
+    portEXIT_CRITICAL_SAFE(&output_lock);
+}
+
+void pcsx_profile_gpu_wait(const void *caller, bool cond, uint32_t duration_us)
+{
+    for (unsigned i = 0; i < WAIT_SITES; i++)
+    {
+        struct wait_site *site = &window.sites[i];
+        if (!site->caller)
+        {
+            site->caller = caller;
+            site->cond = cond;
+        }
+        if (site->caller == caller && site->cond == cond)
+        {
+            site->count++;
+            site->total_us += duration_us;
+            return;
+        }
+    }
+    window.other_site_us += duration_us;
+}
+
 uint64_t pcsx_profile_io_time(void)
 {
     return window.phase[PCSX_PROFILE_COPY].total_us
          + window.phase[PCSX_PROFILE_SCALE_WAIT].total_us
+         + window.phase[PCSX_PROFILE_SCALE_SUBMIT].total_us
          + window.phase[PCSX_PROFILE_VIDEO_RPC].total_us
          + window.phase[PCSX_PROFILE_INPUT_RPC].total_us
          + window.phase[PCSX_PROFILE_DISC_RPC].total_us;
@@ -93,27 +232,94 @@ void pcsx_profile_av(double fps, double rate, unsigned video_region)
     region = video_region;
 }
 
-static esp_err_t report(int64_t now)
+/* Use of each core since the last sample, in percent. */
+static void sample_cpu(uint32_t elapsed, unsigned cpu[CPUS])
 {
-    static const char *names[] = {
-        "run", "core", "cpu", "gte", "gpu", "spu", "mdec", "cd", "vout", "hw",
-        "rcnt", "wait", "copy",
-        "scale", "scale_wait", "video_rpc", "input_rpc", "disc_rpc", "report"
-    };
-    char json[3072];
-    uint32_t elapsed = now - start_us;
-    unsigned cpu[2] = {0, 0};
-
+    memset(cpu, 0, CPUS * sizeof(*cpu));
     for (unsigned core = 0; core < portNUM_PROCESSORS; core++)
     {
         configRUN_TIME_COUNTER_TYPE current = ulTaskGetIdleRunTimeCounterForCore(core);
         uint32_t idle_us = current - idle[core];
         idle[core] = current;
-        if (elapsed && idle_us < elapsed)
-            cpu[core] = 100 - (uint64_t)idle_us * 100 / elapsed;
+        cpu[core] = elapsed && idle_us < elapsed ? 100 - (uint64_t)idle_us * 100 / elapsed : 0;
     }
+}
 
-    int length = snprintf(json, sizeof(json),
+static void log_window(const char *tag, const struct window *w, uint32_t elapsed,
+        const unsigned cpu[CPUS])
+{
+    char disc[16] = "N/A";
+#if !CONFIG_PCSX_PROFILE_NO_DISC
+    snprintf(disc, sizeof(disc), "%"PRIu32"B", w->read_bytes);
+#endif
+    const struct phase *copy = &w->phase[PCSX_PROFILE_COPY];
+    const struct phase *scale = &w->phase[PCSX_PROFILE_SCALE];
+    const struct phase *scale_wait = &w->phase[PCSX_PROFILE_SCALE_WAIT];
+    const struct phase *submit = &w->phase[PCSX_PROFILE_SCALE_SUBMIT];
+    const struct phase *reporting = &w->phase[PCSX_PROFILE_REPORT];
+    if (elapsed)
+        ESP_LOGI("pcsx_profile", "%sSTAT frame_ms=%.3f guest_fps=%.2f speed=%.1f%% "
+                "cpu0=%u%% cpu1=%u%% "
+                "frames=%"PRIu32" video=%"PRIu32" dupe=%"PRIu32" cd=%s "
+                "copy=%"PRIu64"/%"PRIu32"us scale=%"PRIu64"/%"PRIu32"us "
+                "scale_wait=%"PRIu64"/%"PRIu32"us scale_submit=%"PRIu64"/%"PRIu32"us "
+                "report=%"PRIu64"/%"PRIu32"us", tag,
+                w->frames ? elapsed / 1000.0 / w->frames : 0.0,
+                w->frames * 1000000.0 / elapsed,
+                w->frames * 100000000000.0 / elapsed / fps_millihz,
+                cpu[0], cpu[1], w->frames, w->video, w->duplicates, disc,
+                copy->count ? copy->total_us / copy->count : 0, copy->max_us,
+                scale->count ? scale->total_us / scale->count : 0, scale->max_us,
+                scale_wait->count ? scale_wait->total_us / scale_wait->count : 0,
+                scale_wait->max_us, submit->count ? submit->total_us / submit->count : 0,
+                submit->max_us, reporting->count ? reporting->total_us / reporting->count : 0,
+                reporting->max_us);
+    if (w->frames)
+    {
+        /* Milliseconds per executed frame. */
+        double ms[PCSX_PROFILE_PHASES];
+        for (unsigned i = 0; i < PCSX_PROFILE_PHASES; i++)
+            ms[i] = w->phase[i].total_us / 1000.0 / w->frames;
+        ESP_LOGI("pcsx_profile", "%sSPLIT run=%.2f core=%.2f cpu=%.2f gte=%.2f gpu=%.2f "
+                "spu=%.2f mdec=%.2f cd=%.2f vout=%.2f hw=%.2f rcnt=%.2f io=%.2f "
+                "wait=%.2f gpu_wait=%.2f scale_wait=%.2f report=%.2f ms/frame", tag,
+                ms[PCSX_PROFILE_RUN], ms[PCSX_PROFILE_CORE], ms[PCSX_PROFILE_CPU],
+                ms[PCSX_PROFILE_GTE], ms[PCSX_PROFILE_GPU], ms[PCSX_PROFILE_SPU],
+                ms[PCSX_PROFILE_MDEC], ms[PCSX_PROFILE_CD], ms[PCSX_PROFILE_VOUT],
+                ms[PCSX_PROFILE_HW], ms[PCSX_PROFILE_RCNT],
+                ms[PCSX_PROFILE_RUN] - ms[PCSX_PROFILE_CORE], ms[PCSX_PROFILE_WAIT],
+                ms[PCSX_PROFILE_GPU_WAIT], ms[PCSX_PROFILE_SCALE_WAIT],
+                ms[PCSX_PROFILE_REPORT]);
+    }
+    if (w->frames && w->sites[0].caller)
+    {
+        char text[400];
+        int length = 0;
+        for (unsigned i = 0; i < WAIT_SITES && w->sites[i].caller; i++)
+        {
+            const struct wait_site *site = &w->sites[i];
+            int added = snprintf(text + length, sizeof(text) - length,
+                    " %p/%s=%.2f/%"PRIu32, site->caller, site->cond ? "cond" : "lock",
+                    site->total_us / 1000.0 / w->frames, site->count);
+            if (added < 0 || (size_t)added >= sizeof(text) - length)
+                break;
+            length += added;
+        }
+        ESP_LOGI("pcsx_profile", "%sGPU_WAIT%s other=%.2f ms/frame/count", tag, text,
+                w->other_site_us / 1000.0 / w->frames);
+    }
+}
+
+#if !CONFIG_PCSX_PROFILE_NO_JSON
+static int format_json(char *json, size_t size, int64_t now, uint32_t elapsed,
+        const unsigned cpu[CPUS])
+{
+    static const char *names[] = {
+        "run", "core", "cpu", "gte", "gpu", "spu", "mdec", "cd", "vout", "hw",
+        "rcnt", "wait", "gpu_wait", "copy",
+        "scale", "scale_wait", "scale_submit", "video_rpc", "input_rpc", "disc_rpc", "report"
+    };
+    int length = snprintf(json, size,
         "{\"version\":1,\"sequence\":%"PRIu32",\"guest_us\":%"PRId64","
         "\"interval_us\":%"PRIu32",\"frames\":%"PRIu32",\"total_frames\":%"PRIu32","
         "\"video\":%"PRIu32",\"duplicates\":%"PRIu32",\"audio_frames\":%"PRIu32","
@@ -140,65 +346,237 @@ static esp_err_t report(int64_t now)
         heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM), esp_psram_get_size(),
         (unsigned)uxTaskGetStackHighWaterMark(NULL));
-    if (length < 0 || length >= sizeof(json))
-        return ESP_ERR_INVALID_SIZE;
+    if (length < 0 || length >= size)
+        return -1;
     for (unsigned i = 0; i < PCSX_PROFILE_PHASES; i++)
     {
         struct phase *p = &window.phase[i];
-        int added = snprintf(json + length, sizeof(json) - length,
+        int added = snprintf(json + length, size - length,
                 ",\"%s\":{\"count\":%"PRIu32",\"total_us\":%"PRIu64",\"max_us\":%"PRIu32"}",
                 names[i], p->count, p->total_us, p->max_us);
-        if (added < 0 || added >= sizeof(json) - length)
-            return ESP_ERR_INVALID_SIZE;
+        if (added < 0 || added >= size - length)
+            return -1;
         length += added;
     }
-    if (length + 1 >= sizeof(json))
-        return ESP_ERR_INVALID_SIZE;
+    if (length + 1 >= size)
+        return -1;
     json[length++] = '}';
-
-    char disc[16] = "N/A";
-#if !CONFIG_PCSX_PROFILE_NO_DISC
-    snprintf(disc, sizeof(disc), "%"PRIu32"B", window.read_bytes);
+    return length;
+}
 #endif
-    const struct phase *copy = &window.phase[PCSX_PROFILE_COPY];
-    const struct phase *scale = &window.phase[PCSX_PROFILE_SCALE];
-    const struct phase *scale_wait = &window.phase[PCSX_PROFILE_SCALE_WAIT];
-    if (elapsed)
-        ESP_LOGI("pcsx_profile", "STAT guest_fps=%.2f speed=%.1f%% cpu0=%u%% cpu1=%u%% "
-                "frames=%"PRIu32" video=%"PRIu32" dupe=%"PRIu32" cd=%s "
-                "copy=%"PRIu64"/%"PRIu32"us scale=%"PRIu64"/%"PRIu32"us "
-                "scale_wait=%"PRIu64"/%"PRIu32"us",
-                window.frames * 1000000.0 / elapsed,
-                window.frames * 100000000000.0 / elapsed / fps_millihz,
-                cpu[0], cpu[1], window.frames, window.video, window.duplicates, disc,
-                copy->count ? copy->total_us / copy->count : 0, copy->max_us,
-                scale->count ? scale->total_us / scale->count : 0, scale->max_us,
-                scale_wait->count ? scale_wait->total_us / scale_wait->count : 0,
-                scale_wait->max_us);
-    if (window.frames)
-    {
-        /* Milliseconds per executed frame. */
-        double ms[PCSX_PROFILE_PHASES];
-        for (unsigned i = 0; i < PCSX_PROFILE_PHASES; i++)
-            ms[i] = window.phase[i].total_us / 1000.0 / window.frames;
-        ESP_LOGI("pcsx_profile", "SPLIT run=%.1f core=%.1f cpu=%.1f gte=%.1f gpu=%.1f "
-                "spu=%.1f mdec=%.1f cd=%.1f vout=%.1f hw=%.1f rcnt=%.1f io=%.1f "
-                "wait=%.1f ms/frame",
-                ms[PCSX_PROFILE_RUN], ms[PCSX_PROFILE_CORE], ms[PCSX_PROFILE_CPU],
-                ms[PCSX_PROFILE_GTE], ms[PCSX_PROFILE_GPU], ms[PCSX_PROFILE_SPU],
-                ms[PCSX_PROFILE_MDEC], ms[PCSX_PROFILE_CD], ms[PCSX_PROFILE_VOUT],
-                ms[PCSX_PROFILE_HW], ms[PCSX_PROFILE_RCNT],
-                ms[PCSX_PROFILE_RUN] - ms[PCSX_PROFILE_CORE], ms[PCSX_PROFILE_WAIT]);
-    }
+
+static esp_err_t report(int64_t now)
+{
+    uint32_t elapsed = now - start_us;
+    unsigned cpu[CPUS];
+    esp_err_t result = ESP_OK;
+
+    sample_cpu(elapsed, cpu);
+#if !CONFIG_PCSX_PROFILE_NO_JSON
+    char json[3072];
+    int length = format_json(json, sizeof(json), now, elapsed, cpu);
+    if (length < 0)
+        return ESP_ERR_INVALID_SIZE;
+#endif
+    log_window("", &window, elapsed, cpu);
     memset(&window, 0, sizeof(window));
     start_us = now;
-    esp_err_t result = report_sink(json, length);
+#if !CONFIG_PCSX_PROFILE_NO_JSON
+    result = report_sink(json, length);
+#endif
     /* Includes sampling, logging and transport; charged to the next window. */
     pcsx_profile_record(PCSX_PROFILE_REPORT, esp_timer_get_time() - now);
     return result;
 }
 
-void pcsx_profile_reset_window(void)
+static bool parse_number(const char **text, uint32_t *value)
+{
+    char *end;
+    unsigned long long number;
+
+    if (**text < '0' || **text > '9')
+        return false;
+    errno = 0;
+    number = strtoull(*text, &end, 10);
+    if (errno || number > UINT32_MAX)
+        return false;
+    *value = number;
+    *text = end;
+    return true;
+}
+
+/* Reads "a-b,c-d" ranges in increasing order. Invalid text disables them. */
+static void parse_ranges(const char *text)
+{
+    const char *p = text;
+
+    range_count = range_next = 0;
+    memset(ranges, 0, sizeof(ranges));
+    while (*p)
+    {
+        struct range *r = &ranges[range_count];
+
+        if (range_count == RANGES || !parse_number(&p, &r->start) || *p++ != '-'
+                || !parse_number(&p, &r->end) || r->end <= r->start
+                || (range_count && r->start < r[-1].end) || (*p && (*p++ != ',' || !*p)))
+        {
+            ESP_LOGW("pcsx_profile", "Invalid frame ranges \"%s\"", text);
+            range_count = 0;
+            return;
+        }
+        range_count++;
+    }
+}
+
+static void log_tasks(const char *tag, const struct range *r)
+{
+    char text[400] = "";
+    int length = 0;
+
+    if (r->tasks_unavailable)
+    {
+        ESP_LOGW("pcsx_profile", "%sTASKS unavailable", tag);
+        return;
+    }
+    for (unsigned i = 0; i < r->task_count; i++)
+    {
+        int added = snprintf(text + length, sizeof(text) - length, " %s=%.2f",
+                r->tasks[i].name, r->tasks[i].us / 1000.0 / r->window.frames);
+        if (added < 0 || (size_t)added >= sizeof(text) - length)
+            break;
+        length += added;
+    }
+    ESP_LOGI("pcsx_profile", "%sTASKS%s ms/frame, all=%.1f%% of %u cores%s", tag, text,
+            r->task_total_us * 100.0 / r->elapsed / portNUM_PROCESSORS, portNUM_PROCESSORS,
+            r->tasks_changed ? ", tasks created or deleted" : "");
+}
+
+static void log_outputs(const char *tag, const struct output_stat *o)
+{
+    const struct output_stat *convert = &o[PCSX_PROFILE_OUT_CONVERT];
+    const struct output_stat *convert_age = &o[PCSX_PROFILE_OUT_CONVERT_AGE];
+    const struct output_stat *clear = &o[PCSX_PROFILE_OUT_CLEAR];
+    const struct output_stat *wait = &o[PCSX_PROFILE_OUT_WAIT];
+    const struct output_stat *blit = &o[PCSX_PROFILE_OUT_BLIT];
+    const struct output_stat *run = &o[PCSX_PROFILE_OUT_BLIT_RUN];
+    const struct output_stat *submit = &o[PCSX_PROFILE_OUT_SUBMIT];
+    const struct output_stat *sent = &o[PCSX_PROFILE_OUT_SENT_AGE];
+
+    ESP_LOGI("pcsx_profile", "%sOUTPUT convert=%"PRIu32" %"PRIu32"/%"PRIu32"us "
+            "age=%.2f/%"PRIu32" wait=%"PRIu32"/%"PRIu32"us "
+            "clear=%"PRIu32" %"PRIu32"/%"PRIu32"us "
+            "blit=%"PRIu32" %"PRIu32"/%"PRIu32"us run=%"PRIu32"/%"PRIu32"us drop=%"PRIu32" "
+            "submit=%"PRIu32" %"PRIu32"/%"PRIu32"us "
+            "lcd_drop=%"PRIu32" sent=%"PRIu32" age=%.2f/%"PRIu32" frames", tag,
+            convert->count, convert->total / convert->count, convert->max,
+            convert_age->count ? (double)convert_age->total / convert_age->count : 0.0,
+            convert_age->max, wait->count ? wait->total / wait->count : 0, wait->max,
+            clear->count, clear->count ? clear->total / clear->count : 0,
+            clear->max, blit->count, blit->count ? blit->total / blit->count : 0, blit->max,
+            run->count ? run->total / run->count : 0, run->max,
+            o[PCSX_PROFILE_OUT_DROP].count,
+            submit->count, submit->count ? submit->total / submit->count : 0, submit->max,
+            o[PCSX_PROFILE_OUT_LCD_DROP].count, sent->count,
+            sent->count ? (double)sent->total / sent->count : 0.0, sent->max);
+}
+
+static void log_ranges(void)
+{
+    static const char *events[] = {"input", "screenshot", "command", "log"};
+
+    for (unsigned i = 0; i < range_count; i++)
+    {
+        const struct range *r = &ranges[i];
+        char tag[32];
+        snprintf(tag, sizeof(tag), "%"PRIu32"-%"PRIu32" ", r->start, r->end);
+        if (r->interrupted)
+        {
+            ESP_LOGW("pcsx_profile", "%sinterrupted by a stop", tag);
+            continue;
+        }
+        if (r->too_long)
+        {
+            ESP_LOGW("pcsx_profile", "%sexceeds the 32-bit runtime counter interval", tag);
+            continue;
+        }
+        for (unsigned e = 0; e < sizeof(events) / sizeof(events[0]); e++)
+            if (r->disturbed & 1u << e)
+                ESP_LOGW("pcsx_profile", "%sdisturbed by %s", tag, events[e]);
+        if (r->disturbed & PCSX_PROFILE_WATCHDOG)
+            ESP_LOGW("pcsx_profile", "%sdisturbed by watchdog (%"PRIu32" since boot)",
+                    tag, r->watchdogs);
+        if (r->skipped_logs)
+            ESP_LOGI("pcsx_profile", "%sskipped %u logs", tag, r->skipped_logs);
+        log_window(tag, &r->window, r->elapsed, r->cpu);
+        if (r->window.frames && r->elapsed)
+            log_tasks(tag, r);
+        if (r->outputs[PCSX_PROFILE_OUT_CONVERT].count)
+            log_outputs(tag, r->outputs);
+        const struct output_stat *yield = &r->outputs[PCSX_PROFILE_OUT_GPU_YIELD];
+        if (yield->count)
+            ESP_LOGI("pcsx_profile", "%sGPU_YIELD %"PRIu32" %"PRIu32"/%"PRIu32"us", tag,
+                    yield->count, yield->total / yield->count, yield->max);
+    }
+}
+
+/* Snapshot of task run time at a range start. */
+static void sample_tasks(void)
+{
+    configRUN_TIME_COUNTER_TYPE total;
+
+    task_start_count = uxTaskGetSystemState(task_start, TASKS, &total);
+}
+
+/* Keeps the busiest tasks since sample_tasks(). */
+static void end_tasks(struct range *r)
+{
+    static TaskStatus_t now[TASKS];
+    configRUN_TIME_COUNTER_TYPE total;
+    UBaseType_t count = uxTaskGetSystemState(now, TASKS, &total);
+
+    UBaseType_t matched = 0;
+
+    r->task_total_us = r->task_count = 0;
+    r->tasks_changed = false;
+    /* The array is too small or the start snapshot failed. */
+    r->tasks_unavailable = !count || !task_start_count;
+    if (r->tasks_unavailable)
+        return;
+    for (UBaseType_t i = 0; i < count; i++)
+    {
+        uint32_t us = now[i].ulRunTimeCounter;
+        bool found = false;
+        /* A new task can reuse the handle of a deleted one. */
+        for (UBaseType_t j = 0; j < task_start_count && !found; j++)
+            if (task_start[j].xHandle == now[i].xHandle
+                    && task_start[j].xTaskNumber == now[i].xTaskNumber)
+            {
+                us -= task_start[j].ulRunTimeCounter;
+                found = true;
+            }
+        if (found)
+            matched++;
+        else
+            r->tasks_changed = true;
+        r->task_total_us += us;
+        unsigned k = r->task_count < RANGE_TASKS ? r->task_count++ : RANGE_TASKS;
+        while (k > 0 && r->tasks[k - 1].us < us)
+        {
+            if (k < RANGE_TASKS)
+                r->tasks[k] = r->tasks[k - 1];
+            k--;
+        }
+        if (k < RANGE_TASKS)
+        {
+            strlcpy(r->tasks[k].name, now[i].pcTaskName, sizeof(r->tasks[k].name));
+            r->tasks[k].us = us;
+        }
+    }
+    if (matched != task_start_count)
+        r->tasks_changed = true;
+}
+
+static void reset_window(void)
 {
     memset(&window, 0, sizeof(window));
     start_us = esp_timer_get_time();
@@ -206,11 +584,101 @@ void pcsx_profile_reset_window(void)
         idle[core] = ulTaskGetIdleRunTimeCounterForCore(core);
 }
 
-esp_err_t pcsx_profile_start(pcsx_profile_sink sink)
+/* Earlier output is sent first; logs stop until the range ends. */
+static void begin_range(void)
+{
+    unsigned active[2], started[2];
+
+    portENTER_CRITICAL(&range_lock);
+    memcpy(active, output_active, sizeof(active));
+    memcpy(started, output_started, sizeof(started));
+    portEXIT_CRITICAL(&range_lock);
+    if (drain_output)
+        drain_output();
+    sample_tasks();
+    sample_outputs(ranges[range_next].outputs);
+    portENTER_CRITICAL(&range_lock);
+    if (total_frames == ranges[range_next].start)
+    {
+        active_range = range_next;
+        for (unsigned i = 0; i < 2; i++)
+            if (active[i] || output_active[i] || started[i] != output_started[i])
+                ranges[active_range].disturbed |= i ? PCSX_PROFILE_SCREENSHOT : PCSX_PROFILE_LOG;
+    }
+    portEXIT_CRITICAL(&range_lock);
+    reset_window();
+}
+
+/* Keeps one window per range and logs nothing until the last range ends,
+   then stops the game. Frames after start, up to end, are counted. */
+static void measure_frame(int64_t now)
+{
+    struct range *r = &ranges[range_next];
+
+    if (total_frames == r->end)
+    {
+        portENTER_CRITICAL(&range_lock);
+        active_range = RANGES;
+        portEXIT_CRITICAL(&range_lock);
+        /* Longer intervals cannot distinguish idle counter wraps. */
+        int64_t elapsed = now - start_us;
+        r->too_long = elapsed > UINT32_MAX;
+        if (!r->too_long)
+        {
+            r->elapsed = elapsed;
+            sample_cpu(r->elapsed, r->cpu);
+            r->window = window;
+            end_tasks(r);
+            end_outputs(r->outputs);
+        }
+        r->watchdogs = __atomic_load_n(&watchdogs, __ATOMIC_RELAXED);
+        if (r->watchdogs)
+            r->disturbed |= PCSX_PROFILE_WATCHDOG;
+        bool last = ++range_next == range_count;
+        if (last)
+        {
+            ESP_LOGI("pcsx_profile", "Measured %u frame ranges", range_count);
+            log_ranges();
+            range_count = 0;
+            reset_window();
+            pcsx_control_set_running(false);
+            return;
+        }
+        r++;
+    }
+    if (total_frames == r->start)
+        begin_range();
+}
+
+void pcsx_profile_reset_window(void)
+{
+    if (range_count && total_frames > ranges[range_next].start)
+        ranges[range_next].interrupted = true;
+    if (range_count && total_frames == ranges[range_next].start)
+    {
+        begin_range();
+        return;
+    }
+    reset_window();
+}
+
+esp_err_t pcsx_profile_start(pcsx_profile_sink sink, pcsx_profile_drain drain)
 {
     report_sink = sink;
-    total_frames = sequence = width = height = 0;
-    pcsx_profile_reset_window();
+    drain_output = drain;
+    portENTER_CRITICAL(&range_lock);
+    active_range = RANGES;
+    portEXIT_CRITICAL(&range_lock);
+    __atomic_store_n(&total_frames, 0, __ATOMIC_RELAXED);
+    sequence = width = height = 0;
+    parse_ranges(CONFIG_PCSX_PROFILE_FRAMES);
+    if (range_count)
+    {
+        ESP_LOGI("pcsx_profile", "Measuring frame ranges %s", CONFIG_PCSX_PROFILE_FRAMES);
+        begin_range();
+        return ESP_OK;
+    }
+    reset_window();
     return report(start_us);
 }
 
@@ -224,10 +692,83 @@ uint32_t pcsx_profile_rate_millihz(void)
     return __atomic_load_n(&fps_millihz, __ATOMIC_RELAXED);
 }
 
+void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes)
+{
+    __atomic_store_n(&code_used, used, __ATOMIC_RELAXED);
+    __atomic_store_n(&code_size, size, __ATOMIC_RELAXED);
+    __atomic_store_n(&code_flushes, flushes, __ATOMIC_RELAXED);
+}
+
+uint32_t pcsx_profile_code_cache_usage(uint32_t *used, uint32_t *flushes)
+{
+    *used = __atomic_load_n(&code_used, __ATOMIC_RELAXED);
+    *flushes = __atomic_load_n(&code_flushes, __ATOMIC_RELAXED);
+    return __atomic_load_n(&code_size, __ATOMIC_RELAXED);
+}
+
 esp_err_t pcsx_profile_frame(void)
 {
     window.frames++;
     __atomic_store_n(&total_frames, total_frames + 1, __ATOMIC_RELAXED);
     int64_t now = esp_timer_get_time();
+    if (range_count)
+    {
+        measure_frame(now);
+        return ESP_OK;
+    }
     return now - start_us >= 2000000 ? report(now) : ESP_OK;
+}
+
+bool pcsx_profile_quiet(void)
+{
+    portENTER_CRITICAL(&range_lock);
+    bool active = active_range < RANGES;
+    portEXIT_CRITICAL(&range_lock);
+    return active;
+}
+
+/* Caller holds range_lock. */
+static void mark_range(unsigned events, unsigned skipped)
+{
+    if (active_range < RANGES)
+    {
+        ranges[active_range].disturbed |= events;
+        ranges[active_range].skipped_logs += skipped;
+    }
+}
+
+void pcsx_profile_skip_log(void)
+{
+    portENTER_CRITICAL(&range_lock);
+    mark_range(0, 1);
+    portEXIT_CRITICAL(&range_lock);
+}
+
+void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
+{
+    portENTER_CRITICAL(&range_lock);
+    mark_range(event, 0);
+    portEXIT_CRITICAL(&range_lock);
+}
+
+void pcsx_profile_watchdog(void)
+{
+    __atomic_fetch_add(&watchdogs, 1, __ATOMIC_RELAXED);
+}
+
+void pcsx_profile_output_begin(bool screenshot)
+{
+    portENTER_CRITICAL(&range_lock);
+    output_active[screenshot]++;
+    output_started[screenshot]++;
+    mark_range(screenshot ? PCSX_PROFILE_SCREENSHOT : PCSX_PROFILE_LOG, 0);
+    portEXIT_CRITICAL(&range_lock);
+}
+
+void pcsx_profile_output_end(bool screenshot)
+{
+    portENTER_CRITICAL(&range_lock);
+    mark_range(screenshot ? PCSX_PROFILE_SCREENSHOT : PCSX_PROFILE_LOG, 0);
+    output_active[screenshot]--;
+    portEXIT_CRITICAL(&range_lock);
 }

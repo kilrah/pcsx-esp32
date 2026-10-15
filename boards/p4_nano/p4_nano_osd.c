@@ -37,6 +37,8 @@ enum box_place
     BOX_TOP_RIGHT,
     BOX_BOTTOM_LEFT,
     BOX_BOTTOM_RIGHT,
+    /* Centered in the space between the bottom boxes. */
+    BOX_BOTTOM_CENTER,
     BOXES
 };
 
@@ -78,11 +80,25 @@ static uint16_t level(unsigned value, unsigned warn, unsigned bad, bool high_is_
     return value < bad ? COLOR_BAD : value < warn ? COLOR_WARN : COLOR_GOOD;
 }
 
+static int box_width(const struct box *box)
+{
+    return box->length * P4_NANO_FONT_WIDTH + 2;
+}
+
 static void draw_box(uint16_t *frame, const struct box *box, enum box_place place)
 {
-    int width = box->length * P4_NANO_FONT_WIDTH + 2;
+    int width = box_width(box);
     int x0 = place == BOX_TOP_LEFT || place == BOX_BOTTOM_LEFT ? 0 : OSD_WIDTH - width;
     int y0 = place == BOX_TOP_LEFT || place == BOX_TOP_RIGHT ? 0 : P4_NANO_OSD_BOTTOM;
+
+    if (!box->length)
+        return;
+    if (place == BOX_BOTTOM_CENTER)
+    {
+        int left = box_width(&boxes[BOX_BOTTOM_LEFT]);
+        int space = OSD_WIDTH - box_width(&boxes[BOX_BOTTOM_RIGHT]) - left;
+        x0 = space > width ? left + (space - width) / 2 : left;
+    }
 
     /* The game shows through at half brightness. */
     for (int y = 0; y < P4_NANO_OSD_ROWS; y++)
@@ -145,6 +161,8 @@ bool p4_nano_osd_update(uint32_t sent)
     size_t ram_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024;
     size_t psram_total = esp_psram_get_size();
     size_t psram_used = psram_total - heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    uint32_t code_used, code_flushes;
+    uint32_t code_size = pcsx_profile_code_cache_usage(&code_used, &code_flushes);
 
     start_us = now;
     start_sent = sent;
@@ -153,10 +171,12 @@ bool p4_nano_osd_update(uint32_t sent)
         fps = 999;
     if (speed > 999)
         speed = 999;
+    if (code_flushes > 99)
+        code_flushes = 99;
 
     struct box next[BOXES] = {0};
     /* CPU  99%   1% 40.8C         FPS  8.0 SPD  13%
-       RAM 196K MIN 177K              PS  4.6/32M */
+       RAM 196K MIN 177K  JIT 1.2/2M F 0  PS  4.6/32M */
     append(&next[BOX_TOP_LEFT], COLOR_LABEL, "CPU");
     append(&next[BOX_TOP_LEFT], level(cpu[0], 80, 95, true), " %3u%%", cpu[0]);
     append(&next[BOX_TOP_LEFT], level(cpu[1], 80, 95, true), " %3u%%", cpu[1]);
@@ -178,6 +198,18 @@ bool p4_nano_osd_update(uint32_t sent)
     append(&next[BOX_BOTTOM_RIGHT], COLOR_LABEL, "PS");
     append(&next[BOX_BOTTOM_RIGHT], COLOR_GOOD, " %4.1f/%uM",
             psram_used / (1024.0 * 1024.0), (unsigned)(psram_total / (1024 * 1024)));
+
+    /* Hidden without generated code. F counts full-cache flushes. */
+    if (code_size)
+    {
+        append(&next[BOX_BOTTOM_CENTER], COLOR_LABEL, "JIT");
+        append(&next[BOX_BOTTOM_CENTER], COLOR_GOOD, " %3.1f/%uM",
+                code_used / (1024.0 * 1024.0),
+                (unsigned)((code_size + 512 * 1024) / (1024 * 1024)));
+        append(&next[BOX_BOTTOM_CENTER], COLOR_LABEL, " F");
+        append(&next[BOX_BOTTOM_CENTER], level(code_flushes, 1, 10, true), "%2u",
+                (unsigned)code_flushes);
+    }
 
     bool changed = memcmp(next, boxes, sizeof(boxes)) != 0;
     memcpy(boxes, next, sizeof(boxes));

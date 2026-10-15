@@ -8,15 +8,19 @@
   - P4 Nano: 320x240 SPI LCD, SD card.
 - Features on the P4 boards:
   - Optional RV32 dynamic recompiler.
+  - Optional GPU thread on CPU1.
   - HLE BIOS; no BIOS file is needed.
   - Games on the SD card.
-  - Status overlay: CPU use, FPS, speed and memory.
+  - Status overlay: CPU use, FPS, speed and memory, with code cache use
+    when the dynamic recompiler is on.
 
 ## Layout
 
 - `components/pcsx/core/`: upstream PCSX ReARMed (subtree); `deps/` holds
   its submodules.
 - `components/pcsx/rv32rec/`: RV32 dynamic recompiler.
+- `components/pcsx/cspace/`: P4 fast
+  paths for color conversion.
 - `main/`: application and libretro frontend.
 - `components/pcsx_platform/`: board interface and profiling.
 - `boards/`: `espemu`, `p4_nano`.
@@ -71,9 +75,12 @@ tools/run-espemu.sh
 
 | Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano |
 | --- | --- | --- | --- |
+| `P4_OSD` | Status overlay | - | on |
+| `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty |
 | `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 |
 | `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 |
 | `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on |
+| `GPU_THREAD` | Render GPU commands on CPU1 | off | off |
 
 ## Use on the P4 boards
 

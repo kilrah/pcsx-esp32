@@ -11,3 +11,5 @@ CONFIG_FATFS_API_ENCODING_UTF_8=y
 CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
 # Code runs from PSRAM, which is faster than flash.
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+# Logs and screenshots use only the UART console.
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

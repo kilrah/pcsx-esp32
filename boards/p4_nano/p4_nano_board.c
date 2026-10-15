@@ -3,7 +3,7 @@
  */
 
 #include "pcsx_board.h"
-#include "pcsx_control.h"
+#include "p4_nano_console.h"
 #include "p4_nano_lcd.h"
 
 #include <dirent.h>
@@ -13,7 +13,6 @@
 #include <strings.h>
 
 #include "driver/sdmmc_host.h"
-#include "driver/uart.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_psram.h"
@@ -131,50 +130,6 @@ static int count_cue_files(const char *path)
     return count;
 }
 
-#if CONFIG_ESP_CONSOLE_UART
-/* Console commands, one per line. */
-static void console_task(void *arg)
-{
-    char line[32];
-    size_t length = 0;
-
-    for (;;)
-    {
-        char c;
-        if (uart_read_bytes(CONFIG_ESP_CONSOLE_UART_NUM, &c, 1, portMAX_DELAY) != 1)
-            continue;
-        if (c != '\r' && c != '\n')
-        {
-            if (length < sizeof(line) - 1)
-                line[length++] = c;
-            continue;
-        }
-        line[length] = '\0';
-        length = 0;
-        if (strcmp(line, "screenshot") == 0)
-        {
-            esp_err_t result = p4_nano_lcd_screenshot();
-            if (result != ESP_OK)
-                ESP_LOGW(TAG, "Screenshot failed: %s", esp_err_to_name(result));
-        }
-        else if (strcmp(line, "stop") == 0)
-            pcsx_control_set_running(false);
-        else if (strcmp(line, "resume") == 0)
-            pcsx_control_set_running(true);
-        else if (strcmp(line, "status") == 0)
-            pcsx_control_status();
-    }
-}
-
-static void console_start(void)
-{
-    if (uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, 0, 0, NULL, 0) != ESP_OK ||
-            xTaskCreatePinnedToCore(console_task, "pcsx_console", 3072, NULL,
-                    tskIDLE_PRIORITY + 1, NULL, tskNO_AFFINITY) != pdPASS)
-        ESP_LOGW(TAG, "Console commands unavailable");
-}
-#endif
-
 esp_err_t pcsx_board_init(void)
 {
     esp_err_t result;
@@ -188,7 +143,7 @@ esp_err_t pcsx_board_init(void)
     if (result != ESP_OK)
         return result;
 #if CONFIG_ESP_CONSOLE_UART
-    console_start();
+    p4_nano_console_start();
 #endif
     result = sd_mount();
     if (result != ESP_OK)
@@ -201,7 +156,10 @@ esp_err_t pcsx_board_connect(char *game_path, size_t capacity)
     if (!capacity)
         return ESP_ERR_INVALID_SIZE;
     game_path[0] = '\0';
-    find_cue(SD_GAME_DIR, false, game_path, capacity);
+    if (CONFIG_PCSX_P4_GAME_DIR[0])
+        find_cue(SD_GAME_DIR "/" CONFIG_PCSX_P4_GAME_DIR, true, game_path, capacity);
+    else
+        find_cue(SD_GAME_DIR, false, game_path, capacity);
     if (!game_path[0])
     {
         ESP_LOGE(TAG, "No CUE file in " SD_GAME_DIR);
@@ -236,10 +194,44 @@ esp_err_t pcsx_board_video(const void *pixels, unsigned width, unsigned height, 
     return p4_nano_lcd_present(pixels, width, height, pitch);
 }
 
+bool pcsx_board_frame_output(void)
+{
+#if CONFIG_PCSX_GPU_THREAD_VOUT
+    return true;
+#else
+    return false;
+#endif
+}
+
+int pcsx_board_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch)
+{
+    return p4_nano_lcd_frame_acquire(width, height, pixels, pitch);
+}
+
+void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
+        uint32_t frame)
+{
+    p4_nano_lcd_frame_submit(index, width, height, pitch, frame);
+}
+
+void *pcsx_board_frame_task(void)
+{
+    return p4_nano_lcd_task();
+}
+
 /* No input device yet. */
 int pcsx_board_input(void)
 {
     return 0;
+}
+
+void pcsx_board_drain_output(void)
+{
+#if CONFIG_ESP_CONSOLE_UART
+    p4_nano_console_drain();
+#else
+    fflush(stdout);
+#endif
 }
 
 /* The profiler already logs each report. */

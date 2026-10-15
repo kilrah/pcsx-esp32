@@ -43,11 +43,13 @@ void pcsx_control_status(void)
     ESP_LOGI("pcsx", "Game state: %s, frames=%"PRIu32, state, pcsx_profile_frame_count());
 }
 
-bool pcsx_control_wait(void)
+bool pcsx_control_wait(void (*quiesce)(void))
 {
     if (xEventGroupGetBits(control) & RUN_REQUESTED)
         return false;
 
+    if (quiesce)
+        quiesce();
     xEventGroupSetBits(control, STOPPED);
     ESP_LOGI("pcsx", "Game stopped at frame %"PRIu32"; send resume to continue",
             pcsx_profile_frame_count());

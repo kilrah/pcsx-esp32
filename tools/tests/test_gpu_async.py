@@ -1,0 +1,125 @@
+# Copyright (C) 2026 Midworld Kim
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+@unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+class GpuAsyncTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.directory.cleanup)
+        root = Path(cls.directory.name)
+        # ESP configuration and control APIs are stubbed; pthreads and the
+        # queue/adapter code run on the host. This does not test RVWMO fences.
+        headers = {
+            "sdkconfig.h": "#define CONFIG_PCSX_GPU_THREAD 1\n"
+                "#define CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS 1\n",
+            "esp_err.h": "#pragma once\ntypedef int esp_err_t;\n"
+                "#define ESP_OK 0\n#define ESP_ERR_NO_MEM 1\n",
+            "esp_cpu.h": "extern _Thread_local int mock_core;\n"
+                "static inline int esp_cpu_get_core_id(void) { return mock_core; }\n",
+            "esp_log.h": "#define ESP_LOGI(...) ((void)0)\n"
+                "#define ESP_LOGE(...) ((void)0)\n",
+            "esp_timer.h": "#include <stdint.h>\nint64_t esp_timer_get_time(void);\n",
+            "esp_pthread.h": """
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+#define MALLOC_CAP_INTERNAL 1
+#define MALLOC_CAP_8BIT 2
+typedef struct {
+    size_t stack_size, prio;
+    bool inherit_cfg;
+    const char *thread_name;
+    int pin_to_core;
+    uint32_t stack_alloc_caps;
+} esp_pthread_cfg_t;
+esp_pthread_cfg_t esp_pthread_get_default_config(void);
+int esp_pthread_get_cfg(esp_pthread_cfg_t *cfg);
+int esp_pthread_set_cfg(const esp_pthread_cfg_t *cfg);
+""",
+            "freertos/FreeRTOS.h": "#pragma once\n#define portNUM_PROCESSORS 2\n"
+                "#define pdFALSE 0\n#define portMAX_DELAY 0xffffffffu\n",
+            "freertos/task.h": "#pragma once\ntypedef void *TaskHandle_t;\n"
+                "TaskHandle_t xTaskGetCurrentTaskHandle(void);\n"
+                "unsigned ulTaskGetIdleRunTimeCounterForCore(int core);\n"
+                "void vTaskDelay(unsigned ticks);\n",
+            "freertos/event_groups.h": """
+#pragma once
+#include <stdint.h>
+typedef uint32_t EventBits_t;
+typedef EventBits_t *EventGroupHandle_t;
+EventGroupHandle_t xEventGroupCreate(void);
+EventBits_t xEventGroupGetBits(EventGroupHandle_t g);
+EventBits_t xEventGroupSetBits(EventGroupHandle_t g, EventBits_t bits);
+EventBits_t xEventGroupClearBits(EventGroupHandle_t g, EventBits_t bits);
+EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
+        int clear, int all, unsigned ticks);
+""",
+        }
+        for name, text in headers.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        cls.binary = root / "gpu_async_test"
+        build = subprocess.run([
+            shutil.which("cc"), "-std=gnu11", "-O2", "-g", "-pthread",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+            "-Wno-unused-variable", "-Wno-sign-compare",
+            "-fsanitize=address,undefined", "-DUSE_ASYNC_GPU",
+            "-I" + str(root), "-I" + str(REPO / "main"),
+            "-I" + str(REPO / "components/pcsx_platform"),
+            "-I" + str(REPO / "components/pcsx_platform/include"),
+            "-I" + str(REPO / "components/pcsx/core/frontend"),
+            "-I" + str(REPO / "components/pcsx/core/plugins/gpulib"),
+            str(REPO / "tools/tests/gpu_async_test.c"), "-o", str(cls.binary),
+        ], capture_output=True, text=True)
+        if build.returncode:
+            raise AssertionError(build.stdout + build.stderr)
+
+    def run_case(self, case):
+        result = subprocess.run([str(self.binary), case], capture_output=True,
+                                text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_queue_full_wrap_and_reuse(self):
+        self.run_case("queue")
+
+    def test_screen_scanout_and_dma_order(self):
+        self.run_case("screen")
+
+    def test_idle_state_commands(self):
+        self.run_case("idle")
+
+    def test_flip_runs_in_drawing_order(self):
+        self.run_case("flip")
+
+    def test_flip_waits_for_two_pending(self):
+        self.run_case("flip_limit")
+
+    def test_thread_creation_failure_and_config_restore(self):
+        self.run_case("failure")
+
+    def test_stop_drains_before_acknowledgment(self):
+        self.run_case("stop")
+
+    def test_gpu_thread_yields_after_unlock(self):
+        self.run_case("yield")
+
+    def test_frontend_wait_accounting(self):
+        self.run_case("wait")
+
+
+if __name__ == "__main__":
+    unittest.main()

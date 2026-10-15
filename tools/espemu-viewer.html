@@ -36,13 +36,15 @@ Z: Cross · X: Circle · A: Square · S: Triangle · Q/W: L1/R1 · 1/2: L2/R2</p
   <div class="card" id="cpu"></div><div class="card" id="memory"></div>
 </div>
 <h2>Time per executed frame</h2>
-<p>Guest milliseconds, averaged over each sample window. Run includes core, copy, scale wait and RPC time.</p>
+<p>Guest milliseconds, averaged over each sample window. Run includes core, copy, scale wait, scale submit and RPC time.</p>
 <canvas id="timings" width="920" height="210" aria-label="History of guest time per executed frame"></canvas>
 <p id="legend"></p>
 <table><thead><tr><th>Phase</th><th>Sample unit</th><th>Samples</th><th>Mean / sample</th><th>Max / sample</th><th>Mean / frame</th></tr></thead><tbody id="phases"></tbody></table>
-<p>Core remainder = run − measured copy, scale wait and RPC time; includes CPU, GPU and SPU.
+<p>Core remainder = run − measured copy, scale wait, scale submit and RPC time; includes CPU, GPU and SPU.
 Core parts have one sample per executed frame, including frames with no work in that part.
 Their maxima are per-frame totals.
+GPU wait is part of GPU time: frontend mutex/condition waits, including wakeup scheduling.
+CPU1 use includes all tasks, not just rendering.
 RPC time includes the host reply. Wait is the scheduler yield; frame pacing is not implemented.</p>
 <h2>Disc, video and audio</h2>
 <div class="cards"><div class="card" id="disc"></div><div class="card" id="video"></div></div>
@@ -62,8 +64,10 @@ const phases = [
   ['spu', 'SPU', '#b7d65f'], ['mdec', 'MDEC', '#8fb3e5'], ['cd', 'CD', '#d6b25f'],
   ['vout', 'Video conversion', '#7fd6c4'], ['hw', 'HW registers', '#c9a0ff'],
   ['rcnt', 'Root counters', '#ff9fb0'], ['wait', 'Wait', '#79aaff'],
+  ['gpu_wait', 'GPU wait', '#dcbd8c'],
   ['copy', 'Copy', '#eac85d'], ['scale', 'Scale', '#5fc9d6'],
   ['scale_wait', 'Scale wait', '#9fd65f'],
+  ['scale_submit', 'Scale submit', '#c7e07a'],
   ['video_rpc', 'Video RPC', '#6ed7a1'],
   ['input_rpc', 'Input RPC', '#c294f3'], ['disc_rpc', 'Disc RPC', '#ffa868'],
   ['report', 'Report overhead', '#aab3c2']

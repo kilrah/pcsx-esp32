@@ -40,6 +40,7 @@ set(pcsx_core_sources
     "core/plugins/gpulib/prim.c"
     "core/plugins/gpu_unai/gpulib_if.cpp"
     "core/frontend/cspace.c"
+    "cspace/cspace_rgb565.c"
     "core/frontend/libretro.c"
     "core/frontend/main.c"
     "core/frontend/plugin.c"
@@ -53,6 +54,10 @@ if(CONFIG_PCSX_RV32REC)
         "rv32rec/rv32rec.c"
         "rv32rec/rv32rec_gen.c"
         "rv32rec/rv32rec_esp.c")
+endif()
+
+if(CONFIG_PCSX_GPU_THREAD)
+    list(APPEND pcsx_core_sources "core/plugins/gpulib/gpu_async.c")
 endif()
 
 foreach(required_file
@@ -103,15 +108,26 @@ if(CONFIG_PCSX_RV32REC)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC)
     if(CONFIG_PCSX_RV32REC_STATS)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_STATS)
+        # Counters still run; frame range measurements print nothing until the end.
+        if(NOT CONFIG_PCSX_PROFILE_FRAMES STREQUAL "")
+            target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_STATS_QUIET)
+        endif()
     endif()
 else()
     target_compile_definitions(${COMPONENT_LIB} PRIVATE DRC_DISABLE)
+endif()
+if(CONFIG_PCSX_GPU_THREAD)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE USE_ASYNC_GPU)
 endif()
 
 set_source_files_properties("core/deps/libchdr/deps/miniz-3.1.2/miniz.c"
     PROPERTIES COMPILE_DEFINITIONS
     "MINIZ_NO_STDIO;MINIZ_NO_DEFLATE_APIS;MINIZ_NO_ARCHIVE_APIS"
     COMPILE_OPTIONS "-Wno-error=type-limits")
+
+# cspace/ provides bgr555_to_rgb565.
+set_source_files_properties("core/frontend/cspace.c"
+    PROPERTIES COMPILE_DEFINITIONS "HAVE_bgr555_to_rgb565")
 
 set_source_files_properties("core/plugins/gpu_unai/gpulib_if.cpp"
     PROPERTIES COMPILE_OPTIONS "-Wno-error=deprecated-enum-enum-conversion")
@@ -121,6 +137,19 @@ target_link_options(${COMPONENT_LIB} INTERFACE
     "-Wl,--undefined=retro_load_game"
     "-Wl,--undefined=retro_run"
 )
+
+# ISA for this component's C/C++ sources; JIT instruction selection is separate.
+# ESP-EMU omits XespLoop/XespV. Both builds omit Zcmp.
+if(CONFIG_IDF_TARGET_ESP32P4)
+    set(pcsx_isa "rv32imafc_zicsr_zifencei_zaamo_zalrsc_zba_zbb_zbs_zcb")
+    if(NOT "$ENV{PCSX_BOARD}" STREQUAL "espemu")
+        string(APPEND pcsx_isa "_xesploop_xespv")
+        target_sources(${COMPONENT_LIB} PRIVATE "cspace/cspace_rgb565_esp_pie.S")
+        set_source_files_properties("cspace/cspace_rgb565.c"
+            PROPERTIES COMPILE_DEFINITIONS "PCSX_CSPACE_ESP_PIE")
+    endif()
+    target_compile_options(${COMPONENT_LIB} PRIVATE "-march=${pcsx_isa}")
+endif()
 
 # Keep known upstream warnings visible without failing ESP-IDF's -Werror build.
 target_compile_options(${COMPONENT_LIB} PRIVATE

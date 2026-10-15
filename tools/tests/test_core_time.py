@@ -17,6 +17,7 @@ class CoreTimeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "esp_err.h").write_text("typedef int esp_err_t;\n")
+            (root / "sdkconfig.h").write_text("#define CONFIG_PCSX_PROFILE_SPLIT 1\n")
             (root / "esp_cpu.h").write_text(
                 "extern unsigned mock_cycle;\n"
                 "static inline unsigned esp_cpu_get_cycle_count(void) "

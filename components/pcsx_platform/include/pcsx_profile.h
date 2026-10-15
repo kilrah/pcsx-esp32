@@ -26,9 +26,13 @@ enum pcsx_profile_phase
     PCSX_PROFILE_HW,
     PCSX_PROFILE_RCNT,
     PCSX_PROFILE_WAIT,
+    /* Frontend mutex/condition waits, included in GPU time during frames. */
+    PCSX_PROFILE_GPU_WAIT,
     PCSX_PROFILE_COPY,
     PCSX_PROFILE_SCALE,
     PCSX_PROFILE_SCALE_WAIT,
+    /* Submission of a scale job on the frontend task. */
+    PCSX_PROFILE_SCALE_SUBMIT,
     PCSX_PROFILE_VIDEO_RPC,
     PCSX_PROFILE_INPUT_RPC,
     PCSX_PROFILE_DISC_RPC,
@@ -43,8 +47,40 @@ enum pcsx_profile_disc_op
     PCSX_PROFILE_FILE_SEEK
 };
 
+/* Output of frames converted on the GPU thread, and GPU thread yields.
+   Values are microseconds, or frontend frames finished since the request for
+   the ages. */
+enum pcsx_profile_output
+{
+    PCSX_PROFILE_OUT_CONVERT,
+    PCSX_PROFILE_OUT_CONVERT_AGE,
+    /* Parts of a conversion; BLIT_RUN subtracts CPU1 idle and LCD task time. */
+    PCSX_PROFILE_OUT_WAIT,
+    PCSX_PROFILE_OUT_CLEAR,
+    PCSX_PROFILE_OUT_BLIT,
+    PCSX_PROFILE_OUT_BLIT_RUN,
+    PCSX_PROFILE_OUT_DROP,
+    PCSX_PROFILE_OUT_SUBMIT,
+    PCSX_PROFILE_OUT_LCD_DROP,
+    PCSX_PROFILE_OUT_SENT_AGE,
+    PCSX_PROFILE_OUT_GPU_YIELD,
+    PCSX_PROFILE_OUTPUTS
+};
+
 /* Receives each JSON report. */
 typedef esp_err_t (*pcsx_profile_sink)(const char *json, size_t size);
+/* Waits until earlier console output is sent. */
+typedef void (*pcsx_profile_drain)(void);
+
+/* Events that make a frame range unsuitable for comparison. */
+enum pcsx_profile_disturbance
+{
+    PCSX_PROFILE_INPUT = 1,
+    PCSX_PROFILE_SCREENSHOT = 2,
+    PCSX_PROFILE_COMMAND = 4,
+    PCSX_PROFILE_LOG = 8,
+    PCSX_PROFILE_WATCHDOG = 16
+};
 
 /* All counters belong to the frontend task. Times use the guest clock. */
 void pcsx_profile_record(enum pcsx_profile_phase phase, uint32_t duration_us);
@@ -53,12 +89,38 @@ void pcsx_profile_disc(enum pcsx_profile_disc_op op, int result);
 void pcsx_profile_video(bool duplicate, unsigned width, unsigned height);
 void pcsx_profile_audio(unsigned frames);
 void pcsx_profile_av(double fps, double sample_rate, unsigned region);
-esp_err_t pcsx_profile_start(pcsx_profile_sink sink);
-/* Discards the current interval after a stop without resetting frame totals. */
+esp_err_t pcsx_profile_start(pcsx_profile_sink sink, pcsx_profile_drain drain);
+/* Discards the current interval after a stop without resetting frame totals.
+   A frame range in progress is reported as interrupted. */
 void pcsx_profile_reset_window(void);
 esp_err_t pcsx_profile_frame(void);
 /* Readable from any task. */
 uint32_t pcsx_profile_frame_count(void);
 uint32_t pcsx_profile_rate_millihz(void);
+/* Code cache bytes in use and available, and flushes because it was full.
+   The getter returns the size, 0 without generated code; readable from any
+   task. */
+void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes);
+uint32_t pcsx_profile_code_cache_usage(uint32_t *used, uint32_t *flushes);
+/* True while a frame range is measured; optional logs are skipped. */
+bool pcsx_profile_quiet(void);
+void pcsx_profile_skip_log(void);
+/* Marks the frame range in progress. Callable from any task. */
+void pcsx_profile_disturb(enum pcsx_profile_disturbance event);
+/* Counts a task watchdog timeout. Current and later ranges are disturbed
+   until reboot. Callable from interrupts. */
+void pcsx_profile_watchdog(void);
+/* Paired calls track log or screenshot output across range boundaries. */
+void pcsx_profile_output_begin(bool screenshot);
+void pcsx_profile_output_end(bool screenshot);
+/* Adds an output event. Callable from any task or interrupt. */
+void pcsx_profile_output(enum pcsx_profile_output event, uint32_t value);
+/* Sets the guest frame count after each frontend frame. */
+void pcsx_profile_output_clock(uint32_t frame);
+/* Frontend frames finished since a request at this guest frame count.
+   Readable from any task. */
+uint32_t pcsx_profile_output_age(uint32_t frame);
+/* Adds a frontend GPU wait to the totals of its call site. */
+void pcsx_profile_gpu_wait(const void *caller, bool cond, uint32_t duration_us);
 
 #endif

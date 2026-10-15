@@ -12,7 +12,7 @@
 esp_err_t pcsx_control_init(void);
 void pcsx_control_set_running(bool running);
 void pcsx_control_status(void);
-/* Called by the frontend between frames. Returns true after a stop. */
-bool pcsx_control_wait(void);
+/* Drains pending work before acknowledging a stop. Returns true after resume. */
+bool pcsx_control_wait(void (*quiesce)(void));
 
 #endif
