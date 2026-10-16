@@ -8,12 +8,19 @@
 
 #include "esp_cache.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 
 void *rv32rec_exec_alloc(size_t size)
 {
 	/* Cache maintenance works on whole lines. */
-	return heap_caps_aligned_alloc(256, size, MALLOC_CAP_SPIRAM);
+	void *code = heap_caps_aligned_alloc(256, size, MALLOC_CAP_SPIRAM);
+
+	ESP_LOGI("rv32rec", "code cache %u KiB %s; PSRAM free %u KiB, largest %u KiB",
+		(unsigned)(size / 1024), code ? "allocated" : "not allocated",
+		(unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+		(unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+	return code;
 }
 
 void rv32rec_exec_free(void *code)

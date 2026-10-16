@@ -53,6 +53,7 @@ if(CONFIG_PCSX_RV32REC)
     list(APPEND pcsx_core_sources
         "rv32rec/rv32rec.c"
         "rv32rec/rv32rec_gen.c"
+        "rv32rec/rv32rec_decode.c"
         "rv32rec/rv32rec_esp.c")
 endif()
 
@@ -105,7 +106,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     DISABLE_MEM_LUTS=0
 )
 if(CONFIG_PCSX_RV32REC)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC
+        RV32REC_CODE_KB=${CONFIG_PCSX_RV32REC_CODE_KB})
     if(CONFIG_PCSX_RV32REC_STATS)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_STATS)
         # Counters still run; frame range measurements print nothing until the end.

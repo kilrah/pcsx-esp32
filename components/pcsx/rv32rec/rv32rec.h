@@ -19,23 +19,35 @@ struct psxRegisters;
 typedef uint64_t (*rv32rec_enter)(struct psxRegisters *regs, void *body,
 	int32_t budget);
 
+/* From RV32REC_X_EXEC on, the caller runs the instruction at pc in the
+   interpreter; the code has not run it. */
 enum rv32rec_reason {
 	RV32REC_X_BRANCH,	/* unlinked branch exit */
 	RV32REC_X_DUE,		/* event due at a branch */
 	RV32REC_X_CUT,		/* unlinked size cut */
-	RV32REC_X_JR,		/* interpreter ran JR */
-	RV32REC_X_JALR,
 	RV32REC_X_JUMP,		/* translated JR left the block */
 	RV32REC_X_JUMPL,	/* translated JALR left the block */
+	RV32REC_X_DIRTY,	/* translated code was invalidated */
+	/* The instruction at pc overflowed, outside or in a delay slot. code
+	   is its word; in a slot, branching is set as doBranch() has it and
+	   env->fault holds the rest. The caller raises the exception. */
+	RV32REC_X_OV,
+	RV32REC_X_OVBD,
+	RV32REC_X_EXEC,		/* pc continues the block, such as a load */
+	RV32REC_X_HLE,		/* HLE op */
+	RV32REC_X_SYSCALL,	/* SYSCALL outside precise mode */
+	RV32REC_X_JR,
+	RV32REC_X_JALR,
 	RV32REC_X_SLOT,		/* branch with a delay slot the interpreter runs */
-	RV32REC_X_SYSCALL,	/* SYSCALL, BREAK */
 	RV32REC_X_COP0,
 	RV32REC_X_END,		/* other instructions that end a block */
-	RV32REC_X_PC,		/* interpreter left another pc */
-	RV32REC_X_STOP,
-	RV32REC_X_DIRTY,	/* translated code was invalidated */
-	RV32REC_X_EXC,		/* the interpreter runs pc, which raises an exception */
 	RV32REC_X_COUNT
+};
+
+/* A value an overflow exit in a delay slot passes to the caller,
+   outside psxRegs: the pc after the branch */
+struct rv32rec_fault {
+	uint32_t target;
 };
 
 /* Platform services. Allocation returns NULL and publication returns 0
@@ -51,9 +63,6 @@ void rv32rec_code_usage(uint32_t *used, uint32_t *size, uint32_t *flushes);
 
 /* Values used by generated code. */
 struct rv32rec_env {
-	/* int32_t (*)(regs, n): adds n instructions, runs the instruction at
-	   pc and returns the new budget */
-	uintptr_t exec_one;
 	uintptr_t dirty;	/* u8, set when translated code is invalidated */
 	/* Memory helpers temporarily add n instructions to the cycle count.
 	   They recompute *budget if cycle or next_interupt changes.
@@ -61,11 +70,54 @@ struct rv32rec_env {
 	uintptr_t load[5];
 	/* int (*)(regs, addr, value, n) for SB, SH, SW; nonzero to exit */
 	uintptr_t store[3];
+	/* int (*)(regs, addr, value, n) for SWL, SWR; nonzero to exit */
+	uintptr_t store_partial[2];
+	/* uint32_t (*)(regs, value, rd, n) for MFC2, CFC2, MTC2, CTC2, with
+	   the GTE stall; MFC2 and CFC2 return the register */
+	uintptr_t cop2[4];
+	/* void (*)(regs, code, n) for GTE commands, with the GTE stall */
+	uintptr_t gte;
+	/* int (*)(regs, addr, rt, n) for LWC2 and SWC2, with the GTE stall;
+	   nonzero to exit after SWC2 */
+	uintptr_t cop2_mem[2];
+	/* uint32_t (*)(regs, unused, n) for MFHI and MFLO with a stall: adds
+	   the stall to the cycle count and returns the value */
+	uintptr_t hilo[2];
 	uintptr_t page_code;	/* u8[512], nonzero for 4 KiB RAM pages with code */
+	uintptr_t ram;		/* guest RAM; fixed while code exists */
 	uintptr_t budget;	/* int32_t */
+	/* struct rv32rec_fault, written at an overflow in a delay slot */
+	uintptr_t fault;
+	/* uint32_t[2], values of loads pending in generated code */
+	uintptr_t pend;
 	uintptr_t blocks;	/* uint32_t[], RAM word -> block body */
+	uintptr_t hw;		/* psxH: I_STAT and I_MASK */
+	/* The resident SYSCALL routine, or 0: see rv32rec_resident() */
+	uintptr_t resident;
+	/* uint32_t (*)(regs, pass, s3, s4) for a loop pass found at a back
+	   edge (struct rv32rec_ff at code address pass): returns s3 after
+	   the passes it skipped. 0: no loop fast-forward. */
+	uintptr_t ff;
+	/* Shared scratchpad access and COP2 stall routines, or 0 */
+	uintptr_t spad_load[5];
+	uintptr_t spad_store[3];
+	uintptr_t stall;
 	uint32_t bios_check;	/* pc of the HLE vsync check */
 	uint8_t precise;	/* loads and stores run in the interpreter */
+	uint8_t stalls;		/* !DisableStalls when the code was built */
+	uint8_t cu2;		/* SR.CU2 when the code was built */
+	uint8_t hle;		/* Config.HLE when the code was built */
+};
+
+/* The HLE BIOS exception vector at 0x80, its handler up to the HLE op, and
+   the HLE op of the standard SYSCALL callback, as the resident routine
+   requires them */
+struct rv32rec_resident {
+	uint32_t vector[4];
+	uint32_t handler_pc;
+	uint32_t handler[45];
+	uint32_t callback_op;
+	uint32_t events;	/* event bits in psxRegs.interrupt */
 };
 
 /* Guest words in one block, at most. */
@@ -95,16 +147,82 @@ struct rv32rec_exit {
    entry is at out. Returns the size. */
 size_t rv32rec_stub(void *out);
 
+/* Writes the resident routine for SYSCALL a0 = 1 or 2 (EnterCritical,
+   ExitCritical) at out, which is 4-byte aligned, with at most room bytes.
+   It is called from translated code with a1 = the SYSCALL pc and s3 the
+   instructions not yet added. When the guest state matches the HLE BIOS
+   standard path with no event, IRQ or alias on the way, it applies the
+   final state of that path, sets s3 = s4 = 0 and returns 1 in a0;
+   otherwise it returns 0 and changes no guest state. Returns the size,
+   or 0 when room is too small. */
+size_t rv32rec_resident(void *out, size_t room, const struct rv32rec_env *env,
+	const struct rv32rec_resident *r);
+
+/* A loop pass that generated code may skip: n guest words in execution
+   order, a conditional branch followed by its delay slot, ending with the
+   back edge. Values other than the counter are loop invariant or
+   recomputed before use in each pass; load and store addresses are the
+   same in every pass. The counter changes by delta per pass; an exit
+   compares the counter at the pass start plus add with the unchanged
+   register reg and leaves when they are equal. */
+#define RV32REC_FF_MAX	32
+#define RV32REC_FF_EXITS	4
+
+enum { RV32REC_FF_NONE, RV32REC_FF_REG, RV32REC_FF_WORD };
+
+struct rv32rec_ff {
+	uint8_t n;
+	uint8_t counter;	/* RV32REC_FF_* */
+	uint8_t reg;		/* counter register, or the word's base register */
+	uint8_t nexit;
+	int16_t off;		/* offset of the counter word */
+	uint16_t site;		/* bytes from the call's budget check to this */
+	int32_t delta;
+	uint32_t taken;		/* bit i: the branch at word i continues when taken */
+	struct {
+		int32_t add;
+		uint32_t reg;
+	} exit[RV32REC_FF_EXITS];
+	uint32_t code[];	/* n words */
+};
+
+/* Turns the budget check before d's call into a jump past the call and
+   returns the changed word, to be published. */
+void *rv32rec_ff_off(struct rv32rec_ff *d);
+
+/* The guest words of the 4 KiB page being translated, for loop analysis,
+   with the page's first pc; NULL when unknown. Loop analysis reads words
+   outside the block only from this page. rv32rec_translate() sets
+   rv32rec_ff_lo and rv32rec_ff_hi to the pc span of the loop passes it
+   uses, or both to 0. */
+extern const uint32_t *rv32rec_ff_page;
+extern uint32_t rv32rec_ff_page_pc, rv32rec_ff_lo, rv32rec_ff_hi;
+
+/* Writes shared routines to out, seen at addr, and sets their env entries.
+   Needs env->hw. Returns the size, or 0 without room. */
+size_t rv32rec_shared(void *out, uint32_t addr, size_t room, struct rv32rec_env *env);
+
 /* Translates up to count guest words starting at pc into out, which is
    4-byte aligned. Writes at most room bytes and returns how many were
    written, a multiple of 2. Sets *words to the block's guest word count
    and *covered to its dependency span, including lookahead. Fills exits
-   with up to RV32REC_MAX_EXITS slots. Returns 0 if a branch is out of
-   range. */
+   with up to RV32REC_MAX_EXITS slots. If first is not NULL, sets *first
+   to the exit of a request at pc that the block makes before running any
+   instruction, or 0. Returns 0 if a branch is out of range. */
 size_t rv32rec_translate(void *out, size_t room,
 	const struct rv32rec_env *env, uint32_t pc,
 	const uint32_t *src, unsigned count, unsigned *words, unsigned *covered,
-	struct rv32rec_exit *exits, unsigned *nexits);
+	struct rv32rec_exit *exits, unsigned *nexits, int *first);
+
+/* As rv32rec_translate() for the instruction at pc entered with loads
+   pending in the interpreter slots: runs its step, the instruction (a
+   branch with its slot) and leaves without link slots. Needs room for 4
+   * RV32REC_INSN_ROOM bytes. Returns 0 when the instruction is not
+   supported there, and also, writing nothing, when the room is smaller or
+   count is 0. */
+size_t rv32rec_translate_step(void *out, size_t room,
+	const struct rv32rec_env *env, uint32_t pc,
+	const uint32_t *src, unsigned count, unsigned *words, unsigned *covered);
 
 /* Points a link slot at code; addresses are as seen by generated code. */
 void rv32rec_link(void *slot, uint32_t slot_addr, uint32_t target_addr);

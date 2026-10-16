@@ -25,7 +25,15 @@ char CdromId[10];
 unsigned char McdDisable[2];
 unsigned char *sbi_sectors;
 int sbi_len;
-void (* const psxHLEt[hleop_count_])();
+/* HLE ops call the test hook. */
+void (*test_hle)(void);
+static void hle_hook(void)
+{
+    if (!test_hle)
+        abort();
+    test_hle();
+}
+void (* const psxHLEt[hleop_count_])() = { [0 ... hleop_count_ - 1] = hle_hook };
 struct PcsxSaveFuncs SaveFuncs;
 #ifdef DRC_DISABLE
 psxRegisters psxRegs;
@@ -34,11 +42,14 @@ struct ndrc_globals ndrc_g;
 
 /* Unexpected peripheral calls fail; each test supplies its event and read hooks. */
 void SysPrintf(const char *fmt, ...) {}
+/* Tests that run COP2 code link the real GTE instead. */
+#ifndef RV32REC_TEST_GTE
 u32 MFC2(psxCP2Regs *regs, int reg) { abort(); }
 void MTC2(psxCP2Regs *regs, u32 value, int reg) { abort(); }
 void CTC2(psxCP2Regs *regs, u32 value, int reg) { abort(); }
 void gteCheckStall(u32 op) { abort(); }
 void gteDispatch(psxCP2Regs *regs, u32 code) { abort(); }
+#endif
 void (*test_mem_isolate)(int enable);
 void psxMemOnIsolate(int enable)
 {
@@ -61,4 +72,11 @@ void gpuotcInterrupt(void) { abort(); }
 void irq10Interrupt(void) { abort(); }
 void spuUpdate(void) { abort(); }
 void spuDelayedIrq(void) { abort(); }
-void psxRcntUpdate(void) { abort(); }
+/* The root counter update: a test model when set */
+void (*test_rcnt)(void);
+void psxRcntUpdate(void)
+{
+    if (!test_rcnt)
+        abort();
+    test_rcnt();
+}

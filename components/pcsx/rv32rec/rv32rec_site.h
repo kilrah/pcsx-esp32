@@ -1,0 +1,94 @@
+/* Copyright (C) 2026 Midworld Kim
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#ifndef RV32REC_SITE_H
+#define RV32REC_SITE_H
+
+#include <stdint.h>
+
+/* Pool registers that cache guest registers within a block */
+#define RV32REC_POOL	8
+
+/* When a site is reached relative to its instruction */
+enum {
+	RV32_PH_BEFORE,	/* before pc runs; pc adds its own cycles */
+	RV32_PH_DURING,	/* while pc runs; its cycles are due too */
+};
+
+/* Where the fixed guest registers are current. Generated code makes no
+   C call that uses them, so it is always RV32_FX_HOST. */
+enum {
+	RV32_FX_HOST,	/* host registers; psxRegs copies may be stale */
+};
+
+/* Guest state at a helper or overflow site.
+   - pc: the guest instruction at the site.
+   - pending: instructions before pc not yet added to s3.
+   - bd: in a delay slot, after any link write.
+   - fixed: RV32_FX_*.
+   - cached: the guest register in each pool register, or -1.
+   - dirty: guest registers newer in host registers than in psxRegs,
+     besides the fixed ones. Pool writes are written through, so 0.
+   - dload: during pc (RV32_PH_DURING), a load from the instruction
+     before pc, not yet in its register; its value is in JIT word dword.
+     0 at RV32_PH_BEFORE sites: the loads pending there are the dready
+     and dload of the exit that follows. */
+struct rv32_site {
+	uint32_t pc;
+	uint32_t pending;
+	uint8_t phase, bd, fixed;
+	/* The load pending during pc (from the instruction before), or 0,
+	   and the JIT word that holds its value */
+	uint8_t dload, dword;
+	/* A step block's runtime load in slot dloadSel is pending. */
+	uint8_t ddyn;
+	int8_t cached[RV32REC_POOL];
+	uint32_t dirty;
+};
+
+/* How an exit sets psxRegs.pc */
+enum {
+	RV32_PC_CONST,	/* target */
+	RV32_PC_BRANCH,	/* s2 ? target : next */
+	RV32_PC_S2,	/* s2 */
+	RV32_PC_SET,	/* already set */
+};
+
+/* How an exit or linked edge leaves the guest state. Each has added its
+   instructions to s3, and psxRegs holds the pool registers. With
+   RV32_FX_HOST, the shared exit stores the fixed ones on return to C. */
+struct rv32_leave {
+	uint32_t target, next;
+	uint8_t pc;	/* RV32_PC_* */
+	uint8_t fixed;	/* RV32_FX_* */
+	/* Register of a load in dloadSel ^ 1, applied at the second next
+	   instruction, or 0 when no load is pending */
+	uint8_t dload;
+	/* Register of a load in dloadSel, applied at the next instruction */
+	uint8_t dready;
+	/* The slots hold a step block's runtime loads, beside dready/dload */
+	uint8_t ddyn;
+	uint8_t ret;	/* dispatcher reason for this exit or edge miss */
+	uint8_t link;	/* link slot or JR lookup hit */
+};
+
+/* Site kinds: slow helper, overflow exit, and the exit that asks the
+   dispatcher to run pc in the interpreter */
+enum { RV32_SITE_SLOW, RV32_SITE_TRAP, RV32_SITE_EXEC };
+
+#ifdef RV32REC_TEST
+/* Sites and exits of the last translation */
+struct rv32_meta {
+	unsigned nsite, nleave;
+	struct {
+		uint8_t kind;
+		struct rv32_site st;	/* the fault of a trap */
+	} site[256];
+	struct rv32_leave leave[256];
+};
+
+extern struct rv32_meta *rv32rec_meta;
+#endif
+
+#endif

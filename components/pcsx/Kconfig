@@ -26,6 +26,14 @@ config PCSX_GPU_THREAD_VOUT
         converts each frame, so the emulator does not wait for drawing
         before an update. CPU1 then does the conversion as well.
 
+config PCSX_RV32REC_CODE_KB
+    int "RV32 recompiler code cache size (KiB)"
+    default 8192
+    range 512 16384
+    depends on PCSX_RV32REC
+    help
+        PSRAM for generated code. The link table grows with it.
+
 config PCSX_RV32REC_STATS
     bool "RV32 recompiler statistics"
     default n
