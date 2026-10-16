@@ -10,6 +10,13 @@ idf_component_register(
         pthread
 )
 
+# MDEC decoding placement and the P4 vector output; see
+# components/pcsx/CMakeLists.txt.
+target_include_directories(${COMPONENT_LIB} PRIVATE "${pcsx_component_dir}/mdec")
+if(CONFIG_IDF_TARGET_ESP32P4 AND NOT "$ENV{PCSX_BOARD}" STREQUAL "espemu")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_MDEC_RGB24)
+endif()
+
 if(CONFIG_PCSX_GPU_THREAD)
     target_include_directories(${COMPONENT_LIB} PRIVATE "${pcsx_component_dir}/core/plugins/gpulib")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE USE_ASYNC_GPU)

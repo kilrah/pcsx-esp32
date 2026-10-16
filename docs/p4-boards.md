@@ -45,7 +45,8 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
     scheduling. It is part of `gpu`, not CPU1 execution time.
   - At the first queue unlock after 100 ms, the GPU thread delays one tick
     if the CPU1 idle counter has not advanced. This lets the idle task run.
-  - Video output conversion stays on CPU0, after the drawing it shows.
+  - Video output conversion stays on the emulator task, after the drawing
+    it shows.
   - `CONFIG_PCSX_GPU_THREAD_VOUT` queues display updates with the drawing
     commands instead (default off). The GPU thread converts each frame after
     the drawing before it, into one of two PSRAM source buffers, and

@@ -1,0 +1,24 @@
+I (1385) main_task: Started on CPU0
+I (1396) main_task: Calling app_main()
+I (1653) pcsx: PCSX-ReARMed r26: initializing core
+I (1694) rv32rec: code cache 8192 KiB allocated; PSRAM free 18933 KiB, largest 18432 KiB
+I (1744) pcsx: BIOS set to 'hle'
+I (1782) mdec_rgb24: PIE check passed: 320 blocks; cycles per block core C 7549, PIE convert 5152
+I (1782) pcsx: Core initialized: RAM 2048 KiB in PSRAM, free 14005 KiB
+I (1782) pcsx: Loading /sdcard/roms/game.cue
+I (1880) rv32rec: code cache 8192 KiB allocated; PSRAM free 14608 KiB, largest 11776 KiB
+I (2106) pcsx: Game loaded: 256x240, 60.00 Hz
+I (2106) pcsx_profile: Measuring frame ranges 1000-2000,3000-4200
+I (2188) pcsx: Video: 320x240 RGB565 on the GPU thread
+I (83184) pcsx_profile: Measured 2 frame ranges
+I (83184) pcsx_profile: 1000-2000 STAT frame_ms=20.056 guest_fps=49.86 speed=83.1% cpu0=97% cpu1=19% frames=1000 video=500 dupe=500 cd=N/A copy=0/0us scale=0/0us scale_wait=0/0us scale_submit=0/0us report=0/0us
+I (83185) pcsx_profile: 1000-2000 SPLIT run=19.95 core=19.95 cpu=19.95 gte=0.00 gpu=0.00 spu=0.00 mdec=0.00 cd=0.00 vout=0.00 hw=0.00 rcnt=0.00 io=0.00 wait=0.09 gpu_wait=0.00 scale_wait=0.00 report=0.00 ms/frame
+I (83185) pcsx_profile: 1000-2000 TASKS main=18.95 IDLE1=16.42 pcsx_gpu=2.90 IDLE0=0.79 pcsx_lcd=0.74 pcsx_output=0.30 pcsx_console=0.00 ipc0=0.00 ipc1=0.00 Tmr Svc=0.00 ms/frame, all=100.0% of 2 cores
+I (83185) pcsx_profile: 1000-2000 OUTPUT convert=500 5439/5774us age=0.00/0 wait=8/12us clear=0 0/0us blit=500 5413/5746us run=5413/5746us drop=0 submit=500 534/666us lcd_drop=0 sent=501 age=0.96/1 frames
+I (83185) pcsx_profile: 3000-4200 STAT frame_ms=19.951 guest_fps=50.12 speed=83.5% cpu0=97% cpu1=19% frames=1200 video=600 dupe=600 cd=N/A copy=0/0us scale=0/0us scale_wait=0/0us scale_submit=0/0us report=0/0us
+I (83185) pcsx_profile: 3000-4200 SPLIT run=19.84 core=19.84 cpu=19.84 gte=0.00 gpu=0.00 spu=0.00 mdec=0.00 cd=0.00 vout=0.00 hw=0.00 rcnt=0.00 io=0.00 wait=0.09 gpu_wait=0.00 scale_wait=0.00 report=0.00 ms/frame
+I (83185) pcsx_profile: 3000-4200 TASKS main=18.85 IDLE1=16.32 pcsx_gpu=2.90 IDLE0=0.79 pcsx_lcd=0.73 pcsx_output=0.30 ipc1=0.00 Tmr Svc=0.00 pcsx_console=0.00 ipc0=0.00 ms/frame, all=100.0% of 2 cores
+I (83185) pcsx_profile: 3000-4200 OUTPUT convert=600 5436/5623us age=0.00/0 wait=8/14us clear=0 0/0us blit=600 5410/5599us run=5410/5599us drop=0 submit=600 535/664us lcd_drop=0 sent=600 age=0.98/1 frames
+I (83185) pcsx: Stop requested
+I (83185) pcsx: MDEC RGB24 blocks: 422448 vector, 0 C
+I (83186) pcsx: Game stopped at frame 4200; send resume to continue

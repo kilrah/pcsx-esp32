@@ -19,11 +19,20 @@
 #if CONFIG_PCSX_RV32REC
 #include "rv32rec.h"
 #endif
+#ifdef PCSX_MDEC_RGB24
+#include "mdec_rgb24.h"
+#endif
+#include "mdec_run.h"
+#if CONFIG_PCSX_MDEC_RUN_SPLIT
+#include "mdec_split.h"
+#endif
 
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
@@ -237,10 +246,49 @@ static int16_t input_state(unsigned port, unsigned device, unsigned index, unsig
     return (buttons >> id) & 1;
 }
 
+#ifdef PCSX_MDEC_RGB24
+static void rgb24_check(void *unused)
+{
+    ESP_LOGI("pcsx", "MDEC check on CPU%d", esp_cpu_get_core_id());
+    mdec_rgb24_check();
+}
+#endif
+
 static void quiesce(void)
 {
 #if CONFIG_PCSX_GPU_THREAD
     gpu_async_sync(&gpu);
+#endif
+#ifdef PCSX_MDEC_RGB24
+    uint32_t fast, fallback;
+
+    mdec_rgb24_counts(&fast, &fallback);
+    ESP_LOGI("pcsx", "MDEC RGB24 blocks: %"PRIu32" vector, %"PRIu32" C", fast, fallback);
+#endif
+    uint32_t worker, direct;
+    uint64_t wait;
+
+    mdec_run_stats(&worker, &direct, &wait);
+    ESP_LOGI("pcsx", "MDEC decoding: %"PRIu32" worker jobs, %"PRIu32" direct jobs, "
+            "wait %"PRIu64" cycles, worker stack free %"PRIu32" bytes", worker, direct, wait,
+            mdec_run_stack_free());
+#if CONFIG_PCSX_MDEC_RUN_SPLIT
+    struct mdec_split_stats split;
+
+    mdec_split_stats(&split);
+    ESP_LOGI("pcsx", "MDEC split: %"PRIu32" split, fallback %"PRIu32" small, %"PRIu32" core, "
+            "%"PRIu32" align, %"PRIu32" size, %"PRIu32" scan, %"PRIu32" overlap; "
+            "blocks %"PRIu32" caller, %"PRIu32" worker",
+            split.calls[MDEC_SPLIT_DONE], split.calls[MDEC_SPLIT_SMALL],
+            split.calls[MDEC_SPLIT_CORE], split.calls[MDEC_SPLIT_ALIGN],
+            split.calls[MDEC_SPLIT_SIZE], split.calls[MDEC_SPLIT_SCAN],
+            split.calls[MDEC_SPLIT_OVERLAP], split.caller_blocks, split.worker_blocks);
+#endif
+#if CONFIG_PCSX_MDEC_CHECKSUM
+    uint64_t bytes;
+    uint32_t sum = mdec_run_sum(&bytes);
+
+    ESP_LOGI("pcsx", "MDEC output: %"PRIu64" bytes, sum %08"PRIx32, bytes, sum);
 #endif
 }
 
@@ -267,6 +315,25 @@ esp_err_t pcsx_frontend_run(const char *path)
             info.library_name, info.library_version);
 
     retro_init();
+    mdec_run_init();
+#ifdef PCSX_MDEC_RGB24
+    /* Where MDEC decoding runs, before any MDEC output; the vector code
+       stays off if it fails. */
+    mdec_run(rgb24_check, NULL);
+#if CONFIG_PCSX_MDEC_RUN_SPLIT
+    /* The split worker converts too: checked there after the caller. */
+    if (mdec_run_can_fork())
+    {
+        mdec_run_fork(rgb24_check, NULL);
+        mdec_run_join();
+    }
+#endif
+#endif
+    /* The counts cover the game only. */
+    mdec_run_reset();
+#if CONFIG_PCSX_MDEC_RUN_SPLIT
+    mdec_split_reset();
+#endif
 
     void *ram = retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
     size_t ram_size = retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM);

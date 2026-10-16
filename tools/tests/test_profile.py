@@ -58,7 +58,11 @@ class ProfileTest(unittest.TestCase):
     def test_frame_range_threads(self):
         self.run_profile(2, "thread")
 
-    def run_profile(self, cores, sanitizer):
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_frame_range_pc_samples(self):
+        self.run_profile(2, "address,undefined", ["-DCONFIG_PCSX_PROFILE_PC=1"])
+
+    def run_profile(self, cores, sanitizer, defines=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name, text in HEADERS.items():
@@ -68,7 +72,7 @@ class ProfileTest(unittest.TestCase):
             build = subprocess.run([
                 shutil.which("cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-parameter", "-fsanitize=" + sanitizer, "-g",
-                "-DportNUM_PROCESSORS=%d" % cores, "-pthread",
+                "-DportNUM_PROCESSORS=%d" % cores, "-pthread", *defines,
                 "-I" + str(root),
                 "-I" + str(REPO / "components/pcsx_platform"),
                 "-I" + str(REPO / "components/pcsx_platform/include"),

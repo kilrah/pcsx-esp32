@@ -26,6 +26,54 @@ config PCSX_GPU_THREAD_VOUT
         converts each frame, so the emulator does not wait for drawing
         before an update. CPU1 then does the conversion as well.
 
+choice PCSX_MDEC_RUN
+    prompt "Run MDEC output decoding on"
+    default PCSX_MDEC_RUN_CALLER
+    help
+        Where the decoding of an MDEC output DMA (RLE, IDCT and color
+        conversion) runs. The DMA call waits for it in every case, so
+        the guest sees the same results and timing.
+
+config PCSX_MDEC_RUN_CALLER
+    bool "The emulator task"
+
+config PCSX_MDEC_RUN_CPU0
+    bool "A worker task on CPU0"
+
+config PCSX_MDEC_RUN_CPU1
+    bool "A worker task on CPU1"
+    depends on !FREERTOS_UNICORE
+
+config PCSX_MDEC_RUN_SPLIT
+    bool "The emulator task, with a worker task"
+    depends on !FREERTOS_UNICORE
+    help
+        The emulator task and a worker decode the full macroblocks of one
+        DMA at the same time. Calls that do not meet the conditions in
+        mdec_split.h, such as a worker on the emulator task's core, are
+        decoded by the emulator task.
+
+endchoice
+
+config PCSX_MDEC_SPLIT_CORE
+    int "Core of the split worker task"
+    default 1
+    range 0 1
+    depends on PCSX_MDEC_RUN_SPLIT
+
+config PCSX_MDEC_SPLIT_MIN
+    int "Fewest full macroblocks in a split DMA"
+    default 4
+    range 2 4096
+    depends on PCSX_MDEC_RUN_SPLIT
+
+config PCSX_MDEC_CHECKSUM
+    bool "Log a checksum of MDEC output"
+    default n
+    help
+        Debug: sums all bytes that MDEC output DMAs write and logs the sum
+        when the game stops, to compare decoding placements.
+
 config PCSX_RV32REC_CODE_KB
     int "RV32 recompiler code cache size (KiB)"
     default 8192

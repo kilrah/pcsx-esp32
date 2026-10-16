@@ -41,6 +41,8 @@ set(pcsx_core_sources
     "core/plugins/gpu_unai/gpulib_if.cpp"
     "core/frontend/cspace.c"
     "cspace/cspace_rgb565.c"
+    "unai/unai_sprite.c"
+    "unai/unai_poly.c"
     "core/frontend/libretro.c"
     "core/frontend/main.c"
     "core/frontend/plugin.c"
@@ -131,8 +133,11 @@ set_source_files_properties("core/deps/libchdr/deps/miniz-3.1.2/miniz.c"
 set_source_files_properties("core/frontend/cspace.c"
     PROPERTIES COMPILE_DEFINITIONS "HAVE_bgr555_to_rgb565")
 
+# unai/ provides spans for common sprites and polygons.
 set_source_files_properties("core/plugins/gpu_unai/gpulib_if.cpp"
-    PROPERTIES COMPILE_OPTIONS "-Wno-error=deprecated-enum-enum-conversion")
+    PROPERTIES COMPILE_OPTIONS "-Wno-error=deprecated-enum-enum-conversion"
+    COMPILE_DEFINITIONS "PCSX_UNAI_FAST_SPRITES;PCSX_UNAI_FAST_POLYS"
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/unai")
 
 # Keep game paths in the firmware so the startup check also verifies their linkage.
 target_link_options(${COMPONENT_LIB} INTERFACE
@@ -146,12 +151,32 @@ if(CONFIG_IDF_TARGET_ESP32P4)
     set(pcsx_isa "rv32imafc_zicsr_zifencei_zaamo_zalrsc_zba_zbb_zbs_zcb")
     if(NOT "$ENV{PCSX_BOARD}" STREQUAL "espemu")
         string(APPEND pcsx_isa "_xesploop_xespv")
-        target_sources(${COMPONENT_LIB} PRIVATE "cspace/cspace_rgb565_esp_pie.S")
+        target_sources(${COMPONENT_LIB} PRIVATE "cspace/cspace_rgb565_esp_pie.S"
+            "mdec/mdec_rgb24.c" "mdec/mdec_rgb24_esp_pie.S")
         set_source_files_properties("cspace/cspace_rgb565.c"
             PROPERTIES COMPILE_DEFINITIONS "PCSX_CSPACE_ESP_PIE")
+        list(APPEND pcsx_mdec_defs "PCSX_MDEC_RGB24")
+        # 48-byte VRAM line writes in gpulib's do_vram_line()
+        target_sources(${COMPONENT_LIB} PRIVATE "vram/vram_copy48_esp_pie.S")
+        target_include_directories(${COMPONENT_LIB} PRIVATE "vram")
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_VRAM_COPY48)
     endif()
     target_compile_options(${COMPONENT_LIB} PRIVATE "-march=${pcsx_isa}")
 endif()
+
+# MDEC output decoding runs where CONFIG_PCSX_MDEC_RUN says.
+target_sources(${COMPONENT_LIB} PRIVATE "mdec/mdec_run.c")
+list(APPEND pcsx_mdec_defs "PCSX_MDEC_RUN")
+if(CONFIG_PCSX_MDEC_CHECKSUM)
+    list(APPEND pcsx_mdec_defs "PCSX_MDEC_CHECKSUM")
+endif()
+if(CONFIG_PCSX_MDEC_RUN_SPLIT)
+    target_sources(${COMPONENT_LIB} PRIVATE "mdec/mdec_split.c")
+    list(APPEND pcsx_mdec_defs "PCSX_MDEC_SPLIT")
+endif()
+set_source_files_properties("core/libpcsxcore/mdec.c"
+    PROPERTIES COMPILE_DEFINITIONS "${pcsx_mdec_defs}"
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/mdec")
 
 # Keep known upstream warnings visible without failing ESP-IDF's -Werror build.
 target_compile_options(${COMPONENT_LIB} PRIVATE

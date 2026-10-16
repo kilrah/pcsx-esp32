@@ -96,6 +96,31 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
     also after the ranges end.
 - Disable `CONFIG_PCSX_PROFILE_SPLIT` to run without the part timers; `cpu`
   then holds all core time.
+- PC samples: enable `CONFIG_PCSX_PROFILE_PC` with frame ranges.
+  - Each core's PC is sampled at about `CONFIG_PCSX_PROFILE_PC_HZ` per second
+    (default 997; the period is whole microseconds) inside the ranges, on
+    whichever core the code runs.
+  - A timer interrupt on the other core reads the assist_debug PC record
+    (`CONFIG_ESP_SYSTEM_HW_PC_RECORD`), so the sampled core runs no profiling
+    code. The interrupt that samples CPU1 runs on CPU0; disable
+    `CONFIG_PCSX_PROFILE_PC_CPU1` to keep it off CPU0.
+  - Each range logs `PC` per core: `samples`, `generated` (PCs in PSRAM
+    outside the application code, i.e. generated code), `zero` (empty record),
+    `lost` (no free slot within 32 probes of a 4096-slot table).
+    `PCS` lines list `pc:count`.
+  - Group them by core part and function with the map file of the same build:
+
+```sh
+python3 tools/pc-profile.py board.log build-p4/pcsx_esp32.map
+```
+
+  - Parts come from the object file of each function, such as `gte`, `gpu`,
+    `spu`, `mdec`, `cd`, `hw`, `bios`, `rec`, `frontend`, `libc` and `idle`.
+    Time in a called function counts for that function's part.
+  - Samples come at a fixed period, so work that repeats at a related period
+    can be over- or under-counted. `lost` PCs are not in any part, and PCs
+    seen first keep their slots, so with many `lost` the function list is
+    biased.
 - By default, the P4 Nano console uses UART0 and a 4 KiB TX buffer. Messages
   shorter than 512 bytes use one driver call. Longer messages and configurations
   with a secondary console use VFS. A full buffer still blocks the writer.

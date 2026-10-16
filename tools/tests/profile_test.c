@@ -71,6 +71,34 @@ void pcsx_control_set_running(bool running)
 
 #include "pcsx_profile.c"
 
+#if CONFIG_PCSX_PROFILE_PC
+/* The range that PC sampling runs for, or -1. */
+static int pc_range = -1;
+static unsigned pc_inits, pc_logs;
+
+void pcsx_profile_pc_init(unsigned ranges)
+{
+    assert(pc_range < 0);
+    pc_inits++;
+}
+
+void pcsx_profile_pc_begin(unsigned range)
+{
+    pc_range = range;
+}
+
+void pcsx_profile_pc_end(void)
+{
+    pc_range = -1;
+}
+
+void pcsx_profile_pc_log(const char *tag, unsigned range)
+{
+    assert(pc_range < 0);
+    pc_logs++;
+}
+#endif
+
 static esp_err_t sink(const char *json, size_t size)
 {
     return ESP_OK;
@@ -446,6 +474,37 @@ int main(void)
     mock_time += (int64_t)UINT32_MAX + 1;
     pcsx_profile_frame();
     assert(find("0-1 exceeds") && !find("0-1 STAT"));
+
+#if CONFIG_PCSX_PROFILE_PC
+    /* PC sampling runs only inside ranges and stops at a stop inside one. */
+    pc_inits = pc_logs = 0;
+    start("3-5,7-9");
+    assert(pc_inits == 1 && pc_range < 0);
+    run(2);
+    assert(pc_range < 0);
+    run(3);
+    assert(pc_range == 0);
+    run(4);
+    assert(pc_range == 0);
+    run(5);
+    assert(pc_range < 0);
+    run(7);
+    assert(pc_range == 1);
+    /* A stop at the start begins the range again. */
+    pcsx_profile_reset_window();
+    assert(pc_range == 1);
+    run(8);
+    pcsx_profile_reset_window();
+    assert(pc_range < 0);
+    run(9);
+    assert(stops == 1 && pc_range < 0);
+    /* The interrupted range logs nothing. */
+    assert(pc_logs == 1);
+    start("0-2");
+    assert(pc_inits == 2 && pc_range == 0);
+    run(2);
+    assert(pc_range < 0 && pc_logs == 2);
+#endif
 
     /* Periodic reports every 2 s without ranges. */
     start("");

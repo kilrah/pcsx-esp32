@@ -4,6 +4,7 @@
 
 #include "pcsx_profile.h"
 #include "pcsx_control.h"
+#include "pcsx_profile_pc.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -510,6 +511,7 @@ static void log_ranges(void)
         log_window(tag, &r->window, r->elapsed, r->cpu);
         if (r->window.frames && r->elapsed)
             log_tasks(tag, r);
+        pcsx_profile_pc_log(tag, i);
         if (r->outputs[PCSX_PROFILE_OUT_CONVERT].count)
             log_outputs(tag, r->outputs);
         const struct output_stat *yield = &r->outputs[PCSX_PROFILE_OUT_GPU_YIELD];
@@ -588,6 +590,7 @@ static void reset_window(void)
 static void begin_range(void)
 {
     unsigned active[2], started[2];
+    bool begun = false;
 
     portENTER_CRITICAL(&range_lock);
     memcpy(active, output_active, sizeof(active));
@@ -600,12 +603,15 @@ static void begin_range(void)
     portENTER_CRITICAL(&range_lock);
     if (total_frames == ranges[range_next].start)
     {
+        begun = true;
         active_range = range_next;
         for (unsigned i = 0; i < 2; i++)
             if (active[i] || output_active[i] || started[i] != output_started[i])
                 ranges[active_range].disturbed |= i ? PCSX_PROFILE_SCREENSHOT : PCSX_PROFILE_LOG;
     }
     portEXIT_CRITICAL(&range_lock);
+    if (begun)
+        pcsx_profile_pc_begin(range_next);
     reset_window();
 }
 
@@ -617,6 +623,7 @@ static void measure_frame(int64_t now)
 
     if (total_frames == r->end)
     {
+        pcsx_profile_pc_end();
         portENTER_CRITICAL(&range_lock);
         active_range = RANGES;
         portEXIT_CRITICAL(&range_lock);
@@ -653,7 +660,10 @@ static void measure_frame(int64_t now)
 void pcsx_profile_reset_window(void)
 {
     if (range_count && total_frames > ranges[range_next].start)
+    {
         ranges[range_next].interrupted = true;
+        pcsx_profile_pc_end();
+    }
     if (range_count && total_frames == ranges[range_next].start)
     {
         begin_range();
@@ -666,6 +676,7 @@ esp_err_t pcsx_profile_start(pcsx_profile_sink sink, pcsx_profile_drain drain)
 {
     report_sink = sink;
     drain_output = drain;
+    pcsx_profile_pc_end();
     portENTER_CRITICAL(&range_lock);
     active_range = RANGES;
     portEXIT_CRITICAL(&range_lock);
@@ -675,6 +686,7 @@ esp_err_t pcsx_profile_start(pcsx_profile_sink sink, pcsx_profile_drain drain)
     if (range_count)
     {
         ESP_LOGI("pcsx_profile", "Measuring frame ranges %s", CONFIG_PCSX_PROFILE_FRAMES);
+        pcsx_profile_pc_init(range_count);
         begin_range();
         return ESP_OK;
     }

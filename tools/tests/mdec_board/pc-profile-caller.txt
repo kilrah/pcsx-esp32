@@ -1,0 +1,187 @@
+1000-2000 cpu0: 20804 samples every 1003 us
+  note: 1 not stored (no free slot within the probe limit); function shares are biased toward PCs stored early
+  part        samples   share
+  generated      5390   25.9%
+  rec            3891   18.7%
+  mdec           3761   18.1%
+  libc           1657    8.0%
+  bios            953    4.6%
+  interp          887    4.3%
+  idle            780    3.7%
+  spu             677    3.3%
+  events          654    3.1%
+  system          649    3.1%
+  gte             470    2.3%
+  rom             342    1.6%
+  gpu             240    1.2%
+  hw              230    1.1%
+  cd              131    0.6%
+  frontend         44    0.2%
+  rcnt             42    0.2%
+  vout              5    0.0%
+  function                                            part        share
+  putquadrgb24 [mdec.c.obj]                           mdec        10.7%
+  memcpy [memcpy.c.obj]                               libc         7.9%
+  rl2blk [mdec.c.obj]                                 mdec         6.4%
+  cop2_mtc2 [rv32rec.c.obj]                           rec          3.9%
+  esp_cpu_wait_for_intr [cpu.c.obj]                   idle         3.7%
+  exec_syscall [rv32rec.c.obj]                        rec          3.4%
+  do_samples [spu.c.obj]                              spu          3.0%
+  psxBiosException [psxbios.c.obj]                    bios         2.6%
+  cop2_mfc2 [rv32rec.c.obj]                           rec          2.4%
+  irq_test [psxevents.c.obj]                          events       2.3%
+  run_code [rv32rec.c.obj]                            rec          1.7%
+  psxBios_ReturnFromException [psxbios.c.obj]         bios         1.3%
+  gteCheckStall [gte.c.obj]                           gte          1.2%
+  execIOne [psxinterpreter.c.obj]                     interp       1.0%
+  rec_execute_block [rv32rec.c.obj]                   rec          1.0%
+  Cache_WriteBack_Addr [esp_rom_cache_writeback_esp3  system       1.0%
+  yuv2rgb24 [mdec.c.obj]                              mdec         0.9%
+  find_block [rv32rec.c.obj]                          rec          0.8%
+  do_vram_io.constprop.0 [gpu.c.obj]                  gpu          0.7%
+  execIHle [psxinterpreter.c.obj]                     interp       0.7%
+  rec_execute [rv32rec.c.obj]                         rec          0.7%
+  irq_check [rv32rec.c.obj]                           rec          0.6%
+  block_at.isra.0 [rv32rec.c.obj]                     rec          0.6%
+  psxBranchTest [r3000a.c.obj]                        events       0.5%
+  intNotify [psxinterpreter.c.obj]                    interp       0.5%
+  MTC2 [gte.c.obj]                                    gte          0.5%
+  mem_done [rv32rec.c.obj]                            rec          0.5%
+  ram_range [rv32rec.c.obj]                           rec          0.5%
+  MFC2 [gte.c.obj]                                    gte          0.5%
+  rec_notify [rv32rec.c.obj]                          rec          0.4%
+
+1000-2000 cpu1: 20805 samples every 1003 us
+  part        samples   share
+  idle          17129   82.3%
+  vout           2686   12.9%
+  system          880    4.2%
+  libc             51    0.2%
+  rom              32    0.2%
+  gpu              22    0.1%
+  frontend          5    0.0%
+  function                                            part        share
+  esp_cpu_wait_for_intr [cpu.c.obj]                   idle        82.3%
+  bgr888_to_rgb565 [cspace.c.obj]                     vout        12.9%
+  lcd_task [p4_nano_lcd.c.obj]                        system       1.4%
+  p4_nano_osd_draw [p4_nano_osd.c.obj]                system       1.2%
+  Cache_WriteBack_Addr [esp_rom_cache_writeback_esp3  system       0.4%
+  memcpy [memcpy.c.obj]                               libc         0.2%
+  vPortExitCriticalMultiCore [port.c.obj]             system       0.2%
+  xPortEnterCriticalTimeout [port.c.obj]              system       0.2%
+  SysTickIsrHandler [port_systick.c.obj]              system       0.1%
+  gpu_async_thread [gpu_async.c.obj]                  gpu          0.1%
+  p4_nano_osd_update [p4_nano_osd.c.obj]              system       0.1%
+  esp_vApplicationIdleHook [freertos_hooks.c.obj]     idle         0.1%
+  xQueueGenericReset [queue.c.obj]                    system       0.0%
+  spi_hal_setup_trans [spi_hal_iram.c.obj]            system       0.0%
+  rtos_int_exit [portasm.S.obj]                       system       0.0%
+  xQueueCreateCountingSemaphoreStatic [queue.c.obj]   system       0.0%
+  _tee_interrupt_handler [vectors.S.obj]              system       0.0%
+  0x4fc05d2a                                          rom          0.0%
+  renderer_do_cmd_list [gpulib_if.cpp.obj]            gpu          0.0%
+  esp_task_wdt_reset [task_wdt.c.obj]                 system       0.0%
+  vTaskSwitchContext [tasks.c.obj]                    system       0.0%
+  pthread_cond_wait [pthread_cond_var.c.obj]          system       0.0%
+  pthread_cond_timedwait.part.0.isra.0 [pthread_cond  system       0.0%
+  prvIdleTask [tasks.c.obj]                           idle         0.0%
+  flip [pcsx_vout.c.obj]                              vout         0.0%
+  0x4fc05d28                                          rom          0.0%
+  0x4fc05d38                                          rom          0.0%
+  spi_hal_usr_is_done [spi_hal_iram.c.obj]            system       0.0%
+  esp_vApplicationTickHook [freertos_hooks.c.obj]     system       0.0%
+  xQueueSemaphoreTake [queue.c.obj]                   system       0.0%
+
+3000-4200 cpu0: 24836 samples every 1003 us
+  note: 4 not stored (no free slot within the probe limit); function shares are biased toward PCs stored early
+  part        samples   share
+  generated      6529   26.3%
+  rec            4567   18.4%
+  mdec           4398   17.7%
+  libc           2093    8.4%
+  bios           1115    4.5%
+  interp         1018    4.1%
+  idle            934    3.8%
+  events          828    3.3%
+  system          770    3.1%
+  spu             758    3.1%
+  gte             599    2.4%
+  rom             421    1.7%
+  hw              297    1.2%
+  gpu             260    1.0%
+  cd              138    0.6%
+  frontend         58    0.2%
+  rcnt             39    0.2%
+  vout             10    0.0%
+  function                                            part        share
+  putquadrgb24 [mdec.c.obj]                           mdec        10.6%
+  memcpy [memcpy.c.obj]                               libc         8.4%
+  rl2blk [mdec.c.obj]                                 mdec         6.1%
+  esp_cpu_wait_for_intr [cpu.c.obj]                   idle         3.8%
+  cop2_mtc2 [rv32rec.c.obj]                           rec          3.6%
+  exec_syscall [rv32rec.c.obj]                        rec          3.3%
+  do_samples [spu.c.obj]                              spu          2.8%
+  psxBiosException [psxbios.c.obj]                    bios         2.5%
+  irq_test [psxevents.c.obj]                          events       2.4%
+  cop2_mfc2 [rv32rec.c.obj]                           rec          2.2%
+  run_code [rv32rec.c.obj]                            rec          1.7%
+  psxBios_ReturnFromException [psxbios.c.obj]         bios         1.4%
+  gteCheckStall [gte.c.obj]                           gte          1.4%
+  Cache_WriteBack_Addr [esp_rom_cache_writeback_esp3  system       1.1%
+  execIOne [psxinterpreter.c.obj]                     interp       1.1%
+  rec_execute_block [rv32rec.c.obj]                   rec          0.9%
+  find_block [rv32rec.c.obj]                          rec          0.9%
+  yuv2rgb24 [mdec.c.obj]                              mdec         0.9%
+  block_at.isra.0 [rv32rec.c.obj]                     rec          0.8%
+  execIHle [psxinterpreter.c.obj]                     interp       0.7%
+  rec_execute [rv32rec.c.obj]                         rec          0.7%
+  do_vram_io.constprop.0 [gpu.c.obj]                  gpu          0.7%
+  irq_check [rv32rec.c.obj]                           rec          0.6%
+  ram_range [rv32rec.c.obj]                           rec          0.5%
+  MFC2 [gte.c.obj]                                    gte          0.5%
+  intNotify [psxinterpreter.c.obj]                    interp       0.5%
+  MTC2 [gte.c.obj]                                    gte          0.5%
+  mem_done [rv32rec.c.obj]                            rec          0.5%
+  psxException [r3000a.c.obj]                         events       0.5%
+  psxBranchTest [r3000a.c.obj]                        events       0.4%
+
+3000-4200 cpu1: 24837 samples every 1003 us
+  part        samples   share
+  idle          20381   82.1%
+  vout           3246   13.1%
+  system         1069    4.3%
+  libc             54    0.2%
+  rom              52    0.2%
+  gpu              29    0.1%
+  frontend          6    0.0%
+  function                                            part        share
+  esp_cpu_wait_for_intr [cpu.c.obj]                   idle        82.0%
+  bgr888_to_rgb565 [cspace.c.obj]                     vout        13.0%
+  lcd_task [p4_nano_lcd.c.obj]                        system       1.3%
+  p4_nano_osd_draw [p4_nano_osd.c.obj]                system       1.3%
+  Cache_WriteBack_Addr [esp_rom_cache_writeback_esp3  system       0.4%
+  memcpy [memcpy.c.obj]                               libc         0.2%
+  xPortEnterCriticalTimeout [port.c.obj]              system       0.2%
+  vPortExitCriticalMultiCore [port.c.obj]             system       0.1%
+  gpu_async_thread [gpu_async.c.obj]                  gpu          0.1%
+  esp_vApplicationIdleHook [freertos_hooks.c.obj]     idle         0.1%
+  rtos_int_exit [portasm.S.obj]                       system       0.1%
+  spi_hal_setup_trans [spi_hal_iram.c.obj]            system       0.1%
+  vTaskSwitchContext [tasks.c.obj]                    system       0.1%
+  esp_cpu_compare_and_set [cpu.c.obj]                 system       0.1%
+  p4_nano_osd_update [p4_nano_osd.c.obj]              system       0.1%
+  xQueueGenericReset [queue.c.obj]                    system       0.1%
+  SysTickIsrHandler [port_systick.c.obj]              system       0.1%
+  0x4fc05d2a                                          rom          0.0%
+  esp_task_wdt_reset [task_wdt.c.obj]                 system       0.0%
+  xQueueCreateCountingSemaphoreStatic [queue.c.obj]   system       0.0%
+  xQueueGenericSend [queue.c.obj]                     system       0.0%
+  _global_interrupt_handler [interrupt.c.obj]         system       0.0%
+  idle_hook_cb [task_wdt.c.obj]                       system       0.0%
+  xTaskCheckForTimeOut [tasks.c.obj]                  system       0.0%
+  flip [pcsx_vout.c.obj]                              vout         0.0%
+  panel_io_spi_tx_color [esp_lcd_panel_io_spi.c.obj]  system       0.0%
+  pthread_cond_timedwait.part.0.isra.0 [pthread_cond  system       0.0%
+  renderer_do_cmd_list [gpulib_if.cpp.obj]            gpu          0.0%
+  xQueueSemaphoreTake [queue.c.obj]                   system       0.0%
+  _tee_interrupt_handler [vectors.S.obj]              system       0.0%

@@ -12,3 +12,9 @@ entries:
     if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
         sio:Mcd1Data (pcsx_extram_bss)
         sio:Mcd2Data (pcsx_extram_bss)
+
+[mapping:pcsx_mdec_split]
+archive: libpcsx.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        mdec_split:starts (pcsx_extram_bss)

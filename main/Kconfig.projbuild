@@ -32,6 +32,29 @@ config PCSX_PROFILE_FRAMES
         set, periodic reports stop. After the last range, the results are
         printed and the game stops.
 
+config PCSX_PROFILE_PC
+    bool "Sample CPU program counters in frame ranges"
+    default n
+    depends on ESP_SYSTEM_HW_PC_RECORD && !FREERTOS_UNICORE
+    help
+        Samples the PC of each core in the ranges of
+        CONFIG_PCSX_PROFILE_FRAMES. A timer interrupt on the other core
+        reads the PC record of assist_debug, so the sampled core runs no
+        profiling code. tools/pc-profile.py groups the samples.
+
+config PCSX_PROFILE_PC_HZ
+    int "PC samples per second on each core"
+    default 997
+    range 10 20000
+    depends on PCSX_PROFILE_PC
+
+config PCSX_PROFILE_PC_CPU1
+    bool "Also sample CPU1"
+    default y
+    depends on PCSX_PROFILE_PC
+    help
+        The interrupt that samples CPU1 runs on CPU0.
+
 config PCSX_VIDEO_RGB565
     bool
     help
