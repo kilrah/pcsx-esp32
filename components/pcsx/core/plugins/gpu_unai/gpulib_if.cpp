@@ -251,6 +251,9 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
       cmd = -1;
       break;
     }
+#ifdef PCSX_UNAI_FAST_POLYS
+    unai_poly_checked = 0;
+#endif
 
     #define PRIM cmd
     gpu_unai.PacketBuffer.U4[0] = list[0];

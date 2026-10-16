@@ -298,10 +298,22 @@ endtile:
 	}
 }
 
+#ifdef PCSX_UNAI_FAST_FILL
+#include "unai_fill.h"
+#endif
+
 template<int CF>
 static noinline void gpuTileDriverFn(le16_t *pDst, u16 data, u32 count,
 	const gpu_unai_inner_t &inn)
 {
+#ifdef PCSX_UNAI_FAST_FILL
+	// Plain fills may go to other hardware
+	if (!CF_MASKCHECK && !CF_BLEND && unai_fill && !ProgressiveInterlaceEnabled() &&
+	    gpu_unai.inn.ilace_mask <= 1 &&
+	    unai_fill((uint16_t *)gpu_unai.vram, (pDst - gpu_unai.vram) & 1023, inn.y0, count,
+	      inn.y1 - inn.y0, CF_MASKSET ? data | 0x8000 : data, gpu_unai.inn.ilace_mask + 1))
+		return;
+#endif
 	const int li=gpu_unai.inn.ilace_mask;
 	const int pi=(ProgressiveInterlaceEnabled()?(gpu_unai.inn.ilace_mask+1):0);
 	const int pif=(ProgressiveInterlaceEnabled()?(gpu_unai.prog_ilace_flag?(gpu_unai.inn.ilace_mask+1):0):1);
@@ -485,6 +497,22 @@ static void SpriteMaybeAsm(le16_t *pPixel, u32 count, const u8 *pTxt_base,
 }
 #endif // __arm__
 
+#ifdef PCSX_UNAI_FAST_SPRITES
+#include "unai_sprite.h"
+
+// Port spans for 4 and 8 bpp sprites without lighting, blending or masks
+template<int CF>
+static void SpriteMaybeFast(le16_t *pPixel, u32 count, const u8 *pTxt_base,
+        const gpu_unai_inner_t &inn)
+{
+  if ((CF == 0x20 || CF == 0x40) && unai_sprite_fast((uint16_t *)gpu_unai.vram,
+      (uint16_t *)pPixel, count, pTxt_base, (const uint16_t *)inn.CBA, inn.u, inn.v,
+      inn.y0, inn.y1, inn.ilace_mask, inn.mask_v00u, CF == 0x20 ? 4 : 8))
+    return;
+  gpuSpriteDriverFn<CF>(pPixel, count, pTxt_base, inn);
+}
+#endif
+
 static void SpriteNULL(le16_t *pPixel, u32 count, const u8 *pTxt_base,
 	const gpu_unai_inner_t &inn)
 {
@@ -503,6 +531,8 @@ static void SpriteNULL(le16_t *pPixel, u32 count, const u8 *pTxt_base,
 #define TN     SpriteNULL
 #ifdef __arm__
 #define TA(cf) SpriteMaybeAsm<(cf)>
+#elif defined(PCSX_UNAI_FAST_SPRITES)
+#define TA(cf) SpriteMaybeFast<(cf)>
 #else
 #define TA(cf) TI(cf)
 #endif
@@ -794,8 +824,39 @@ static void PolyNULL(const gpu_unai_t &gpu_unai, le16_t *pDst, u32 count, s32 y)
 //  Polygon innerloops driver
 typedef void (*PP)(const gpu_unai_t &gpu_unai, le16_t *pDst, u32 count, s32 y);
 
+#ifdef PCSX_UNAI_FAST_POLYS
+#include "unai_poly.h"
+
+// unai_poly_inn mirrors the start of gpu_unai_inner_t
+#define POLY_INN(a, b) static_assert(offsetof(gpu_unai_inner_t, a) == \
+    offsetof(unai_poly_inn, b), "unai_poly_inn " #b)
+POLY_INN(TBA, tba); POLY_INN(CBA, cba); POLY_INN(u, u); POLY_INN(v, v);
+POLY_INN(mask_v00u, mask_v00u); POLY_INN(u_inc, u_inc); POLY_INN(v_inc, v_inc);
+POLY_INN(bgr0888, bgr0888); POLY_INN(gCol, gcol); POLY_INN(gInc, ginc);
+POLY_INN(PixelData, pixel);
+#undef POLY_INN
+
+// Port span for the CF values unai_poly.h lists, else gpuPolySpanFn
+template<int CF>
+static void PolySpanPort(const gpu_unai_t &gpu_unai, le16_t *pDst, u32 count, s32 y)
+{
+  if (!unai_poly_span(CF, (uint16_t *)pDst, count, (const unai_poly_inn *)&gpu_unai.inn,
+      gpu_unai.DitherLut16, y))
+    gpuPolySpanFn<CF>(gpu_unai, pDst, count, y);
+}
+
+template<int CF, bool PORT = UNAI_POLY_HAS(CF)>
+struct PolySpanFast { static constexpr PP fn = gpuPolySpanFn<CF>; };
+template<int CF>
+struct PolySpanFast<CF, true> { static constexpr PP fn = PolySpanPort<CF>; };
+#endif
+
 // Template instantiation helper macros
+#ifdef PCSX_UNAI_FAST_POLYS
+#define TI(cf) PolySpanFast<(cf)>::fn
+#else
 #define TI(cf) gpuPolySpanFn<(cf)>
+#endif
 #define TN     PolyNULL
 #ifdef __arm__
 #define TA(cf) PolySpanMaybeAsm<(cf)>

@@ -19,6 +19,15 @@
  ***************************************************************************/
 
 #include "mdec.h"
+#ifdef PCSX_MDEC_RGB24
+#include "mdec_rgb24.h"
+#endif
+#ifdef PCSX_MDEC_RUN
+#include "mdec_run.h"
+#endif
+#ifdef PCSX_MDEC_SPLIT
+#include "mdec_split.h"
+#endif
 
 /* memory speed is 1 byte per MDEC_BIAS psx clock
  * That mean (PSXCLK / MDEC_BIAS) B/s
@@ -430,7 +439,7 @@ static inline void putquadrgb24(u8 * image, int *Yblk, int Cr, int Cb) {
 	image[17 * 3 + 2] = CLAMP_SCALE8(Y + B);
 }
 
-static void yuv2rgb24(int *blk, u8 *image) {
+static void yuv2rgb24_c(int *blk, u8 *image) {
 	int x, y;
 	int *Yblk = blk + DSIZE2 * 2;
 	int *Crblk = blk;
@@ -452,6 +461,66 @@ static void yuv2rgb24(int *blk, u8 *image) {
 		}
 	}
 }
+
+static void yuv2rgb24(int *blk, u8 *image) {
+#ifdef PCSX_MDEC_RGB24
+	if (!Config.Mdec && mdec_rgb24(blk, image))
+		return;
+#endif
+	yuv2rgb24_c(blk, image);
+}
+
+#ifdef PCSX_MDEC_RGB24
+/* The C conversion in color mode, for mdec_rgb24_check() */
+void mdec_rgb24_core(int *blk, u8 *image) {
+	int bw = Config.Mdec;
+
+	Config.Mdec = 0;
+	yuv2rgb24_c(blk, image);
+	Config.Mdec = bw;
+}
+#endif
+
+#ifdef PCSX_MDEC_SPLIT
+/* The words rl2blk() reads for count macroblocks, without decoding */
+int mdec_split_scan(const u16 *rl, int count, const u16 **start) {
+	uintptr_t low = (uintptr_t)psxRegs.ptrs.psxM, high = low + 0x200000;
+	int i, b, k, v;
+
+	if ((uintptr_t)rl < low)
+		return 0;
+	for (i = 0; i < count; i++) {
+		start[i] = rl;
+		for (b = 0; b < 6; b++) {
+			// the DC word, then codes up to the end code or past 63
+			if ((uintptr_t)(rl + 1) > high)
+				return 0;
+			rl++;
+			for (k = 0;;) {
+				if ((uintptr_t)(rl + 1) > high)
+					return 0;
+				v = SWAP16(*rl); rl++;
+				if (v == MDEC_END_OF_DATA) break;
+				k += RLE_RUN(v) + 1;
+				if (k > 63) break;
+			}
+		}
+	}
+	start[count] = rl;
+	return 1;
+}
+
+/* One full macroblock as the loops in dma1_decode() write it */
+void mdec_split_block(const u16 *rl, u8 *image) {
+	int blk[DSIZE2 * 6] __attribute__((aligned(16)));
+
+	rl2blk(blk, rl);
+	if (mdec.reg0 & MDEC0_RGB24)
+		yuv2rgb15(blk, (u16 *)image);
+	else
+		yuv2rgb24(blk, image);
+}
+#endif
 
 void mdecInit(void) {
 	memset(&mdec, 0, sizeof(mdec));
@@ -562,37 +631,20 @@ void mdec0Interrupt()
 #define SIZE_OF_24B_BLOCK (16*16*3)
 #define SIZE_OF_16B_BLOCK (16*16*2)
 
-void psxDma1(u32 adr, u32 bcr, u32 chcr) {
-	u32 words, words_max = 0;
-	int blk[DSIZE2 * 6];
-	u8 * image;
+struct dma1_job {
+	u8 *image;
 	int size;
+};
 
-	if (chcr != 0x01000200) {
-		log_unhandled("mdec1: invalid dma %08x\n", chcr);
-		return;
-	}
-
-	words = (bcr >> 16) * (bcr & 0xffff);
-	/* size in byte */
-	size = words * 4;
-
-	if (!(mdec.reg1 & MDEC1_BUSY)) {
-		/* add to pending */
-		mdec.pending_dma1.adr = adr;
-		mdec.pending_dma1.bcr = bcr;
-		mdec.pending_dma1.chcr = chcr;
-		/* do not free the dma */
-		return;
-	}
-
-	adr &= ~3;
-	image = getDmaRam(adr, &words_max);
-	if (image == INVALID_PTR || words > words_max) {
-		log_unhandled("bad dma1 madr %x\n", adr);
-		HW_DMA1_CHCR &= SWAP32(~0x01000000);
-		return;
-	}
+/* The decoding of psxDma1(), run by mdec_run() when built with it. */
+static void dma1_decode(void *arg) {
+	struct dma1_job *job = arg;
+	int blk[DSIZE2 * 6] __attribute__((aligned(16)));
+	u8 *image = job->image;
+	int size = job->size;
+#ifdef PCSX_MDEC_SPLIT
+	int n;
+#endif
 
 	if (mdec.reg0 & MDEC0_RGB24) {
 		/* 16 bits decoding
@@ -609,6 +661,11 @@ void psxDma1(u32 adr, u32 bcr, u32 chcr) {
 			mdec.block_buffer_pos = 0;
 		}
 
+#ifdef PCSX_MDEC_SPLIT
+		n = mdec_split(&mdec.rl, image, size / SIZE_OF_16B_BLOCK, SIZE_OF_16B_BLOCK);
+		image += n * SIZE_OF_16B_BLOCK;
+		size -= n * SIZE_OF_16B_BLOCK;
+#endif
 		while(size >= SIZE_OF_16B_BLOCK) {
 			mdec.rl = rl2blk(blk, mdec.rl);
 			yuv2rgb15(blk, (u16 *)image);
@@ -638,6 +695,11 @@ void psxDma1(u32 adr, u32 bcr, u32 chcr) {
 			mdec.block_buffer_pos = 0;
 		}
 
+#ifdef PCSX_MDEC_SPLIT
+		n = mdec_split(&mdec.rl, image, size / SIZE_OF_24B_BLOCK, SIZE_OF_24B_BLOCK);
+		image += n * SIZE_OF_24B_BLOCK;
+		size -= n * SIZE_OF_24B_BLOCK;
+#endif
 		while(size >= SIZE_OF_24B_BLOCK) {
 			mdec.rl = rl2blk(blk, mdec.rl);
 			yuv2rgb24(blk, image);
@@ -652,6 +714,52 @@ void psxDma1(u32 adr, u32 bcr, u32 chcr) {
 			mdec.block_buffer_pos = mdec.block_buffer + size;
 		}
 	}
+	job->size = size;
+}
+
+void psxDma1(u32 adr, u32 bcr, u32 chcr) {
+	u32 words, words_max = 0;
+	struct dma1_job job;
+	u8 * image;
+	int size;
+
+	if (chcr != 0x01000200) {
+		log_unhandled("mdec1: invalid dma %08x\n", chcr);
+		return;
+	}
+
+	words = (bcr >> 16) * (bcr & 0xffff);
+	/* size in byte */
+	size = words * 4;
+
+	if (!(mdec.reg1 & MDEC1_BUSY)) {
+		/* add to pending */
+		mdec.pending_dma1.adr = adr;
+		mdec.pending_dma1.bcr = bcr;
+		mdec.pending_dma1.chcr = chcr;
+		/* do not free the dma */
+		return;
+	}
+
+	adr &= ~3;
+	image = getDmaRam(adr, &words_max);
+	if (image == INVALID_PTR || words > words_max) {
+		log_unhandled("bad dma1 madr %x\n", adr);
+		HW_DMA1_CHCR &= SWAP32(~0x01000000);
+		return;
+	}
+
+	job.image = image;
+	job.size = size;
+#ifdef PCSX_MDEC_RUN
+	mdec_run(dma1_decode, &job);
+#else
+	dma1_decode(&job);
+#endif
+	size = job.size;
+#ifdef PCSX_MDEC_CHECKSUM
+	mdec_run_checksum(image, words * 4);
+#endif
 	if (size < 0)
 		log_unhandled("mdec: bork\n");
 	

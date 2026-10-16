@@ -14,6 +14,9 @@
 #include <stdint.h>
 #include <string.h>
 #include "../../include/compiler_features.h"
+#ifdef PCSX_VRAM_COPY48
+#include "vram_copy48.h"
+#endif
 
 //#define RAW_FB_DISPLAY
 
@@ -179,6 +182,11 @@ static inline void do_vram_line(uint16_t *vram_, int x, int y,
     memcpy(mem, vram, l * 2);
   else if (unlikely(r6))
     cpy_mask(vram, mem, l, r6);
+#ifdef PCSX_VRAM_COPY48
+  /* 24 pixels: one line of 16 pixels at 24 bpp */
+  else if (l == 24 && !(((uintptr_t)vram | (uintptr_t)mem) & 15))
+    vram_copy48_esp_pie(vram, mem);
+#endif
   else
     memcpy(vram, mem, l * 2);
 }
