@@ -286,6 +286,11 @@ bool pcsx_board_frame_output(void)
     return false;
 }
 
+bool pcsx_board_vram_fill(uint16_t *vram, int x, int y, int w, int h, uint16_t color, int step)
+{
+    return false;
+}
+
 int pcsx_board_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch)
 {
     return -1;
@@ -299,6 +304,10 @@ void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t 
 void *pcsx_board_frame_task(void)
 {
     return NULL;
+}
+
+void pcsx_board_prefetch(const void *ram, size_t ram_size, const void *vram, size_t vram_size)
+{
 }
 
 void pcsx_board_drain_output(void)

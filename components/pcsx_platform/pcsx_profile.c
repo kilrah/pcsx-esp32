@@ -50,7 +50,7 @@ struct window
 };
 
 static struct window window;
-static uint32_t code_used, code_size, code_flushes;
+static uint32_t code_used, code_size, code_flushes, code_compiles;
 static uint32_t total_frames, sequence, width, height, fps_millihz, sample_rate, region;
 static int64_t start_us;
 static pcsx_profile_sink report_sink;
@@ -97,6 +97,11 @@ static struct range
     struct task_time tasks[RANGE_TASKS];
     /* Totals at the start, then the range values. */
     struct output_stat outputs[PCSX_PROFILE_OUTPUTS];
+    /* Code cache counters at the start, then the changes; use at the end. */
+    uint32_t jit_flushes, jit_compiles, jit_used;
+    /* State after the range, from the check hook. */
+    bool checked;
+    struct pcsx_profile_state state;
 } ranges[RANGES];
 static unsigned range_count, range_next;
 /* Orders marks from other tasks with the end of a range. */
@@ -106,6 +111,19 @@ static unsigned active_range = RANGES;
 static unsigned output_active[2], output_started[2];
 /* Dump completion is not reported; later ranges stay disturbed until reboot. */
 static uint32_t watchdogs;
+/* A range requested at run time: another task fills it (WRITING), the
+   frontend task takes it (READY) and owns it until the range ends. */
+enum
+{
+    MEASURE_IDLE,
+    MEASURE_WRITING,
+    MEASURE_READY,
+    MEASURE_ACTIVE
+};
+#define MEASURE_MAX_FRAMES 1000000
+static unsigned measure_state;
+static uint32_t measure_warmup, measure_frames, measure_count;
+static pcsx_profile_check check_state;
 
 void pcsx_profile_record(enum pcsx_profile_phase phase, uint32_t duration_us)
 {
@@ -511,6 +529,17 @@ static void log_ranges(void)
         log_window(tag, &r->window, r->elapsed, r->cpu);
         if (r->window.frames && r->elapsed)
             log_tasks(tag, r);
+        if (code_size)
+            ESP_LOGI("pcsx_profile", "%sJIT code=%"PRIu32"/%"PRIu32"KiB flushes=+%"PRIu32
+                    " compiles=+%"PRIu32, tag, r->jit_used / 1024, code_size / 1024,
+                    r->jit_flushes, r->jit_compiles);
+        if (r->checked && r->state.mdec)
+            ESP_LOGI("pcsx_profile", "%sCRC vram=%08"PRIx32" ram=%08"PRIx32" mdec=%08"PRIx32
+                    " mdec_bytes=%"PRIu64, tag, r->state.vram_crc, r->state.ram_crc,
+                    r->state.mdec_sum, r->state.mdec_bytes);
+        else if (r->checked)
+            ESP_LOGI("pcsx_profile", "%sCRC vram=%08"PRIx32" ram=%08"PRIx32, tag,
+                    r->state.vram_crc, r->state.ram_crc);
         pcsx_profile_pc_log(tag, i);
         if (r->outputs[PCSX_PROFILE_OUT_CONVERT].count)
             log_outputs(tag, r->outputs);
@@ -600,6 +629,8 @@ static void begin_range(void)
         drain_output();
     sample_tasks();
     sample_outputs(ranges[range_next].outputs);
+    ranges[range_next].jit_flushes = code_flushes;
+    ranges[range_next].jit_compiles = code_compiles;
     portENTER_CRITICAL(&range_lock);
     if (total_frames == ranges[range_next].start)
     {
@@ -615,8 +646,31 @@ static void begin_range(void)
     reset_window();
 }
 
+/* Takes a requested range between frames; the next frame is the first one
+   counted. After a stop and a load, that is the first frame after the load,
+   as with a boot load of the same range. */
+static void start_measure(void)
+{
+    struct range *r = &ranges[0];
+
+    if (range_count || __atomic_load_n(&measure_state, __ATOMIC_ACQUIRE) != MEASURE_READY)
+        return;
+    memset(ranges, 0, sizeof(ranges));
+    r->start = total_frames + measure_warmup;
+    r->end = r->start + measure_frames;
+    range_count = 1;
+    range_next = 0;
+    __atomic_store_n(&measure_state, MEASURE_ACTIVE, __ATOMIC_RELAXED);
+    ESP_LOGI("pcsx_profile", "Measure %"PRIu32": frames %"PRIu32"-%"PRIu32,
+            ++measure_count, r->start, r->end);
+    pcsx_profile_pc_init(1);
+    if (!measure_warmup)
+        begin_range();
+}
+
 /* Keeps one window per range and logs nothing until the last range ends,
-   then stops the game. Frames after start, up to end, are counted. */
+   then stops the game or takes a waiting request. Frames after start, up to
+   end, are counted. */
 static void measure_frame(int64_t now)
 {
     struct range *r = &ranges[range_next];
@@ -638,6 +692,13 @@ static void measure_frame(int64_t now)
             end_tasks(r);
             end_outputs(r->outputs);
         }
+        r->jit_flushes = code_flushes - r->jit_flushes;
+        r->jit_compiles = code_compiles - r->jit_compiles;
+        r->jit_used = code_used;
+        /* After the elapsed time is taken; a next range begins after it. */
+        r->checked = check_state != NULL;
+        if (check_state)
+            check_state(&r->state);
         r->watchdogs = __atomic_load_n(&watchdogs, __ATOMIC_RELAXED);
         if (r->watchdogs)
             r->disturbed |= PCSX_PROFILE_WATCHDOG;
@@ -648,7 +709,16 @@ static void measure_frame(int64_t now)
             log_ranges();
             range_count = 0;
             reset_window();
+            unsigned active = MEASURE_ACTIVE;
+            __atomic_compare_exchange_n(&measure_state, &active, MEASURE_IDLE, false,
+                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            /* Stop before checking for a request, so a concurrent resume is not lost. */
             pcsx_control_set_running(false);
+            if (__atomic_load_n(&measure_state, __ATOMIC_ACQUIRE) == MEASURE_READY)
+            {
+                pcsx_control_set_running(true);
+                start_measure();
+            }
             return;
         }
         r++;
@@ -670,6 +740,7 @@ void pcsx_profile_reset_window(void)
         return;
     }
     reset_window();
+    start_measure();
 }
 
 esp_err_t pcsx_profile_start(pcsx_profile_sink sink, pcsx_profile_drain drain)
@@ -704,11 +775,12 @@ uint32_t pcsx_profile_rate_millihz(void)
     return __atomic_load_n(&fps_millihz, __ATOMIC_RELAXED);
 }
 
-void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes)
+void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes, uint32_t compiles)
 {
     __atomic_store_n(&code_used, used, __ATOMIC_RELAXED);
     __atomic_store_n(&code_size, size, __ATOMIC_RELAXED);
     __atomic_store_n(&code_flushes, flushes, __ATOMIC_RELAXED);
+    code_compiles = compiles;
 }
 
 uint32_t pcsx_profile_code_cache_usage(uint32_t *used, uint32_t *flushes)
@@ -716,6 +788,25 @@ uint32_t pcsx_profile_code_cache_usage(uint32_t *used, uint32_t *flushes)
     *used = __atomic_load_n(&code_used, __ATOMIC_RELAXED);
     *flushes = __atomic_load_n(&code_flushes, __ATOMIC_RELAXED);
     return __atomic_load_n(&code_size, __ATOMIC_RELAXED);
+}
+
+void pcsx_profile_set_check(pcsx_profile_check check)
+{
+    check_state = check;
+}
+
+bool pcsx_profile_measure(uint32_t warmup, uint32_t frames)
+{
+    unsigned idle = MEASURE_IDLE;
+
+    if (!frames || warmup > MEASURE_MAX_FRAMES || frames > MEASURE_MAX_FRAMES
+            || !__atomic_compare_exchange_n(&measure_state, &idle, MEASURE_WRITING, false,
+                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return false;
+    measure_warmup = warmup;
+    measure_frames = frames;
+    __atomic_store_n(&measure_state, MEASURE_READY, __ATOMIC_RELEASE);
+    return true;
 }
 
 esp_err_t pcsx_profile_frame(void)
@@ -728,7 +819,9 @@ esp_err_t pcsx_profile_frame(void)
         measure_frame(now);
         return ESP_OK;
     }
-    return now - start_us >= 2000000 ? report(now) : ESP_OK;
+    esp_err_t result = now - start_us >= 2000000 ? report(now) : ESP_OK;
+    start_measure();
+    return result;
 }
 
 bool pcsx_profile_quiet(void)

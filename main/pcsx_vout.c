@@ -186,6 +186,14 @@ bool pcsx_vout_async(void)
     return enabled;
 }
 
+void pcsx_vout_reset(void)
+{
+#if CONFIG_PCSX_GPU_THREAD_VOUT && CONFIG_PCSX_VIDEO_RGB565 && CONFIG_PCSX_VIDEO_OUTPUT
+    memset(drawn, 0xff, sizeof(drawn));
+#endif
+    seen = __atomic_load_n(&converted, __ATOMIC_RELAXED);
+}
+
 bool pcsx_vout_frames(unsigned *width, unsigned *height)
 {
     uint32_t count = __atomic_load_n(&converted, __ATOMIC_RELAXED);

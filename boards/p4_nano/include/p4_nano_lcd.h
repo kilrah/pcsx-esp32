@@ -27,7 +27,11 @@ void p4_nano_lcd_frame_submit(int index, unsigned width, unsigned height, size_t
 /* The task that sends panel buffers. */
 void *p4_nano_lcd_task(void);
 
-/* Captures a completed panel frame and prints it as base64 RGB565. */
-esp_err_t p4_nano_lcd_screenshot(void);
+/* Captures a completed panel frame and prints it as base64 RGB565; with
+   deflate, as a raw deflate stream when that is smaller. */
+esp_err_t p4_nano_lcd_screenshot(bool deflate);
+/* Captures like a screenshot and logs the CRC32 of the RGB565 picture and of
+   the rows between the status bars as 8-bit RGB. */
+esp_err_t p4_nano_lcd_screen_crc(void);
 
 #endif

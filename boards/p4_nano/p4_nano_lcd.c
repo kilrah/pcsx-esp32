@@ -2,10 +2,15 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "p4_nano_cache.h"
+#include "p4_nano_deflate.h"
 #include "p4_nano_console.h"
+#include "p4_nano_crc.h"
 #include "p4_nano_frames.h"
 #include "p4_nano_lcd.h"
+#include "p4_nano_menu.h"
 #include "p4_nano_osd.h"
+#include "p4_nano_ppa.h"
 #include "pcsx_profile.h"
 
 #include <stdbool.h>
@@ -88,8 +93,28 @@ static uint16_t *buffers[LCD_BUFFERS];
 static enum buffer_state state[LCD_BUFFERS];
 /* Geometry last drawn into each buffer. Borders stay black until it changes. */
 static struct geometry drawn[LCD_BUFFERS];
-/* Status rows of each buffer without the overlay: top, then bottom. */
-static uint16_t *status_rows[LCD_BUFFERS];
+#if CONFIG_PCSX_P4_OSD
+/* Status bars on black, top then bottom, covering rows the buffers also
+   hold. Only the LCD task draws and sends them; they are drawn only
+   between sends. Dirty until both are sent after the last draw. */
+#define BAR_BYTES (P4_NANO_OSD_ROWS * LCD_WIDTH * 2)
+_Static_assert(BAR_BYTES == 9600 && BAR_BYTES % LCD_ALIGN == 0, "status bar size");
+_Static_assert((P4_NANO_OSD_BOTTOM - P4_NANO_OSD_ROWS) * LCD_WIDTH * 2 == 134400,
+        "game rows between the bars");
+static uint16_t *bars;
+static bool bars_dirty = true;
+#endif
+#if CONFIG_PCSX_P4_OSD_BLEND
+/* The bars blended over the top and bottom rows of the last frame sent
+   (or of its failed successor), written only by the PPA. Clean bars are
+   on the panel over that frame; a failed blend or send leaves them dirty. */
+static uint16_t *shown_bars;
+static ppa_client_handle_t blend;
+/* Given once per finished blend. */
+static SemaphoreHandle_t blended;
+/* Given with the engine token. */
+static SemaphoreHandle_t blend_ready;
+#endif
 /* Last buffer sent, for status updates without new frames; -1 for none. */
 static int last_sent = -1;
 static volatile uint32_t sent_frames;
@@ -151,6 +176,8 @@ static bool transfer_done(esp_lcd_panel_io_handle_t io,
 static bool scale_done(ppa_client_handle_t client, ppa_event_data_t *event, void *context)
 {
     BaseType_t woken = pdFALSE;
+    /* job belongs to the next scale once scale_idle is given. */
+    int source = job.source;
 
     scale_us = esp_timer_get_time() - job.start_us;
     scale_measured = true;
@@ -164,12 +191,12 @@ static bool scale_done(ppa_client_handle_t client, ppa_event_data_t *event, void
         }
     state[job.target] = BUFFER_READY;
     lcd_frame[job.target] = job.frame;
-    if (job.source >= 0)
-        p4_nano_frames_release(&frames, job.source);
+    if (source >= 0)
+        p4_nano_frames_release(&frames, source);
     portEXIT_CRITICAL_ISR(&lock);
     xSemaphoreGiveFromISR(scale_idle, &woken);
     vTaskNotifyGiveFromISR(task, &woken);
-    if (job.source >= 0)
+    if (source >= 0)
         xSemaphoreGiveFromISR(frame_freed, &woken);
     if (output_task)
         vTaskNotifyGiveFromISR(output_task, &woken);
@@ -189,13 +216,22 @@ static void acquire_scale(void)
     }
 }
 
-static esp_err_t draw_rows(const uint16_t *frame, int y0, int y1)
+/* Sends rows y0 to y1 from pixels and waits until the SPI is done. After
+   an error, collects the chunks already queued (a call without a command
+   sends nothing), so the pixels are free again; that must not fail. */
+static esp_err_t send_rows(const uint16_t *pixels, int y0, int y1)
 {
-    esp_err_t result = esp_lcd_panel_draw_bitmap(panel, 0, y0, LCD_WIDTH, y1,
-            frame + y0 * LCD_WIDTH);
+    esp_err_t result = esp_lcd_panel_draw_bitmap(panel, 0, y0, LCD_WIDTH, y1, pixels);
     if (result == ESP_OK)
         xSemaphoreTake(sent, portMAX_DELAY);
+    else
+        ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(panel_io, -1, NULL, 0));
     return result;
+}
+
+static esp_err_t draw_rows(const uint16_t *frame, int y0, int y1)
+{
+    return send_rows(frame + y0 * LCD_WIDTH, y0, y1);
 }
 
 static esp_err_t draw(const uint16_t *frame)
@@ -204,66 +240,126 @@ static esp_err_t draw(const uint16_t *frame)
 }
 
 #if CONFIG_PCSX_P4_OSD
-static esp_err_t sync_status(int index)
+/* Sends both bars; they are clean only when both reached the panel. */
+static esp_err_t send_bars(const uint16_t *pixels)
 {
-    const size_t band = P4_NANO_OSD_ROWS * LCD_WIDTH * 2;
-    uint16_t *frame = buffers[index];
-    uint16_t *bottom = frame + P4_NANO_OSD_BOTTOM * LCD_WIDTH;
+    esp_err_t result = send_rows(pixels, 0, P4_NANO_OSD_ROWS);
 
-    esp_err_t result = esp_cache_msync(frame, band, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
     if (result == ESP_OK)
-        result = esp_cache_msync(bottom, band, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+        result = send_rows(pixels + BAR_BYTES / 2, P4_NANO_OSD_BOTTOM, LCD_HEIGHT);
+    if (result == ESP_OK)
+        bars_dirty = false;
+    else
+        ESP_LOGE(TAG, "Status send failed: %s", esp_err_to_name(result));
     return result;
 }
 #endif
 
-/* FREE buffers retain the background without the overlay. */
-static esp_err_t draw_status(int index)
+#if CONFIG_PCSX_P4_OSD_BLEND
+static bool blend_done(ppa_client_handle_t client, ppa_event_data_t *event, void *context)
 {
-#if CONFIG_PCSX_P4_OSD
-    const size_t band = P4_NANO_OSD_ROWS * LCD_WIDTH * 2;
-    uint16_t *frame = buffers[index];
-    uint16_t *saved = status_rows[index];
+    BaseType_t woken = pdFALSE;
+    bool next = p4_nano_ppa_blend_give_from_isr();
 
-    memcpy(saved, frame, band);
-    memcpy(saved + band / 2, frame + P4_NANO_OSD_BOTTOM * LCD_WIDTH, band);
-    p4_nano_osd_draw(frame);
-    return sync_status(index);
-#else
-    return ESP_OK;
-#endif
+    xSemaphoreGiveFromISR(blended, &woken);
+    return next || woken == pdTRUE;
 }
 
-static esp_err_t restore_status(int index)
+/* Keeps text opaque and blends the game at alpha 128 into shown_bars.
+   Returns the number started; each callback gives blended. */
+static int start_blends(const uint16_t *frame)
 {
-#if CONFIG_PCSX_P4_OSD
-    const size_t band = P4_NANO_OSD_ROWS * LCD_WIDTH * 2;
-    uint16_t *frame = buffers[index];
-    uint16_t *saved = status_rows[index];
+    int started = 0;
 
-    memcpy(frame, saved, band);
-    memcpy(frame + P4_NANO_OSD_BOTTOM * LCD_WIDTH, saved + band / 2, band);
-    /* The next PPA operation invalidates its output cache lines. */
-    return sync_status(index);
-#else
-    return ESP_OK;
+    for (int bar = 0; bar < 2; bar++)
+    {
+        const ppa_blend_oper_config_t config = {
+            .in_bg = {
+                .buffer = bars,
+                .pic_w = LCD_WIDTH,
+                .pic_h = 2 * P4_NANO_OSD_ROWS,
+                .block_w = LCD_WIDTH,
+                .block_h = P4_NANO_OSD_ROWS,
+                .block_offset_y = bar * P4_NANO_OSD_ROWS,
+                .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+            },
+            .in_fg = {
+                .buffer = frame,
+                .pic_w = LCD_WIDTH,
+                .pic_h = LCD_HEIGHT,
+                .block_w = LCD_WIDTH,
+                .block_h = P4_NANO_OSD_ROWS,
+                .block_offset_y = bar ? P4_NANO_OSD_BOTTOM : 0,
+                .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+            },
+            .out = {
+                .buffer = shown_bars,
+                .buffer_size = 2 * BAR_BYTES,
+                .pic_w = LCD_WIDTH,
+                .pic_h = 2 * P4_NANO_OSD_ROWS,
+                .block_offset_y = bar * P4_NANO_OSD_ROWS,
+                .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+            },
+            .bg_alpha_update_mode = PPA_ALPHA_FIX_VALUE,
+            .bg_alpha_fix_val = 255,
+            .fg_alpha_update_mode = PPA_ALPHA_FIX_VALUE,
+            .fg_alpha_fix_val = 128,
+            /* Text pixels (red above 0) are taken as they are. */
+            .bg_ck_en = true,
+            .bg_ck_rgb_low_thres = { .r = 1 },
+            .bg_ck_rgb_high_thres = { .r = 255, .g = 255, .b = 255 },
+            .mode = PPA_TRANS_MODE_NON_BLOCKING,
+        };
+        if (!p4_nano_ppa_blend_take(blend_ready, pdMS_TO_TICKS(1000)))
+        {
+            ESP_LOGE(TAG, "Status blend failed: engine busy");
+            break;
+        }
+        esp_err_t result = ppa_do_blend(blend, &config);
+        if (result != ESP_OK)
+        {
+            p4_nano_ppa_blend_give();
+            ESP_LOGE(TAG, "Status blend failed: %s", esp_err_to_name(result));
+            break;
+        }
+        started++;
+    }
+    return started;
+}
+
+/* Waits for completion callbacks before releasing the buffers. */
+static void join_blends(int n)
+{
+    while (n--)
+        ESP_ERROR_CHECK(xSemaphoreTake(blended, pdMS_TO_TICKS(1000)) == pdTRUE
+                ? ESP_OK : ESP_ERR_TIMEOUT);
+}
 #endif
+
+/* The menu line changed: the bars go out without waiting for a frame. */
+static void redraw_menu(void)
+{
+    xTaskNotifyGive(task);
 }
 
 /* Sends the newest ready buffer; the emulator never waits for the SPI.
-   Without new frames, the status bands of the last one are sent again. */
+   With the overlay, a frame sends only the rows between the bars, and the
+   bars go out only after they change or failed to send. Blended bars go
+   out with every frame. */
 static void lcd_task(void *arg)
 {
     for (;;)
     {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
 #if CONFIG_PCSX_P4_OSD
-        bool changed = p4_nano_osd_update(sent_frames);
-#else
-        bool changed = false;
+        if (p4_nano_osd_update(sent_frames))
+        {
+            p4_nano_osd_draw(bars, bars + BAR_BYTES / 2);
+            bars_dirty = true;
+        }
 #endif
-        bool full_frame = false, busy = false;
-        int index = -1;
+        bool busy = false;
+        int index = -1, shown = -1;
         struct screenshot *capture = NULL;
 
         portENTER_CRITICAL(&lock);
@@ -274,10 +370,6 @@ static void lcd_task(void *arg)
             if (state[i] != BUFFER_FREE)
                 busy = true;
         }
-        full_frame = index >= 0;
-        if (index < 0 && (changed || capture_request) && last_sent >= 0 &&
-                state[last_sent] == BUFFER_FREE)
-            index = last_sent;
         if (index >= 0)
             state[index] = BUFFER_SENDING;
         if (index >= 0 || !busy)
@@ -285,55 +377,106 @@ static void lcd_task(void *arg)
             capture = capture_request;
             capture_request = NULL;
         }
+        /* Without a new frame, a capture reads the last one sent; with
+           blending, new text also needs it under the bars. */
+#if CONFIG_PCSX_P4_OSD_BLEND
+        bool hold = capture || bars_dirty;
+#else
+        bool hold = capture != NULL;
+#endif
+        if (hold && index < 0 && last_sent >= 0 && state[last_sent] == BUFFER_FREE)
+        {
+            shown = last_sent;
+            state[shown] = BUFFER_SENDING;
+        }
         portEXIT_CRITICAL(&lock);
-        if (index < 0)
-        {
-            if (capture)
-            {
-                capture->result = ESP_ERR_INVALID_STATE;
-                xSemaphoreGive(capture->done);
-            }
-            continue;
-        }
 
-        esp_err_t result = draw_status(index);
-        if (result == ESP_OK && full_frame)
+        esp_err_t result = ESP_OK;
+#if CONFIG_PCSX_P4_OSD_BLEND
+        /* The frame under the bars: a new one, or the last one for new text. */
+        int under = index >= 0 ? index : bars_dirty ? shown : -1, blends = 0;
+        if (under >= 0)
+            blends = start_blends(buffers[under]);
+#endif
+        if (index >= 0)
+        {
+#if CONFIG_PCSX_P4_OSD
+            result = draw_rows(buffers[index], P4_NANO_OSD_ROWS, P4_NANO_OSD_BOTTOM);
+#else
             result = draw(buffers[index]);
-        else if (result == ESP_OK)
-        {
-            result = draw_rows(buffers[index], 0, P4_NANO_OSD_ROWS);
+#endif
             if (result == ESP_OK)
-                result = draw_rows(buffers[index], P4_NANO_OSD_BOTTOM, LCD_HEIGHT);
+            {
+                sent_frames++;
+                if (lcd_frame[index] != NO_FRAME)
+                    pcsx_profile_output(PCSX_PROFILE_OUT_SENT_AGE,
+                            pcsx_profile_output_age(lcd_frame[index]));
+            }
+            else
+                ESP_LOGE(TAG, "Frame send failed: %s", esp_err_to_name(result));
         }
-        if (result == ESP_OK && full_frame)
+#if CONFIG_PCSX_P4_OSD_BLEND
+        if (under >= 0)
         {
-            sent_frames++;
-            if (lcd_frame[index] != NO_FRAME)
-                pcsx_profile_output(PCSX_PROFILE_OUT_SENT_AGE,
-                        pcsx_profile_output_age(lcd_frame[index]));
+            join_blends(blends);
+            /* After a failure they go again over the last frame. */
+            if (blends < 2 || send_bars(shown_bars) != ESP_OK)
+                bars_dirty = true;
         }
-        if (result != ESP_OK)
-            ESP_LOGE(TAG, "Frame send failed: %s", esp_err_to_name(result));
+#elif CONFIG_PCSX_P4_OSD
+        if (bars_dirty)
+            send_bars(bars);
+#endif
         if (capture)
         {
-            if (result == ESP_OK)
-                memcpy(capture->pixels, buffers[index], LCD_BYTES);
-            capture->result = result;
+            /* The screen as sent: no capture with unsent bars. */
+            int from = index >= 0 ? index : shown;
+            esp_err_t taken = from < 0 ? ESP_ERR_INVALID_STATE : index >= 0 ? result : ESP_OK;
+#if CONFIG_PCSX_P4_OSD_BLEND
+            const uint16_t *overlay = shown_bars;
+#elif CONFIG_PCSX_P4_OSD
+            const uint16_t *overlay = bars;
+#endif
+#if CONFIG_PCSX_P4_OSD
+            if (taken == ESP_OK && bars_dirty)
+                taken = ESP_ERR_INVALID_STATE;
+#endif
+            /* The PPA wrote these pictures; the CPU draws the plain bars. */
+            if (taken == ESP_OK)
+                taken = p4_nano_cache_settle(buffers[from], LCD_BYTES);
+#if CONFIG_PCSX_P4_OSD_BLEND
+            if (taken == ESP_OK)
+                taken = p4_nano_cache_settle(shown_bars, 2 * BAR_BYTES);
+#endif
+            if (taken == ESP_OK)
+            {
+                memcpy(capture->pixels, buffers[from], LCD_BYTES);
+#if CONFIG_PCSX_P4_OSD
+                memcpy(capture->pixels, overlay, BAR_BYTES);
+                memcpy(capture->pixels + P4_NANO_OSD_BOTTOM * LCD_WIDTH * 2,
+                        overlay + BAR_BYTES / 2, BAR_BYTES);
+#endif
+            }
+            capture->result = taken;
             xSemaphoreGive(capture->done);
         }
-        esp_err_t restored = restore_status(index);
-        if (restored != ESP_OK)
-            ESP_LOGE(TAG, "Status restore failed: %s", esp_err_to_name(restored));
+        if (index < 0 && shown < 0)
+            continue;
         portENTER_CRITICAL(&lock);
-        if (result == ESP_OK && restored == ESP_OK)
-            last_sent = index;
-        else
+        if (index >= 0)
         {
-            memset(&drawn[index], 0xff, sizeof(drawn[index]));
-            if (last_sent == index)
+            if (result == ESP_OK)
+                last_sent = index;
+            else
+            {
+                /* The panel may show part of this frame: no capture until the next one. */
+                memset(&drawn[index], 0xff, sizeof(drawn[index]));
                 last_sent = -1;
+            }
+            state[index] = BUFFER_FREE;
         }
-        state[index] = BUFFER_FREE;
+        if (shown >= 0)
+            state[shown] = BUFFER_FREE;
         portEXIT_CRITICAL(&lock);
         if (output_task)
             xTaskNotifyGive(output_task);
@@ -453,9 +596,11 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
         job.target = index;
         job.source = source_index;
         job.frame = frame;
-        job.start_us = esp_timer_get_time();
+        /* The scale can end and the next one start before the call returns. */
+        int64_t submit_start = esp_timer_get_time();
+        job.start_us = submit_start;
         result = ppa_do_scale_rotate_mirror(ppa, &config);
-        uint32_t submit_us = esp_timer_get_time() - job.start_us;
+        uint32_t submit_us = esp_timer_get_time() - submit_start;
         if (frontend)
             pcsx_profile_record(PCSX_PROFILE_SCALE_SUBMIT, submit_us);
         else
@@ -523,6 +668,51 @@ int p4_nano_lcd_frame_acquire(unsigned width, unsigned height, void **pixels, si
     }
 }
 
+#if CONFIG_PCSX_GPU_THREAD_VOUT
+/* Takes the scale token before consuming a ready frame. The done callback
+   releases it after the driver frees the engine. */
+static bool start_ready(void)
+{
+    if (xSemaphoreTake(scale_idle, 0) != pdTRUE)
+        return false;
+    struct source_info info = {0};
+    portENTER_CRITICAL(&lock);
+    int index = p4_nano_frames_take(&frames);
+    if (index >= 0)
+        info = source_info[index];
+    portEXIT_CRITICAL(&lock);
+    esp_err_t result = index < 0 ? ESP_ERR_NOT_FOUND
+            : start_scale(sources[index], info.width, info.height, info.pitch, index,
+                    info.frame);
+    if (result == ESP_OK)
+        return true;
+    if (index >= 0)
+    {
+        portENTER_CRITICAL(&lock);
+        if (result == ESP_ERR_NOT_FOUND)
+            p4_nano_frames_untake(&frames, index);
+        else
+            p4_nano_frames_release(&frames, index);
+        portEXIT_CRITICAL(&lock);
+        if (result != ESP_ERR_NOT_FOUND)
+            xSemaphoreGive(frame_freed);
+    }
+    xSemaphoreGive(scale_idle);
+    return false;
+}
+
+/* Starts the scales the GPU thread could not. Woken by new frames, finished
+   scales and sent buffers. */
+static void output_main(void *arg)
+{
+    for (;;)
+    {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        start_ready();
+    }
+}
+#endif
+
 void p4_nano_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
         uint32_t frame)
 {
@@ -530,76 +720,16 @@ void p4_nano_lcd_frame_submit(int index, unsigned width, unsigned height, size_t
     source_info[index] = (struct source_info){width, height, pitch, frame};
     p4_nano_frames_ready(&frames, index);
     portEXIT_CRITICAL(&lock);
+#if CONFIG_PCSX_GPU_THREAD_VOUT
+    /* Avoid the CPU0 handoff when the scale can start now. */
+    if (start_ready())
+        return;
+#endif
     xTaskNotifyGive(output_task);
 }
 
-#if CONFIG_PCSX_GPU_THREAD_VOUT
-/* Starts scales of converted frames when the PPA and an LCD buffer are free.
-   Woken by new frames, finished scales and sent buffers. */
-static void output_main(void *arg)
-{
-    for (;;)
-    {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (xSemaphoreTake(scale_idle, 0) != pdTRUE)
-            continue;
-        struct source_info info = {0};
-        portENTER_CRITICAL(&lock);
-        int index = p4_nano_frames_take(&frames);
-        if (index >= 0)
-            info = source_info[index];
-        portEXIT_CRITICAL(&lock);
-        esp_err_t result = index < 0 ? ESP_ERR_NOT_FOUND
-                : start_scale(sources[index], info.width, info.height, info.pitch, index,
-                        info.frame);
-        if (result == ESP_OK)
-            continue;
-        if (index >= 0)
-        {
-            portENTER_CRITICAL(&lock);
-            if (result == ESP_ERR_NOT_FOUND)
-                p4_nano_frames_untake(&frames, index);
-            else
-                p4_nano_frames_release(&frames, index);
-            portEXIT_CRITICAL(&lock);
-            if (result != ESP_ERR_NOT_FOUND)
-                xSemaphoreGive(frame_freed);
-        }
-        xSemaphoreGive(scale_idle);
-    }
-}
-#endif
-
-static void print_base64(const uint8_t *data, size_t size)
-{
-    static const char digits[] =
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    /* 57 bytes make one 76-character line. */
-    char line[80];
-
-    for (size_t offset = 0; offset < size; offset += 57)
-    {
-        size_t count = size - offset < 57 ? size - offset : 57;
-        int length = 0;
-
-        for (size_t i = 0; i < count; i += 3)
-        {
-            const uint8_t *p = data + offset + i;
-            uint32_t bits = p[0] << 16 | (i + 1 < count ? p[1] << 8 : 0) |
-                    (i + 2 < count ? p[2] : 0);
-            line[length++] = digits[bits >> 18 & 63];
-            line[length++] = digits[bits >> 12 & 63];
-            line[length++] = i + 1 < count ? digits[bits >> 6 & 63] : '=';
-            line[length++] = i + 2 < count ? digits[bits & 63] : '=';
-        }
-        line[length] = '\0';
-        p4_nano_console_printf("SS %s\n", line);
-        /* VFS console output can poll; let the idle task run. */
-        vTaskDelay(1);
-    }
-}
-
-esp_err_t p4_nano_lcd_screenshot(void)
+/* Copies the panel picture as sent into a new PSRAM buffer. */
+static esp_err_t capture_screen(uint8_t **pixels)
 {
     if (!task)
         return ESP_ERR_INVALID_STATE;
@@ -628,17 +758,53 @@ esp_err_t p4_nano_lcd_screenshot(void)
     else
         capture.result = ESP_ERR_INVALID_STATE;
     vSemaphoreDelete(capture.done);
-
     if (capture.result == ESP_OK)
-    {
-        p4_nano_console_printf("SCREENSHOT_BEGIN %u %u RGB565LE %u %08lx\n",
-                LCD_WIDTH, LCD_HEIGHT, LCD_BYTES,
-                (unsigned long)esp_rom_crc32_le(0, capture.pixels, LCD_BYTES));
-        print_base64(capture.pixels, LCD_BYTES);
-        p4_nano_console_printf("SCREENSHOT_END\n");
-    }
-    free(capture.pixels);
+        *pixels = capture.pixels;
+    else
+        free(capture.pixels);
     return capture.result;
+}
+
+esp_err_t p4_nano_lcd_screenshot(bool deflate)
+{
+    uint8_t *pixels;
+    esp_err_t result = capture_screen(&pixels);
+
+    if (result == ESP_OK)
+    {
+        /* Without memory for it the picture goes out as is. */
+        uint8_t *packed = deflate ? heap_caps_malloc(LCD_BYTES, MALLOC_CAP_SPIRAM) : NULL;
+        size_t z = packed ? p4_nano_deflate(pixels, LCD_BYTES, packed) : 0;
+        char extra[24] = "";
+
+        if (z)
+            snprintf(extra, sizeof(extra), " deflate=%zu", z);
+        p4_nano_console_printf("SCREENSHOT_BEGIN %u %u RGB565LE %u %08lx%s\n",
+                LCD_WIDTH, LCD_HEIGHT, LCD_BYTES,
+                (unsigned long)esp_rom_crc32_le(0, pixels, LCD_BYTES), extra);
+        p4_nano_console_base64("SS", z ? packed : pixels, z ? z : LCD_BYTES);
+        p4_nano_console_printf("SCREENSHOT_END\n");
+        free(packed);
+        free(pixels);
+    }
+    return result;
+}
+
+esp_err_t p4_nano_lcd_screen_crc(void)
+{
+    uint8_t *pixels;
+    esp_err_t result = capture_screen(&pixels);
+
+    if (result == ESP_OK)
+    {
+        ESP_LOGI(TAG, "SCREENCRC lcd=%08lx game=%08lx rows=%d-%d",
+                (unsigned long)esp_rom_crc32_le(0, pixels, LCD_BYTES),
+                (unsigned long)p4_nano_rgb_crc((const uint16_t *)pixels, LCD_WIDTH,
+                        P4_NANO_OSD_ROWS, P4_NANO_OSD_BOTTOM),
+                P4_NANO_OSD_ROWS, P4_NANO_OSD_BOTTOM - 1);
+        free(pixels);
+    }
+    return result;
 }
 
 esp_err_t p4_nano_lcd_init(void)
@@ -698,15 +864,37 @@ esp_err_t p4_nano_lcd_init(void)
         if (!sources[i])
             return ESP_ERR_NO_MEM;
     }
+#if CONFIG_PCSX_P4_OSD
+    bars = heap_caps_aligned_calloc(LCD_ALIGN, 2, BAR_BYTES,
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (!bars)
+    {
+        ESP_LOGW(TAG, "Status bars in PSRAM: no internal DMA memory");
+        bars = heap_caps_aligned_calloc(LCD_ALIGN, 2, BAR_BYTES,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    }
+    if (!bars)
+        return ESP_ERR_NO_MEM;
+#endif
+#if CONFIG_PCSX_P4_OSD_BLEND
+    shown_bars = heap_caps_aligned_calloc(LCD_ALIGN, 2, BAR_BYTES,
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (!shown_bars)
+    {
+        ESP_LOGW(TAG, "Blended bars in PSRAM: no internal DMA memory");
+        shown_bars = heap_caps_aligned_calloc(LCD_ALIGN, 2, BAR_BYTES,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    }
+    blended = xSemaphoreCreateCounting(2, 0);
+    blend_ready = xSemaphoreCreateBinary();
+    if (!shown_bars || !blended || !blend_ready)
+        return ESP_ERR_NO_MEM;
+#endif
     for (int i = 0; i < LCD_BUFFERS; i++)
     {
         buffers[i] = heap_caps_aligned_calloc(LCD_ALIGN, 1, LCD_BYTES,
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
         if (!buffers[i])
-            return ESP_ERR_NO_MEM;
-        status_rows[i] = heap_caps_calloc(2, P4_NANO_OSD_ROWS * LCD_WIDTH * 2,
-                MALLOC_CAP_SPIRAM);
-        if (!status_rows[i])
             return ESP_ERR_NO_MEM;
         state[i] = BUFFER_FREE;
         lcd_frame[i] = NO_FRAME;
@@ -718,6 +906,19 @@ esp_err_t p4_nano_lcd_init(void)
     result = ppa_register_client(&ppa_config, &ppa);
     if (result == ESP_OK)
         result = ppa_client_register_event_callbacks(ppa, &ppa_callbacks);
+#if CONFIG_PCSX_P4_OSD_BLEND
+    const ppa_client_config_t blend_config = {
+        .oper_type = PPA_OPERATION_BLEND,
+        .max_pending_trans_num = 2,
+    };
+    const ppa_event_callbacks_t blend_callbacks = {
+        .on_trans_done = blend_done,
+    };
+    if (result == ESP_OK)
+        result = ppa_register_client(&blend_config, &blend);
+    if (result == ESP_OK)
+        result = ppa_client_register_event_callbacks(blend, &blend_callbacks);
+#endif
     if (result == ESP_OK)
         result = gpio_config(&backlight_config);
     if (result == ESP_OK)
@@ -762,8 +963,10 @@ esp_err_t p4_nano_lcd_init(void)
     if (xTaskCreatePinnedToCore(lcd_task, "pcsx_lcd", 3072, NULL,
             tskIDLE_PRIORITY + 5, &task, LCD_TASK_CORE) != pdPASS)
         return ESP_ERR_NO_MEM;
+    p4_nano_menu_set_redraw(redraw_menu);
 #if CONFIG_PCSX_GPU_THREAD_VOUT
-    /* Converted frames come from CPU1, which also renders; scales start on CPU0. */
+    /* Converted frames come from CPU1, which also renders. Their scales start
+       on CPU1 when the PPA is idle, else in this task on CPU0. */
     if (xTaskCreatePinnedToCore(output_main, "pcsx_output", 3072, NULL,
             tskIDLE_PRIORITY + 5, &output_task, OUTPUT_TASK_CORE) != pdPASS)
         return ESP_ERR_NO_MEM;

@@ -57,9 +57,10 @@ void rv32rec_exec_free(void *code);
 int rv32rec_exec_publish(void *code, size_t size);
 int64_t rv32rec_now_us(void);	/* used with RV32REC_STATS */
 
-/* Code cache bytes in use and available, 0 without generated code, and
-   flushes because the cache was full. */
-void rv32rec_code_usage(uint32_t *used, uint32_t *size, uint32_t *flushes);
+/* Code cache bytes in use and available, 0 without generated code,
+   flushes because the cache was full, and blocks and step blocks
+   translated. */
+void rv32rec_code_usage(uint32_t *used, uint32_t *size, uint32_t *flushes, uint32_t *compiles);
 
 /* Values used by generated code. */
 struct rv32rec_env {

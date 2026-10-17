@@ -5,8 +5,8 @@
 #include "sdkconfig.h"
 
 /* Core compiler macros precede ESP-IDF's guarded definitions. */
-#if CONFIG_PCSX_GPU_THREAD
 #include "gpu.h"
+#if CONFIG_PCSX_GPU_THREAD
 #include "gpu_async.h"
 #endif
 
@@ -15,7 +15,9 @@
 #include "pcsx_control.h"
 #include "pcsx_core_time.h"
 #include "pcsx_vout.h"
+#include "unai_fill.h"
 #include "pcsx_profile.h"
+#include "pcsx_state.h"
 #if CONFIG_PCSX_RV32REC
 #include "rv32rec.h"
 #endif
@@ -36,6 +38,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
+#include "esp_rom_crc.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -254,11 +257,61 @@ static void rgb24_check(void *unused)
 }
 #endif
 
-static void quiesce(void)
+static void drain_work(void)
 {
 #if CONFIG_PCSX_GPU_THREAD
     gpu_async_sync(&gpu);
 #endif
+    /* MDEC calls join their worker before returning to the frontend. */
+}
+
+static esp_err_t state_action(bool load, unsigned slot)
+{
+    pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
+    drain_work();
+    esp_err_t result = load ? pcsx_state_load(slot) : pcsx_state_save(slot);
+    if (load && result == ESP_OK)
+    {
+        pcsx_vout_reset();
+        /* MDEC counts and the checksum cover the loaded scene. */
+        mdec_run_reset();
+    }
+    if (result != ESP_OK)
+        ESP_LOGW("pcsx", "State %s slot %u failed: %s", load ? "load" : "save",
+                slot, esp_err_to_name(result));
+    yield_us = esp_timer_get_time();
+    pcsx_profile_reset_window();
+    return result;
+}
+
+/* Video RAM once the GPU thread is idle, main RAM, and the MDEC output
+   since the game start or the last state load. */
+static void range_check(struct pcsx_profile_state *state)
+{
+    drain_work();
+    state->vram_crc = esp_rom_crc32_le(0, (const uint8_t *)gpu.vram, 1024 * 512 * 2);
+    state->ram_crc = esp_rom_crc32_le(0, retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM),
+            retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
+#if CONFIG_PCSX_MDEC_CHECKSUM
+    state->mdec = true;
+    state->mdec_sum = mdec_run_sum(&state->mdec_bytes);
+#endif
+}
+
+/* The core resets at the start of the next frame, with no GPU work queued;
+   pcsx_control logs it after that frame. */
+static void reset_action(void)
+{
+    pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
+    drain_work();
+    retro_reset();
+    yield_us = esp_timer_get_time();
+    pcsx_profile_reset_window();
+}
+
+static void quiesce(void)
+{
+    drain_work();
 #ifdef PCSX_MDEC_RGB24
     uint32_t fast, fallback;
 
@@ -353,6 +406,7 @@ esp_err_t pcsx_frontend_run(const char *path)
         struct retro_game_info game = {.path = path};
         ESP_LOGI("pcsx", "Loading %s", path);
         pcsx_vout_init();
+        unai_fill = pcsx_board_vram_fill;
         if (!retro_load_game(&game))
         {
             ESP_LOGE("pcsx", "Game load failed");
@@ -361,16 +415,31 @@ esp_err_t pcsx_frontend_run(const char *path)
         else
         {
             struct retro_system_av_info av;
+            char state_path[PCSX_STATE_PATH_BYTES];
+
+            pcsx_board_prefetch(ram, ram_size, gpu.vram, 1024 * 512 * 2);
+            esp_err_t state_result = pcsx_board_state_path(path, state_path, sizeof(state_path));
+            pcsx_state_init(path, state_result == ESP_OK ? state_path : NULL);
+            if (CONFIG_PCSX_STATE_LOAD_SLOT >= 0)
+            {
+                drain_work();
+                state_result = pcsx_state_load(CONFIG_PCSX_STATE_LOAD_SLOT);
+                if (state_result == ESP_OK)
+                    pcsx_vout_reset();
+                else
+                    ESP_LOGW("pcsx", "Boot state load failed: %s", esp_err_to_name(state_result));
+            }
             retro_get_system_av_info(&av);
             retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
             ESP_LOGI("pcsx", "Game loaded: %ux%u, %.2f Hz",
                     av.geometry.base_width, av.geometry.base_height, av.timing.fps);
             pcsx_profile_av(av.timing.fps, av.timing.sample_rate, retro_get_region());
             pcsx_core_time_hook();
+            pcsx_profile_set_check(range_check);
             output_result = pcsx_profile_start(pcsx_board_profile, pcsx_board_drain_output);
             while (output_result == ESP_OK)
             {
-                if (pcsx_control_wait(quiesce))
+                if (pcsx_control_wait(quiesce, state_action, reset_action))
                     pcsx_profile_reset_window();
                 uint64_t io_start = pcsx_profile_io_time();
                 int64_t start = esp_timer_get_time();
@@ -392,9 +461,9 @@ esp_err_t pcsx_frontend_run(const char *path)
                 else
                     pcsx_profile_record(PCSX_PROFILE_WAIT, 0);
 #if CONFIG_PCSX_RV32REC
-                uint32_t code_used, code_size, code_flushes;
-                rv32rec_code_usage(&code_used, &code_size, &code_flushes);
-                pcsx_profile_code_cache(code_used, code_size, code_flushes);
+                uint32_t code_used, code_size, code_flushes, code_compiles;
+                rv32rec_code_usage(&code_used, &code_size, &code_flushes, &code_compiles);
+                pcsx_profile_code_cache(code_used, code_size, code_flushes, code_compiles);
 #endif
                 if (output_result == ESP_OK)
                     output_result = pcsx_profile_frame();

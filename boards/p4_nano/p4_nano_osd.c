@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "p4_nano_menu.h"
 #include "p4_nano_osd.h"
 #include "pcsx_profile.h"
 
@@ -16,6 +17,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 
 #define OSD_WIDTH 320
 #define OSD_CHARS 24
@@ -27,9 +29,14 @@
 #define COLOR_GOOD 0xd69a
 #define COLOR_WARN 0xffe0
 #define COLOR_BAD 0xf800
+#if CONFIG_PCSX_P4_OSD_BLEND
+/* Red above 0 keeps text and shadow opaque; 0 is the bar background. */
+#define COLOR_SHADOW 0x0821
+_Static_assert(COLOR_LABEL >= 0x0800 && COLOR_GOOD >= 0x0800 && COLOR_WARN >= 0x0800
+        && COLOR_BAD >= 0x0800 && COLOR_SHADOW >= 0x0800, "status ink colors need red");
+#else
 #define COLOR_SHADOW 0x0000
-/* Halves each RGB565 channel after a right shift. */
-#define DARKEN_MASK 0x7bef
+#endif
 
 enum box_place
 {
@@ -53,6 +60,7 @@ static const char *TAG = "p4_nano_osd";
 static temperature_sensor_handle_t sensor;
 static struct box boxes[BOXES];
 static int64_t start_us;
+static uint32_t menu_version;
 static uint32_t start_sent, start_frames;
 static configRUN_TIME_COUNTER_TYPE idle[portNUM_PROCESSORS];
 
@@ -85,35 +93,17 @@ static int box_width(const struct box *box)
     return box->length * P4_NANO_FONT_WIDTH + 2;
 }
 
-static void draw_box(uint16_t *frame, const struct box *box, enum box_place place)
+/* Draws text from x0 into a black bar. */
+static void draw_text(uint16_t *bar, int x0, const char *text, const uint16_t *colors,
+        int length)
 {
-    int width = box_width(box);
-    int x0 = place == BOX_TOP_LEFT || place == BOX_BOTTOM_LEFT ? 0 : OSD_WIDTH - width;
-    int y0 = place == BOX_TOP_LEFT || place == BOX_TOP_RIGHT ? 0 : P4_NANO_OSD_BOTTOM;
-
-    if (!box->length)
-        return;
-    if (place == BOX_BOTTOM_CENTER)
-    {
-        int left = box_width(&boxes[BOX_BOTTOM_LEFT]);
-        int space = OSD_WIDTH - box_width(&boxes[BOX_BOTTOM_RIGHT]) - left;
-        x0 = space > width ? left + (space - width) / 2 : left;
-    }
-
-    /* The game shows through at half brightness. */
-    for (int y = 0; y < P4_NANO_OSD_ROWS; y++)
-    {
-        uint16_t *row = frame + (y0 + y) * OSD_WIDTH + x0;
-        for (int x = 0; x < width; x++)
-            row[x] = row[x] >> 1 & DARKEN_MASK;
-    }
-    /* A shadow one pixel down and right; it stays inside the box padding. */
+    /* The one-pixel shadow stays inside the bar padding. */
     for (int pass = 0; pass < 2; pass++)
-        for (int c = 0; c < box->length; c++)
+        for (int c = 0; c < length; c++)
         {
-            const uint8_t *glyph = p4_nano_font_glyph(box->text[c]);
-            uint16_t color = pass ? box->color[c] : COLOR_SHADOW;
-            uint16_t *cell = frame + (y0 + 1 + !pass) * OSD_WIDTH + x0 + 1 + !pass
+            const uint8_t *glyph = p4_nano_font_glyph(text[c]);
+            uint16_t color = pass ? colors[c] : COLOR_SHADOW;
+            uint16_t *cell = bar + (1 + !pass) * OSD_WIDTH + x0 + 1 + !pass
                     + c * P4_NANO_FONT_WIDTH;
 
             for (int row = 0; row < P4_NANO_FONT_HEIGHT; row++, cell += OSD_WIDTH)
@@ -123,10 +113,47 @@ static void draw_box(uint16_t *frame, const struct box *box, enum box_place plac
         }
 }
 
-void p4_nano_osd_draw(uint16_t *frame)
+/* Draws the text of one box into its black bar. */
+static void draw_box(uint16_t *bar, const struct box *box, enum box_place place)
 {
+    int width = box_width(box);
+    int x0 = place == BOX_TOP_LEFT || place == BOX_BOTTOM_LEFT ? 0 : OSD_WIDTH - width;
+
+    if (place == BOX_BOTTOM_CENTER)
+    {
+        int left = box_width(&boxes[BOX_BOTTOM_LEFT]);
+        int space = OSD_WIDTH - box_width(&boxes[BOX_BOTTOM_RIGHT]) - left;
+        x0 = space > width ? left + (space - width) / 2 : left;
+    }
+    draw_text(bar, x0, box->text, box->color, box->length);
+}
+
+/* An open menu takes the bottom bar. */
+void p4_nano_osd_draw(uint16_t *top, uint16_t *bottom)
+{
+    static const uint16_t colors[] = {
+        [P4_NANO_MENU_LABEL] = COLOR_LABEL,
+        [P4_NANO_MENU_ITEM] = COLOR_GOOD,
+        [P4_NANO_MENU_SELECTED] = COLOR_WARN,
+        [P4_NANO_MENU_MESSAGE] = COLOR_GOOD,
+        [P4_NANO_MENU_FAILED] = COLOR_BAD,
+    };
+    /* Only the LCD task draws. */
+    static char text[P4_NANO_MENU_CHARS];
+    static enum p4_nano_menu_style style[P4_NANO_MENU_CHARS];
+    static uint16_t color[P4_NANO_MENU_CHARS];
+    int length = p4_nano_menu_line(text, style);
+
+    memset(top, 0, P4_NANO_OSD_ROWS * OSD_WIDTH * 2);
+    memset(bottom, 0, P4_NANO_OSD_ROWS * OSD_WIDTH * 2);
     for (int i = 0; i < BOXES; i++)
-        draw_box(frame, &boxes[i], i);
+        if (i == BOX_TOP_LEFT || i == BOX_TOP_RIGHT)
+            draw_box(top, &boxes[i], i);
+        else if (!length)
+            draw_box(bottom, &boxes[i], i);
+    for (int c = 0; c < length; c++)
+        color[c] = colors[style[c]];
+    draw_text(bottom, 0, text, color, length);
 }
 
 bool p4_nano_osd_update(uint32_t sent)
@@ -136,8 +163,12 @@ bool p4_nano_osd_update(uint32_t sent)
     unsigned cpu[2] = {0, 0};
     float celsius = 0;
 
+    uint32_t version = p4_nano_menu_version();
+    bool menu = version != menu_version;
+
+    menu_version = version;
     if (start_us && elapsed < OSD_PERIOD_US)
-        return false;
+        return menu;
 
     uint32_t frames = pcsx_profile_frame_count();
     uint32_t rate = pcsx_profile_rate_millihz();
@@ -213,7 +244,7 @@ bool p4_nano_osd_update(uint32_t sent)
 
     bool changed = memcmp(next, boxes, sizeof(boxes)) != 0;
     memcpy(boxes, next, sizeof(boxes));
-    return changed;
+    return changed || menu;
 }
 
 void p4_nano_osd_init(void)

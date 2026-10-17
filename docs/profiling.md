@@ -80,6 +80,12 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
       Ages count frontend frames finished after the one that made the
       request.
     - `GPU_YIELD`: GPU thread yields with mean/max time.
+    - `JIT`, with the RV32 recompiler: code cache use at the end, and flushes
+      because the cache was full and blocks and step blocks translated inside
+      the range.
+    - `CRC`: CRC32 of the 1 MiB VRAM and the 2 MiB main RAM after the range,
+      taken outside its time once the GPU thread is idle. Other state is not
+      checked.
   - Console output is sent before each range starts. Output that other tasks
     start later is not held back. Writers spanning range entry also mark it
     as disturbed, including writes during the drain.
@@ -94,6 +100,46 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
   - Ranges longer than 4,294,967,295 microseconds (about 71.6 minutes) are invalid.
   - With `CONFIG_PCSX_RV32REC_STATS`, the counters run but print nothing,
     also after the ranges end.
+- Ranges at run time: the console command `measure WARMUP FRAMES` measures one
+  range like a fixed one and stops the game, without a new build.
+  - The warm-up starts with the next frame: the first one after a resume or
+    a state load, else the one after the current frame. A stopped game
+    resumes. After `stop` and `load N`, the range matches a boot load of
+    slot N with the same range.
+  - A request during the fixed ranges starts when they end; the game runs
+    on. Another request during a measured one is refused ("Measure busy").
+  - Scenes do not share generated code: the RV32 recompiler clears its code
+    cache on each state load.
+  - With `CONFIG_PCSX_MDEC_CHECKSUM`, the `CRC` line also holds the MDEC
+    output checksum and bytes since the game start or the last state load.
+- Several scenes with one flash: `tools/p4-measure.py` reads a JSON list of
+  scenes (`name`, `game` folder, `slot`, `warmup`, `frames`, optional
+  `expect`: the stop-picture game CRC), or picks cataloged states with
+  `--catalog FILE --pick GAME:SLOT`. It changes the game only when needed
+  (one boot per game), then sends `stop`, `load`, `measure` and `screencrc`
+  per scene. Results start with the build version, ELF prefix and app
+  partition, and keep the build and identity lines of each boot (`--reset`
+  resets the board first). Each scene adds its CUE, the load line, the start
+  and stop frames, the range report and raw lines, `E`/`W` lines, and both
+  CRCs. At the end a leftover game choice is removed and recorded.
+  - A scene fails (`errors`, exit status 2) unless its report is the
+    requested range (the stop frame plus `warmup`, then `frames`), ends at
+    the stop, and has one complete `STAT`, `SPLIT`, `TASKS`, `JIT` and `CRC`
+    line and no interruption. It also fails when its stop picture differs
+    from `expect`. Its raw lines are kept.
+  - `--pictures` requests each picture up to three times; a scene without
+    one keeps `picture_error` and the run goes on. `--output` is also
+    written when a run stops early, with its `error`.
+
+```sh
+python3 tools/p4-measure.py PORT scenes.json --output results.json --log console.txt
+```
+
+- Screenshot timeline: with `--tag NAME`, `p4-screenshot.py` (and
+  `p4-measure.py --pictures DIR`) also copy each picture to the folder in
+  `--archive` or `PCSX_SHOT_ARCHIVE` as `YYYYMMDD-HHMMSS-NAME.png` and add
+  `name`, SHA256 prefix and source path to its `index.tsv`. Pictures already
+  listed by hash are skipped.
 - Disable `CONFIG_PCSX_PROFILE_SPLIT` to run without the part timers; `cpu`
   then holds all core time.
 - PC samples: enable `CONFIG_PCSX_PROFILE_PC` with frame ranges.
@@ -121,9 +167,9 @@ python3 tools/pc-profile.py board.log build-p4/pcsx_esp32.map
     can be over- or under-counted. `lost` PCs are not in any part, and PCs
     seen first keep their slots, so with many `lost` the function list is
     biased.
-- By default, the P4 Nano console uses UART0 and a 4 KiB TX buffer. Messages
-  shorter than 512 bytes use one driver call. Longer messages and configurations
-  with a secondary console use VFS. A full buffer still blocks the writer.
+- The P4 Nano console uses UART0 and a 4 KiB TX buffer. Messages shorter than
+  512 bytes use one driver call; the writer sleeps until the message fits.
+  Longer messages and configurations with a secondary console use VFS.
 - `STAT` shows `report=` as the mean and maximum microseconds per report.
 - The frontend yields one tick at the first frame end after 100 ms, so the
   idle tasks run for the task watchdog. `wait` is that time; other frames record 0.

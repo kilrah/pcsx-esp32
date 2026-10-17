@@ -10,7 +10,8 @@
   - Optional RV32 dynamic recompiler.
   - Optional GPU thread on CPU1.
   - HLE BIOS; no BIOS file is needed.
-  - Games on the SD card.
+  - Games and save states on the SD card.
+  - Serial input and a menu in the status bar.
   - Status overlay: CPU use, FPS, speed and memory, with code cache use
     when the dynamic recompiler is on.
 
@@ -75,6 +76,7 @@ tools/run-espemu.sh
 
 | Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano |
 | --- | --- | --- | --- |
+| `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 |
 | `P4_OSD` | Status overlay | - | on |
 | `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty |
 | `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 |
@@ -87,9 +89,13 @@ tools/run-espemu.sh
 - SD card (FAT):
   - Games: `/sdcard/roms/Game Name/Game Name.cue` with its BIN files.
     By default, the first CUE starts.
-- Console: a serial port at 115200 baud. Common commands:
+  - Save states: `/sdcard/states/ps1/Game Name/`.
+- Menu: `python3 tools/p4-input.py PORT cmd home`.
+- Console: a serial port at 2000000 baud. Common commands:
   - `status`, `stop`, `resume`, `screenshot`.
-- Host tools in `tools/`: `p4-screenshot.py`.
+  - `save [0-9]`, `load [0-9]`, `game FOLDER`, `measure WARMUP FRAMES`.
+- Host tools in `tools/`: `p4-input.py`, `p4-state.py`, `p4-file.py`,
+  `p4-screenshot.py`, `p4-measure.py`.
   See [P4 boards](docs/p4-boards.md).
 
 ## License

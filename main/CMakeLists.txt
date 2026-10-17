@@ -4,21 +4,24 @@
 idf_component_get_property(pcsx_component_dir pcsx COMPONENT_DIR)
 
 idf_component_register(
-    SRCS "app_main.c" "pcsx_core_time.c" "pcsx_frontend.c" "pcsx_threads.c" "pcsx_vout.c"
+    SRCS "app_main.c" "pcsx_core_time.c" "pcsx_frontend.c" "pcsx_state.c" "pcsx_threads.c" "pcsx_vout.c"
     PRIV_INCLUDE_DIRS "${pcsx_component_dir}/core/frontend" "${pcsx_component_dir}/rv32rec"
     PRIV_REQUIRES $ENV{PCSX_BOARD} pcsx_platform pcsx log heap esp_hw_support esp_timer
-        pthread
+        pthread esp_rom
 )
 
 # MDEC decoding placement and the P4 vector output; see
 # components/pcsx/CMakeLists.txt.
 target_include_directories(${COMPONENT_LIB} PRIVATE "${pcsx_component_dir}/mdec")
+# unai_fill: board fills for the renderer
+target_include_directories(${COMPONENT_LIB} PRIVATE "${pcsx_component_dir}/unai")
+# gpu.h: video RAM for the range checks
+target_include_directories(${COMPONENT_LIB} PRIVATE "${pcsx_component_dir}/core/plugins/gpulib")
 if(CONFIG_IDF_TARGET_ESP32P4 AND NOT "$ENV{PCSX_BOARD}" STREQUAL "espemu")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_MDEC_RGB24)
 endif()
 
 if(CONFIG_PCSX_GPU_THREAD)
-    target_include_directories(${COMPONENT_LIB} PRIVATE "${pcsx_component_dir}/core/plugins/gpulib")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE USE_ASYNC_GPU)
 endif()
 

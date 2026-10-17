@@ -2,13 +2,20 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "p4_nano_board.h"
 #include "p4_nano_console.h"
+#include "p4_nano_file.h"
 #include "p4_nano_lcd.h"
+#include "p4_nano_menu.h"
 #include "pcsx_control.h"
 #include "pcsx_profile.h"
+#include "pcsx_serial.h"
 
+#include <inttypes.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "driver/uart.h"
@@ -19,48 +26,259 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
-/* Each write also takes about 32 bytes; writers wait for space. */
+/* Reserve space for TX ring-buffer bookkeeping. */
 #define CONSOLE_TX_BYTES 4096
+#define TX_MARGIN 32
 #define LINE_BYTES 512
 
 static const char *TAG = "p4_nano";
 static SemaphoreHandle_t lock;
 
-/* Console commands, one per line. */
-static void console_task(void *arg)
+static bool state_command(const char *line)
 {
-    char line[32];
-    size_t length = 0;
-
-    for (;;)
+    bool load = strncmp(line, "load", 4) == 0;
+    if (!load && strncmp(line, "save", 4) != 0)
+        return false;
+    unsigned slot = 0;
+    if (line[4])
     {
-        char c;
-        if (uart_read_bytes(CONFIG_ESP_CONSOLE_UART_NUM, &c, 1, portMAX_DELAY) != 1)
-            continue;
-        if (c != '\r' && c != '\n')
+        if (line[4] != ' ' || line[5] < '0' || line[5] > '9' || line[6])
         {
-            if (length < sizeof(line) - 1)
-                line[length++] = c;
-            continue;
+            ESP_LOGW(TAG, "Use save [0-9] or load [0-9]");
+            return true;
         }
-        line[length] = '\0';
-        length = 0;
-        if (line[0])
-            pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
-        if (strcmp(line, "screenshot") == 0)
-        {
-            esp_err_t result = p4_nano_lcd_screenshot();
-            if (result != ESP_OK)
-                ESP_LOGW(TAG, "Screenshot failed: %s", esp_err_to_name(result));
-        }
-        else if (strcmp(line, "stop") == 0)
-            pcsx_control_set_running(false);
-        else if (strcmp(line, "resume") == 0)
-            pcsx_control_set_running(true);
-        else if (strcmp(line, "status") == 0)
-            pcsx_control_status();
+        slot = line[5] - '0';
+    }
+    if (!pcsx_control_request_state(load, slot, false))
+        ESP_LOGW(TAG, "State request busy");
+    return true;
+}
+
+/* Reads a decimal number that ends at stop. */
+static bool parse_count(const char **text, char stop, uint32_t *value)
+{
+    char *end;
+    unsigned long n;
+
+    if (**text < '0' || **text > '9')
+        return false;
+    n = strtoul(*text, &end, 10);
+    if (*end != stop || n > UINT32_MAX)
+        return false;
+    *value = n;
+    *text = end + 1;
+    return true;
+}
+
+/* measure WARMUP FRAMES: one frame range counted from the next frame. */
+static void measure_command(const char *args)
+{
+    uint32_t warmup, frames;
+
+    if (!parse_count(&args, ' ', &warmup) || !parse_count(&args, '\0', &frames))
+        ESP_LOGW(TAG, "Use measure WARMUP FRAMES");
+    else if (!pcsx_profile_measure(warmup, frames))
+        ESP_LOGW(TAG, "Measure busy or invalid");
+    else
+    {
+        /* A game stopped after a load starts the count with its next frame. */
+        p4_nano_menu_close();
+        pcsx_control_set_running(true);
     }
 }
+
+static void resume(void)
+{
+    p4_nano_menu_close();
+    pcsx_control_set_running(true);
+}
+
+static void status(void)
+{
+    pcsx_control_status();
+    p4_nano_menu_status();
+}
+
+static void command_line(const char *line)
+{
+    if (line[0])
+        pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
+    if (strcmp(line, "screenshot") == 0 || strcmp(line, "screenshot raw") == 0)
+    {
+        esp_err_t result = p4_nano_lcd_screenshot(!line[10]);
+        if (result != ESP_OK)
+            ESP_LOGW(TAG, "Screenshot failed: %s", esp_err_to_name(result));
+    }
+    else if (strcmp(line, "screencrc") == 0)
+    {
+        esp_err_t result = p4_nano_lcd_screen_crc();
+        if (result != ESP_OK)
+            ESP_LOGW(TAG, "Screen CRC failed: %s", esp_err_to_name(result));
+    }
+    else if (strcmp(line, "stop") == 0)
+        pcsx_control_set_running(false);
+    else if (strcmp(line, "resume") == 0)
+        resume();
+    else if (strcmp(line, "status") == 0)
+        status();
+    else if (strncmp(line, "measure", 7) == 0 && (!line[7] || line[7] == ' '))
+        measure_command(line[7] ? line + 8 : line + 7);
+    else if (strcmp(line, "info") == 0)
+        p4_nano_info();
+    else if (strncmp(line, "file", 4) == 0 && (!line[4] || line[4] == ' '))
+        p4_nano_file_command(line[4] ? line + 5 : "");
+    else if (strcmp(line, "game") == 0)
+        p4_nano_game(NULL);
+    else if (strncmp(line, "game ", 5) == 0)
+        p4_nano_game(line + 5);
+    else
+        state_command(line);
+}
+
+static const char *command_name(unsigned id)
+{
+    switch (id)
+    {
+    case PCSX_SERIAL_COMMAND_SAVE_STATE: return "save";
+    case PCSX_SERIAL_COMMAND_LOAD_STATE: return "load";
+    case PCSX_SERIAL_COMMAND_STATUS: return "status";
+    case PCSX_SERIAL_COMMAND_HOME: return "home";
+    case PCSX_SERIAL_COMMAND_SCREENSHOT: return "screenshot";
+    case PCSX_SERIAL_COMMAND_STOP: return "stop";
+    case PCSX_SERIAL_COMMAND_RESUME: return "resume";
+    case PCSX_SERIAL_COMMAND_RESET: return "reset";
+    default: return NULL;
+    }
+}
+
+/* Runs one command and prints its SERIAL response line. Save, load and
+   reset run later between frames and print their own result. */
+static void serial_command(const struct pcsx_serial_input *input)
+{
+    unsigned id = PCSX_SERIAL_COMMAND_ID(input->command);
+    unsigned arg = PCSX_SERIAL_COMMAND_ARG(input->command);
+    const char *name = command_name(id), *result = "done";
+
+    pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
+    switch (id)
+    {
+    case PCSX_SERIAL_COMMAND_SAVE_STATE:
+    case PCSX_SERIAL_COMMAND_LOAD_STATE:
+        if (arg > 9)
+            result = "invalid";
+        else if (!pcsx_control_request_state(id == PCSX_SERIAL_COMMAND_LOAD_STATE, arg, false))
+            result = "busy";
+        else
+            result = "queued";
+        break;
+    case PCSX_SERIAL_COMMAND_STATUS:
+        status();
+        break;
+    case PCSX_SERIAL_COMMAND_HOME:
+        if (!p4_nano_menu_toggle(input->buttons))
+            result = "busy";
+        break;
+    case PCSX_SERIAL_COMMAND_SCREENSHOT:
+        if (p4_nano_lcd_screenshot(true) != ESP_OK)
+            result = "failed";
+        break;
+    case PCSX_SERIAL_COMMAND_STOP:
+        pcsx_control_set_running(false);
+        break;
+    case PCSX_SERIAL_COMMAND_RESUME:
+        resume();
+        break;
+    case PCSX_SERIAL_COMMAND_RESET:
+        result = pcsx_control_request_reset() ? "queued" : "busy";
+        break;
+    default:
+        result = "unsupported";
+        break;
+    }
+    if (name)
+        ESP_LOGI(TAG, "SERIAL seq=%"PRIu32" command=%s slot=%u result=%s", input->sequence,
+                name, arg, result);
+    else
+        ESP_LOGI(TAG, "SERIAL seq=%"PRIu32" command=%u slot=%u result=%s", input->sequence,
+                id, arg, result);
+}
+
+/* While the menu is open, it takes the buttons and the game gets none. */
+static void serial_input(void *context, const struct pcsx_serial_input *input)
+{
+    pcsx_serial_hold(p4_nano_menu_input(input->buttons) ? 0 : input->buttons);
+    if (input->command)
+        serial_command(input);
+}
+
+static void serial_reject(void *context, enum pcsx_serial_reject reason)
+{
+    static const char *const reasons[] = {
+        [PCSX_SERIAL_REJECT_VERSION] = "version",
+        [PCSX_SERIAL_REJECT_TYPE] = "type",
+        [PCSX_SERIAL_REJECT_SIZE] = "size",
+    };
+    ESP_LOGW(TAG, "SERIAL rejected reason=%s", reasons[reason]);
+}
+
+static void serial_line(void *context, const char *line)
+{
+    command_line(line);
+}
+
+static struct pcsx_serial_parser parser;
+static const struct pcsx_serial_handler handler = {
+    .line = serial_line,
+    .input = serial_input,
+    .reject = serial_reject,
+};
+
+static void console_receive(const uint8_t *data, size_t size)
+{
+    pcsx_serial_parse(&parser, data, size, &handler);
+}
+
+/* Text commands, one per line, and binary input messages. While buttons are
+   held, wakes to release them after a silence; while a menu save or load
+   runs, wakes to show its result. */
+static void console_task(void *arg)
+{
+    const uart_port_t port = CONFIG_ESP_CONSOLE_UART_NUM;
+
+    pcsx_serial_parser_init(&parser);
+    for (;;)
+    {
+        uint8_t data[PCSX_SERIAL_MESSAGE_SIZE];
+        size_t more = 0;
+        p4_nano_menu_poll();
+        TickType_t wait = pcsx_serial_release_expired() || p4_nano_menu_pending()
+                ? pdMS_TO_TICKS(50) : portMAX_DELAY;
+
+        if (uart_read_bytes(port, data, 1, wait) != 1)
+            continue;
+        if (uart_get_buffered_data_len(port, &more) == ESP_OK && more)
+        {
+            int count = uart_read_bytes(port, data + 1,
+                    more < sizeof(data) - 1 ? more : sizeof(data) - 1, 0);
+            console_receive(data, 1 + (count > 0 ? count : 0));
+        }
+        else
+            console_receive(data, 1);
+    }
+}
+
+#if CONFIG_ESP_CONSOLE_SECONDARY_NONE
+/* Yield until the message fits to avoid spinning in the driver. */
+static void write_uart(const char *data, size_t size)
+{
+    size_t room;
+
+    while (uart_get_tx_buffer_free_size(CONFIG_ESP_CONSOLE_UART_NUM, &room) == ESP_OK
+            && room < size + TX_MARGIN)
+        vTaskDelay(1);
+    uart_write_bytes(CONFIG_ESP_CONSOLE_UART_NUM, data, size);
+}
+#endif
 
 /* With UART as the only console, writes each message with one driver call;
    the VFS path makes one call per character. Longer messages and other
@@ -87,7 +305,7 @@ static int console_write(const char *format, va_list args)
                 line[size++] = '\r';
             line[size++] = text[i];
         }
-        uart_write_bytes(CONFIG_ESP_CONSOLE_UART_NUM, line, size);
+        write_uart(line, size);
     }
     else
         length = vprintf(format, copy);
@@ -121,6 +339,37 @@ int p4_nano_console_printf(const char *format, ...)
     return length;
 }
 
+void p4_nano_console_base64(const char *tag, const uint8_t *data, size_t size)
+{
+    static const char digits[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    /* 57 bytes make one 76-character line. */
+    char line[80];
+
+    for (size_t offset = 0; offset < size; offset += 57)
+    {
+        size_t count = size - offset < 57 ? size - offset : 57;
+        int length = 0;
+
+        for (size_t i = 0; i < count; i += 3)
+        {
+            const uint8_t *p = data + offset + i;
+            uint32_t bits = p[0] << 16 | (i + 1 < count ? p[1] << 8 : 0) |
+                    (i + 2 < count ? p[2] : 0);
+            line[length++] = digits[bits >> 18 & 63];
+            line[length++] = digits[bits >> 12 & 63];
+            line[length++] = i + 1 < count ? digits[bits >> 6 & 63] : '=';
+            line[length++] = i + 2 < count ? digits[bits & 63] : '=';
+        }
+        line[length] = '\0';
+        p4_nano_console_printf("%s %s\n", tag, line);
+#if !CONFIG_ESP_CONSOLE_SECONDARY_NONE
+        /* VFS can poll; direct UART writes yield while waiting for room. */
+        vTaskDelay(1);
+#endif
+    }
+}
+
 void p4_nano_console_drain(void)
 {
     fflush(stdout);
@@ -140,7 +389,8 @@ void p4_nano_console_start(void)
     lock = xSemaphoreCreateMutex();
     if (lock)
         esp_log_set_vprintf(console_vprintf);
-    if (xTaskCreatePinnedToCore(console_task, "pcsx_console", 3072, NULL,
+    /* File commands read the SD card in this task. */
+    if (xTaskCreatePinnedToCore(console_task, "pcsx_console", 4096, NULL,
             tskIDLE_PRIORITY + 1, NULL, tskNO_AFFINITY) != pdPASS)
         ESP_LOGW(TAG, "Console commands unavailable");
 }

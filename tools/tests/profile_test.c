@@ -19,7 +19,13 @@ const char *mock_frames;
 int64_t mock_time;
 uint32_t mock_idle[portNUM_PROCESSORS];
 static char logs[64][512];
-static unsigned log_count, stops, drains;
+static unsigned log_count, stops, resumes, drains;
+/* As in the frontend, no frame runs after a stop until resume(). */
+static bool stopped;
+/* A console request and its resume land just before the next stop. */
+static bool inject_measure;
+/* Blocks that each frame translates in run(). */
+static uint32_t frame_compiles, compiles;
 /* Two tasks that use 900 and 100 us of each frame. */
 static TaskStatus_t mock_tasks[2] = {
     {(void *)1, "emu", 1, 0}, {(void *)2, "lcd", 2, 0},
@@ -65,8 +71,20 @@ UBaseType_t uxTaskGetSystemState(TaskStatus_t *tasks, UBaseType_t size, uint32_t
 
 void pcsx_control_set_running(bool running)
 {
-    assert(!running);
+    if (running)
+    {
+        resumes++;
+        stopped = false;
+        return;
+    }
+    if (inject_measure)
+    {
+        inject_measure = false;
+        assert(pcsx_profile_measure(0, 2));
+        stopped = false;
+    }
     stops++;
+    stopped = true;
 }
 
 #include "pcsx_profile.c"
@@ -99,6 +117,19 @@ void pcsx_profile_pc_log(const char *tag, unsigned range)
 }
 #endif
 
+static unsigned checks;
+/* The state check runs outside the range: it takes 5 ms of the clock. */
+static void check(struct pcsx_profile_state *state)
+{
+    checks++;
+    mock_time += 5000;
+    state->vram_crc = 0x12345678;
+    state->ram_crc = 0x9abcdef0 + checks;
+    state->mdec = checks == 2;
+    state->mdec_sum = 0x811c9dc5;
+    state->mdec_bytes = 1u << 20;
+}
+
 static esp_err_t sink(const char *json, size_t size)
 {
     return ESP_OK;
@@ -119,15 +150,17 @@ static void drain(void)
 static void start(const char *frames)
 {
     mock_frames = frames;
-    log_count = stops = drains = 0;
+    log_count = stops = resumes = drains = 0;
+    stopped = false;
     pcsx_profile_av(60.0, 44100.0, 0);
     assert(pcsx_profile_start(sink, drain) == ESP_OK);
 }
 
-/* Runs frames 1 to last; each frame takes 1000 us with half idle. */
+/* Runs frames 1 to last or up to a stop; each frame takes 1000 us with
+   half idle. */
 static void run(uint32_t last)
 {
-    while (pcsx_profile_frame_count() < last)
+    while (!stopped && pcsx_profile_frame_count() < last)
     {
         mock_time += 1000;
         for (unsigned core = 0; core < portNUM_PROCESSORS; core++)
@@ -135,8 +168,17 @@ static void run(uint32_t last)
         mock_tasks[0].ulRunTimeCounter += 900;
         mock_tasks[1].ulRunTimeCounter += 100;
         pcsx_profile_record(PCSX_PROFILE_RUN, 1000);
+        if (frame_compiles)
+            pcsx_profile_code_cache(150 * 1024, 8 << 20, 3, compiles += frame_compiles);
         pcsx_profile_frame();
     }
+}
+
+/* The frontend after a stop: a resume ends the wait, then the window resets. */
+static void resume(void)
+{
+    stopped = false;
+    pcsx_profile_reset_window();
 }
 
 static bool stop_marking;
@@ -505,6 +547,85 @@ int main(void)
     run(2);
     assert(pc_range < 0 && pc_logs == 2);
 #endif
+
+    /* A range requested at run time. While running, the frame after the
+       current one is the first one counted. */
+    start("");
+    log_us = 0;
+    run(10);
+    assert(!pcsx_profile_measure(3, 0));
+    pcsx_profile_code_cache(100 * 1024, 8 << 20, 2, 10);
+    assert(pcsx_profile_measure(3, 4));
+    assert(!pcsx_profile_measure(1, 1));
+    run(15);
+    assert(find("Measure 1: frames 14-18") && pcsx_profile_quiet());
+    pcsx_profile_code_cache(150 * 1024, 8 << 20, 3, 25);
+    run(30);
+    assert(stops == 1 && pcsx_profile_frame_count() == 18 && !pcsx_profile_quiet());
+    assert(strstr(find("14-18 STAT"), " frame_ms=1.000 "));
+    assert(strstr(find("14-18 STAT"), " frames=4 "));
+    assert(strstr(find("14-18 SPLIT"), " run=1.00 "));
+    assert(strstr(find("14-18 TASKS"), " emu=0.90 lcd=0.10 ms/frame"));
+    assert(strstr(find("14-18 JIT"), "code=150/8192KiB flushes=+1 compiles=+15"));
+    assert(!find("14-18 CRC"));
+    /* After a stop, the first frame after the resume is the first one
+       counted, also without a warm-up: its time, tasks and blocks count. */
+    assert(pcsx_profile_measure(0, 2));
+    run(30);
+    assert(pcsx_profile_frame_count() == 18 && !find("Measure 2"));
+    resume();
+    assert(find("Measure 2: frames 18-20") && pcsx_profile_quiet());
+    compiles = 25;
+    frame_compiles = 1;
+    run(30);
+    frame_compiles = 0;
+    assert(stops == 2 && pcsx_profile_frame_count() == 20);
+    assert(strstr(find("18-20 STAT"), " frame_ms=1.000 "));
+    assert(strstr(find("18-20 STAT"), " frames=2 "));
+    assert(strstr(find("18-20 SPLIT"), " run=1.00 "));
+    assert(strstr(find("18-20 TASKS"), " emu=0.90 lcd=0.10 ms/frame"));
+    assert(strstr(find("18-20 JIT"), " compiles=+2"));
+    /* A warm-up after a stop starts with that frame too, as a boot range
+       does after a boot load. */
+    assert(pcsx_profile_measure(3, 2));
+    resume();
+    assert(find("Measure 3: frames 23-25"));
+    run(30);
+    assert(stops == 3 && pcsx_profile_frame_count() == 25);
+    assert(strstr(find("23-25 STAT"), " frame_ms=1.000 "));
+    assert(strstr(find("23-25 STAT"), " frames=2 "));
+    /* A request made during configured ranges starts when they end; the
+       game runs on until it ends. */
+    start("2-4");
+    assert(pcsx_profile_measure(1, 2));
+    run(10);
+    assert(stops == 2 && resumes == 1 && pcsx_profile_frame_count() == 7);
+    assert(find("Measure 4: frames 5-7"));
+    assert(strstr(find("2-4 STAT"), " frames=2 "));
+    assert(strstr(find("5-7 STAT"), " frame_ms=1.000 "));
+    assert(strstr(find("5-7 STAT"), " frames=2 "));
+    /* A request and its resume just before the stop at the end of the
+       ranges do not stay behind the stop. */
+    start("2-4");
+    inject_measure = true;
+    run(10);
+    assert(stops == 2 && resumes == 1 && pcsx_profile_frame_count() == 6);
+    assert(find("Measure 5: frames 4-6"));
+    assert(strstr(find("4-6 STAT"), " frame_ms=1.000 "));
+    assert(strstr(find("4-6 STAT"), " frames=2 "));
+    pcsx_profile_code_cache(0, 0, 0, 0);
+    /* With a check hook, its CRCs follow the range report; its time is not
+       in this range or in an adjacent one. */
+    pcsx_profile_set_check(check);
+    start("1-3,3-5");
+    run(5);
+    assert(checks == 2);
+    assert(strstr(find("1-3 CRC"), "vram=12345678 ram=9abcdef1"));
+    assert(!strstr(find("1-3 CRC"), "mdec"));
+    assert(strstr(find("3-5 CRC"), "ram=9abcdef2 mdec=811c9dc5 mdec_bytes=1048576"));
+    assert(strstr(find("1-3 STAT"), " frame_ms=1.000 "));
+    assert(strstr(find("3-5 STAT"), " frame_ms=1.000 "));
+    pcsx_profile_set_check(NULL);
 
     /* Periodic reports every 2 s without ranges. */
     start("");

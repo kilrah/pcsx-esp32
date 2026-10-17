@@ -181,6 +181,10 @@ int main(void)
     flip_frame(0, vram, 64, 0, 8, 4, 304, 224, 320, 240);
     dims_changed = 0;
     assert(buffers[0][0] == 0xaaaa);
+    pcsx_vout_reset();
+    assert(!pcsx_vout_frames(&width, &height));
+    flip_frame(0, vram, 64, 0, 8, 4, 304, 224, 320, 240);
+    assert(buffers[0][0] == 0);
     flip_frame(1, vram, 64, 0, 8, 4, 304, 224, 320, 240);
     assert(buffers[1][0] == 0);
 

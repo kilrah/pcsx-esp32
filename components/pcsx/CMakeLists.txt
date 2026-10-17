@@ -43,6 +43,7 @@ set(pcsx_core_sources
     "cspace/cspace_rgb565.c"
     "unai/unai_sprite.c"
     "unai/unai_poly.c"
+    "unai/unai_fill.c"
     "core/frontend/libretro.c"
     "core/frontend/main.c"
     "core/frontend/plugin.c"
@@ -133,10 +134,10 @@ set_source_files_properties("core/deps/libchdr/deps/miniz-3.1.2/miniz.c"
 set_source_files_properties("core/frontend/cspace.c"
     PROPERTIES COMPILE_DEFINITIONS "HAVE_bgr555_to_rgb565")
 
-# unai/ provides spans for common sprites and polygons.
+# unai/ provides spans for common sprites and polygons, and a hook for plain fills.
 set_source_files_properties("core/plugins/gpu_unai/gpulib_if.cpp"
     PROPERTIES COMPILE_OPTIONS "-Wno-error=deprecated-enum-enum-conversion"
-    COMPILE_DEFINITIONS "PCSX_UNAI_FAST_SPRITES;PCSX_UNAI_FAST_POLYS"
+    COMPILE_DEFINITIONS "PCSX_UNAI_FAST_SPRITES;PCSX_UNAI_FAST_POLYS;PCSX_UNAI_FAST_FILL"
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/unai")
 
 # Keep game paths in the firmware so the startup check also verifies their linkage.

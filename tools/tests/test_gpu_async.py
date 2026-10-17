@@ -50,7 +50,8 @@ int esp_pthread_get_cfg(esp_pthread_cfg_t *cfg);
 int esp_pthread_set_cfg(const esp_pthread_cfg_t *cfg);
 """,
             "freertos/FreeRTOS.h": "#pragma once\n#define portNUM_PROCESSORS 2\n"
-                "#define pdFALSE 0\n#define portMAX_DELAY 0xffffffffu\n",
+                "#define pdFALSE 0\n#define pdTRUE 1\n#define portMAX_DELAY 0xffffffffu\n"
+                "#define pdMS_TO_TICKS(ms) (ms)\n",
             "freertos/task.h": "#pragma once\ntypedef void *TaskHandle_t;\n"
                 "TaskHandle_t xTaskGetCurrentTaskHandle(void);\n"
                 "unsigned ulTaskGetIdleRunTimeCounterForCore(int core);\n"

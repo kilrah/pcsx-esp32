@@ -66,6 +66,7 @@ void pcsx_profile_gpu_wait(const void *caller, bool cond, uint32_t us)
 }
 
 uint32_t pcsx_profile_frame_count(void) { return 123; }
+bool pcsx_profile_quiet(void) { return false; }
 
 static _Thread_local char mock_task;
 static atomic_int yields, yields_locked, yield_samples;
@@ -395,6 +396,10 @@ static void test_failure(void)
 }
 
 static EventBits_t control_bits;
+static unsigned state_wait_requests, state_calls, state_slot;
+static bool state_load;
+/* Requests made while stopped are busy (a reset waits for its frame). */
+static bool busy_while_stopped;
 EventGroupHandle_t xEventGroupCreate(void) { return &control_bits; }
 EventBits_t xEventGroupGetBits(EventGroupHandle_t g) { return *g; }
 EventBits_t xEventGroupSetBits(EventGroupHandle_t g, EventBits_t bits)
@@ -411,20 +416,102 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
         int clear, int all, unsigned ticks)
 {
     assert(*g & STOPPED);
-    pcsx_control_set_running(true);
+    if (busy_while_stopped)
+    {
+        assert(!pcsx_control_request_state(true, 0, false) && !pcsx_control_request_reset());
+        busy_while_stopped = false;
+        pcsx_control_set_running(true);
+    }
+    else if (state_wait_requests)
+    {
+        assert(pcsx_control_request_state(true, --state_wait_requests, false));
+        assert(*g & STOPPED);
+    }
+    else
+        pcsx_control_set_running(true);
     return *g;
 }
 
 static void drain(void) { gpu_async_sync(&gpu); }
+static esp_err_t state_action(bool load, unsigned slot)
+{
+    drain();
+    assert(gpu.async->idle && rendered == expected);
+    assert(!pcsx_control_request_state(false, 0, false));
+    state_calls++;
+    state_load = load;
+    state_slot = slot;
+    /* Slot 9 fails. */
+    return slot == 9 ? -1 : 0;
+}
+static unsigned reset_calls;
+static void reset_action(void)
+{
+    assert(!pcsx_control_request_reset() && !pcsx_control_request_state(true, 0, false));
+    reset_calls++;
+}
 static void test_stop(void)
 {
     setup();
     assert(pcsx_control_init() == ESP_OK);
-    assert(!pcsx_control_wait(drain));
+    assert(pcsx_control_running());
+    assert(!pcsx_control_wait(drain, NULL, NULL));
+    /* Each accepted request has its own ticket and result. */
+    assert(!pcsx_control_request_state(false, 10, false));
+    uint32_t save = pcsx_control_request_state(false, 9, false);
+    assert(save && !pcsx_control_request_state(true, 1, false));
+    esp_err_t result = 0;
+    assert(!pcsx_control_result(save, &result) && !pcsx_control_result(0, &result));
+    assert(pcsx_control_wait(drain, state_action, NULL));
+    assert(state_calls == 1 && !state_load && state_slot == 9);
+    assert(pcsx_control_result(save, &result) && result == -1);
+    assert(!pcsx_control_wait(drain, state_action, NULL));
+    /* Reset shares the pending request with state requests. */
+    uint32_t reset = pcsx_control_request_reset();
+    assert(reset && reset != save);
+    assert(!pcsx_control_request_state(false, 0, false) && !pcsx_control_request_reset());
+    assert(pcsx_control_wait(drain, state_action, reset_action));
+    assert(reset_calls == 1 && state_calls == 1);
+    /* Busy until the frame that resets has run; then it is finished. */
+    assert(!pcsx_control_request_state(true, 0, false) && !pcsx_control_request_reset());
+    assert(!pcsx_control_result(reset, &result));
+    assert(!pcsx_control_wait(drain, state_action, reset_action));
+    assert(pcsx_control_result(reset, &result) && result == 0);
+    /* The save's result stays while later requests finish, up to four. */
+    assert(pcsx_control_result(save, &result) && result == -1);
+    for (int i = 0; i < 3; i++)
+    {
+        assert(pcsx_control_request_state(false, i, false));
+        assert(pcsx_control_wait(drain, state_action, NULL));
+    }
+    assert(!pcsx_control_result(save, &result) && pcsx_control_result(reset, &result));
+    /* A kept result stays while any number of other requests finish. */
+    uint32_t kept = pcsx_control_request_state(true, 4, true);
+    assert(kept && pcsx_control_wait(drain, state_action, NULL));
+    for (int i = 0; i < 6; i++)
+    {
+        assert(pcsx_control_request_state(false, i, false));
+        assert(pcsx_control_wait(drain, state_action, NULL));
+    }
+    assert(pcsx_control_result(kept, &result) && result == 0);
+    /* While stopped, a reset waits for resume and its frame: a load after it
+       would be undone by the core's pending reset. */
+    assert(pcsx_control_request_reset());
+    pcsx_control_set_running(false);
+    assert(!pcsx_control_running());
+    busy_while_stopped = true;
+    assert(pcsx_control_wait(drain, state_action, reset_action));
+    assert(reset_calls == 2 && !busy_while_stopped);
+    assert(!pcsx_control_wait(drain, state_action, reset_action));
+    assert(pcsx_control_request_state(true, 0, false));
+    assert(pcsx_control_wait(drain, state_action, reset_action));
+    assert(state_calls == 12 && state_load && state_slot == 0);
     for (int i = 0; i < 20; i++)
         assert(enqueue());
     pcsx_control_set_running(false);
-    assert(pcsx_control_wait(drain));
+    state_wait_requests = 2;
+    assert(pcsx_control_wait(drain, state_action, NULL));
+    assert(state_calls == 14 && state_load && state_slot == 0);
     assert(!(control_bits & STOPPED));
     assert(enqueue());
     check_idle();

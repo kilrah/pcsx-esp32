@@ -15,11 +15,11 @@
 #define P4_NANO_OSD_BOTTOM (240 - P4_NANO_OSD_ROWS)
 
 void p4_nano_osd_init(void);
-/* Samples the status at most once a second; true when the text changed.
-   sent counts frames that reached the panel. */
+/* Samples the status at most once a second; true when the text or the menu
+   line changed. sent counts frames that reached the panel. */
 bool p4_nano_osd_update(uint32_t sent);
-/* Draws the status boxes over a 320x240 frame. The boxes are see-through,
-   so a redraw needs the original rows first. */
-void p4_nano_osd_draw(uint16_t *frame);
+/* Draws the status text on black into the top and bottom bars, each
+   P4_NANO_OSD_ROWS rows of 320 pixels. */
+void p4_nano_osd_draw(uint16_t *top, uint16_t *bottom);
 
 #endif

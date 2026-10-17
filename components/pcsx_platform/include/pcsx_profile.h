@@ -67,6 +67,17 @@ enum pcsx_profile_output
     PCSX_PROFILE_OUTPUTS
 };
 
+/* Emulation state after a frame range, taken outside its time on the
+   frontend task: CRC32 of video RAM and main RAM, and the MDEC output
+   checksum when the build keeps one. */
+struct pcsx_profile_state
+{
+    uint32_t vram_crc, ram_crc;
+    bool mdec;
+    uint32_t mdec_sum;
+    uint64_t mdec_bytes;
+};
+typedef void (*pcsx_profile_check)(struct pcsx_profile_state *state);
 /* Receives each JSON report. */
 typedef esp_err_t (*pcsx_profile_sink)(const char *json, size_t size);
 /* Waits until earlier console output is sent. */
@@ -91,16 +102,26 @@ void pcsx_profile_audio(unsigned frames);
 void pcsx_profile_av(double fps, double sample_rate, unsigned region);
 esp_err_t pcsx_profile_start(pcsx_profile_sink sink, pcsx_profile_drain drain);
 /* Discards the current interval after a stop without resetting frame totals.
-   A frame range in progress is reported as interrupted. */
+   A frame range in progress is reported as interrupted. Takes a requested
+   range (pcsx_profile_measure). */
 void pcsx_profile_reset_window(void);
 esp_err_t pcsx_profile_frame(void);
+/* Requests one frame range from any task. The frontend task takes it
+   between frames: on a resume or state load, else after the current frame.
+   warmup frames run, then frames are measured and reported, and the game
+   stops. During configured ranges it starts when they end. False while a
+   request is pending or measured, or for 0 frames. */
+bool pcsx_profile_measure(uint32_t warmup, uint32_t frames);
+/* Logs "CRC vram= ram=" (and "mdec=") with each range report; NULL turns
+   it off. */
+void pcsx_profile_set_check(pcsx_profile_check check);
 /* Readable from any task. */
 uint32_t pcsx_profile_frame_count(void);
 uint32_t pcsx_profile_rate_millihz(void);
-/* Code cache bytes in use and available, and flushes because it was full.
-   The getter returns the size, 0 without generated code; readable from any
-   task. */
-void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes);
+/* Code cache bytes in use and available, flushes because it was full, and
+   blocks and step blocks translated. The getter returns the size, 0 without
+   generated code; readable from any task. */
+void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes, uint32_t compiles);
 uint32_t pcsx_profile_code_cache_usage(uint32_t *used, uint32_t *flushes);
 /* True while a frame range is measured; optional logs are skipped. */
 bool pcsx_profile_quiet(void);

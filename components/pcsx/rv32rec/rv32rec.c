@@ -83,6 +83,7 @@ static struct {
 	struct rv32rec_env env;
 	int enabled, failed;
 	u32 full_flushes;	/* flushes because the code cache was full */
+	u32 compiles;	/* blocks and step blocks translated */
 	u32 block_count, guest_words, covered_words;	/* since the last flush */
 	struct step steps[STEPS];
 #ifdef RV32REC_STATS
@@ -961,6 +962,7 @@ static u8 *compile(u32 pc, u32 word)
 	rec.block_count++;
 	rec.guest_words += words;
 	rec.covered_words += covered;
+	rec.compiles++;
 	STAT(compiles, 1);
 	STAT(exits, nexits);
 	return body;
@@ -1002,6 +1004,7 @@ static u8 *compile_step(u32 pc, u32 word, int *keep)
 	if (!n)
 		return NULL;
 	rec.code_ptr = out + ((n + 3) & ~(size_t)3);
+	rec.compiles++;
 	STAT(compiles, 1);
 	return out + RV32REC_BODY;
 }
@@ -1289,11 +1292,12 @@ static void jit_free(void)
 
 #endif
 
-void rv32rec_code_usage(uint32_t *used, uint32_t *size, uint32_t *flushes)
+void rv32rec_code_usage(uint32_t *used, uint32_t *size, uint32_t *flushes, uint32_t *compiles)
 {
 	*used = rec.enabled ? rec.code_ptr - rec.code_start : 0;
 	*size = rec.enabled ? rec.code_end - rec.code_start : 0;
 	*flushes = rec.full_flushes;
+	*compiles = rec.compiles;
 }
 
 /* Loop fast-forward for generated code (env.ff): skips whole passes of the

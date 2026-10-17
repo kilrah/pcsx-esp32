@@ -13,8 +13,37 @@
 
 #define RUN_REQUESTED (1u << 0)
 #define STOPPED (1u << 1)
+#define STATE_REQUESTED (1u << 2)
+/* A hold taken or refused by the frontend task, and its end. */
+#define HELD (1u << 3)
+#define RELEASED (1u << 4)
+#define REFUSED (1u << 5)
+#define LOAD_REQUEST 16u
+#define RESET_REQUEST 32u
+/* Handed to the core, which resets in its next frame. */
+#define RESET_RUNNING 64u
+#define KEEP_RESULT 128u
+/* pcsx_control_hold(), then taken by the frontend task. */
+#define HOLD_REQUEST 256u
+#define HOLD_TAKEN 512u
+#define REQUEST_KIND 0x3ffu
+#define TICKET_SHIFT 10
+#define RESULTS 4
 
 static EventGroupHandle_t control;
+/* One pending request: its ticket << TICKET_SHIFT with slot + 1, plus
+   LOAD_REQUEST and KEEP_RESULT, or RESET_REQUEST, then RESET_RUNNING until
+   that frame has run, or HOLD_REQUEST, plus HOLD_TAKEN until the release. */
+static uint32_t state_request;
+static uint32_t tickets;
+/* The last finished requests, and the last one with KEEP_RESULT. Only the
+   frontend task writes; the count is odd while it does. */
+static struct result
+{
+    uint32_t ticket;
+    esp_err_t result;
+} results[RESULTS], kept;
+static uint32_t results_written;
 
 esp_err_t pcsx_control_init(void)
 {
@@ -34,6 +63,89 @@ void pcsx_control_set_running(bool running)
     ESP_LOGI("pcsx", "%s requested", running ? "Resume" : "Stop");
 }
 
+bool pcsx_control_running(void)
+{
+    return xEventGroupGetBits(control) & RUN_REQUESTED;
+}
+
+static uint32_t queue_request(unsigned kind);
+
+bool pcsx_control_hold(uint32_t timeout_ms)
+{
+    uint32_t ticket = queue_request(HOLD_REQUEST), queued;
+    EventBits_t bits;
+
+    if (!ticket)
+        return false;
+    bits = xEventGroupWaitBits(control, HELD | REFUSED, pdFALSE, pdFALSE,
+            pdMS_TO_TICKS(timeout_ms));
+    if (!(bits & (HELD | REFUSED)))
+    {
+        /* Not answered in time: withdraw it, unless the frontend task has it. */
+        queued = ticket << TICKET_SHIFT | HOLD_REQUEST;
+        if (__atomic_compare_exchange_n(&state_request, &queued, 0, false, __ATOMIC_ACQ_REL,
+                __ATOMIC_ACQUIRE))
+            return false;
+        bits = xEventGroupWaitBits(control, HELD | REFUSED, pdFALSE, pdFALSE, portMAX_DELAY);
+    }
+    if (bits & HELD)
+        return true;
+    xEventGroupClearBits(control, REFUSED);
+    return false;
+}
+
+/* The frontend task waits for RELEASED and does not touch the request
+   meanwhile, so the next request can be queued at once. */
+void pcsx_control_release(void)
+{
+    xEventGroupClearBits(control, HELD);
+    __atomic_store_n(&state_request, 0, __ATOMIC_RELEASE);
+    xEventGroupSetBits(control, RELEASED);
+}
+
+static void store(struct result *record, uint32_t ticket, esp_err_t result)
+{
+    __atomic_store_n(&record->ticket, ticket, __ATOMIC_RELAXED);
+    __atomic_store_n(&record->result, result, __ATOMIC_RELAXED);
+}
+
+static void finish(uint32_t ticket, esp_err_t result, bool keep)
+{
+    uint32_t count = results_written;
+
+    __atomic_store_n(&results_written, count + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    store(&results[count / 2 % RESULTS], ticket, result);
+    if (keep)
+        store(&kept, ticket, result);
+    __atomic_store_n(&results_written, count + 2, __ATOMIC_RELEASE);
+}
+
+static bool load_result(const struct result *record, uint32_t ticket, esp_err_t *value)
+{
+    if (!ticket || __atomic_load_n(&record->ticket, __ATOMIC_RELAXED) != ticket)
+        return false;
+    *value = __atomic_load_n(&record->result, __ATOMIC_RELAXED);
+    return true;
+}
+
+bool pcsx_control_result(uint32_t ticket, esp_err_t *result)
+{
+    uint32_t count = __atomic_load_n(&results_written, __ATOMIC_ACQUIRE);
+    esp_err_t value = ESP_OK;
+    bool found = load_result(&kept, ticket, &value);
+
+    for (unsigned i = 0; i < RESULTS; i++)
+        found |= load_result(&results[i], ticket, &value);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    /* A record being written reads as not finished; the caller asks again. */
+    if (count & 1 || __atomic_load_n(&results_written, __ATOMIC_RELAXED) != count)
+        return false;
+    if (found && result)
+        *result = value;
+    return found;
+}
+
 void pcsx_control_status(void)
 {
     EventBits_t bits = xEventGroupGetBits(control);
@@ -43,22 +155,112 @@ void pcsx_control_status(void)
     ESP_LOGI("pcsx", "Game state: %s, frames=%"PRIu32, state, pcsx_profile_frame_count());
 }
 
-bool pcsx_control_wait(void (*quiesce)(void))
+/* The ticket goes into the request word, so the frontend task reads both
+   at once. */
+static uint32_t queue_request(unsigned kind)
 {
-    if (xEventGroupGetBits(control) & RUN_REQUESTED)
-        return false;
+    uint32_t empty = 0, ticket;
 
+    do
+        ticket = __atomic_add_fetch(&tickets, 1, __ATOMIC_RELAXED) & (UINT32_MAX >> TICKET_SHIFT);
+    while (!ticket);
+    if (!control || !__atomic_compare_exchange_n(&state_request, &empty,
+            ticket << TICKET_SHIFT | kind, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return 0;
+    xEventGroupSetBits(control, STATE_REQUESTED);
+    return ticket;
+}
+
+uint32_t pcsx_control_request_state(bool load, unsigned slot, bool keep)
+{
+    return slot <= 9 ? queue_request((load ? LOAD_REQUEST : 0) | (keep ? KEEP_RESULT : 0)
+            | (slot + 1)) : 0;
+}
+
+uint32_t pcsx_control_request_reset(void)
+{
+    return queue_request(RESET_REQUEST);
+}
+
+static void stop(void (*quiesce)(void), bool *stopped)
+{
+    if (*stopped)
+        return;
     if (quiesce)
         quiesce();
+    *stopped = true;
     xEventGroupSetBits(control, STOPPED);
     ESP_LOGI("pcsx", "Game stopped at frame %"PRIu32"; send resume to continue",
             pcsx_profile_frame_count());
-    /* Keep the core's state and let the idle task run until resume. */
-    do
+}
+
+bool pcsx_control_wait(void (*quiesce)(void), esp_err_t (*state)(bool load, unsigned slot),
+        void (*reset)(void))
+{
+    bool interrupted = false, stopped = false;
+
+    /* The reset ran in the frame since the last call; requests were busy. */
+    uint32_t running = __atomic_load_n(&state_request, __ATOMIC_RELAXED);
+    if ((running & REQUEST_KIND) == RESET_RUNNING)
     {
-        xEventGroupWaitBits(control, RUN_REQUESTED, pdFALSE, pdFALSE, portMAX_DELAY);
-    } while (!(xEventGroupGetBits(control) & RUN_REQUESTED));
-    xEventGroupClearBits(control, STOPPED);
-    ESP_LOGI("pcsx", "Game resumed at frame %"PRIu32, pcsx_profile_frame_count());
-    return true;
+        ESP_LOGI("pcsx", "Game reset at frame %"PRIu32, pcsx_profile_frame_count());
+        finish(running >> TICKET_SHIFT, ESP_OK, false);
+        __atomic_store_n(&state_request, 0, __ATOMIC_RELEASE);
+    }
+    for (;;)
+    {
+        EventBits_t bits = xEventGroupGetBits(control);
+        if (bits & STATE_REQUESTED)
+        {
+            xEventGroupClearBits(control, STATE_REQUESTED);
+            uint32_t request = __atomic_load_n(&state_request, __ATOMIC_ACQUIRE);
+            uint32_t ticket = request >> TICKET_SHIFT;
+            unsigned kind = request & REQUEST_KIND;
+            if (kind == HOLD_REQUEST)
+            {
+                /* A measured range goes on undisturbed: the hold is refused. */
+                bool refuse = pcsx_profile_quiet();
+                /* Skipped if the holder withdrew it. */
+                if (!__atomic_compare_exchange_n(&state_request, &request,
+                        refuse ? 0 : request | HOLD_TAKEN, false, __ATOMIC_ACQ_REL,
+                        __ATOMIC_ACQUIRE))
+                    continue;
+                if (refuse)
+                {
+                    xEventGroupSetBits(control, REFUSED);
+                    continue;
+                }
+                /* Stopped between frames, no other request: the holder goes on. */
+                stop(quiesce, &stopped);
+                interrupted = true;
+                xEventGroupSetBits(control, HELD);
+                xEventGroupWaitBits(control, RELEASED, pdTRUE, pdTRUE, portMAX_DELAY);
+                continue;
+            }
+            if (!request)
+                continue;
+            if (kind == RESET_REQUEST && reset)
+                reset();
+            else if (kind != RESET_REQUEST)
+                finish(ticket, state ? state(!!(kind & LOAD_REQUEST), (kind & 15) - 1) : ESP_OK,
+                        kind & KEEP_RESULT);
+            __atomic_store_n(&state_request,
+                    kind == RESET_REQUEST ? ticket << TICKET_SHIFT | RESET_RUNNING : 0,
+                    __ATOMIC_RELEASE);
+            interrupted = true;
+            continue;
+        }
+        if (bits & RUN_REQUESTED)
+            break;
+        stop(quiesce, &stopped);
+        interrupted = true;
+        xEventGroupWaitBits(control, RUN_REQUESTED | STATE_REQUESTED,
+                pdFALSE, pdFALSE, portMAX_DELAY);
+    }
+    if (stopped)
+    {
+        xEventGroupClearBits(control, STOPPED);
+        ESP_LOGI("pcsx", "Game resumed at frame %"PRIu32, pcsx_profile_frame_count());
+    }
+    return interrupted;
 }

@@ -18,3 +18,20 @@ archive: libpcsx.a
 entries:
     if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
         mdec_split:starts (pcsx_extram_bss)
+
+# Core option definitions are read-only.
+[scheme:pcsx_rodata]
+entries:
+    data -> flash_rodata
+
+[mapping:pcsx_option_table]
+archive: libpcsx.a
+entries:
+    libretro:option_defs_us (pcsx_rodata)
+
+# Block translator workspace.
+[mapping:pcsx_translate_bss]
+archive: libpcsx.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        rv32rec_gen (pcsx_extram_bss)

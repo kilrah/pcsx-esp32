@@ -6,13 +6,33 @@
 #define PCSX_CONTROL_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
 esp_err_t pcsx_control_init(void);
 void pcsx_control_set_running(bool running);
+/* True while a resume is requested (the game runs or will). */
+bool pcsx_control_running(void);
+/* Single holder: stops between frames until release, preserving run state.
+   Returns false if busy or refused at a measured frame boundary. timeout_ms
+   bounds acceptance, not quiescence; once accepted, waits for the hold.
+   While held, save/load/reset and further holds are busy. */
+bool pcsx_control_hold(uint32_t timeout_ms);
+void pcsx_control_release(void);
 void pcsx_control_status(void);
-/* Drains pending work before acknowledging a stop. Returns true after resume. */
-bool pcsx_control_wait(void (*quiesce)(void));
+/* Returns a ticket, or 0 if busy or invalid. Requests also run while stopped.
+   A single owner uses keep; its result stays until the next kept completion. */
+uint32_t pcsx_control_request_state(bool load, unsigned slot, bool keep);
+/* Shares the state queue; stays busy until reset has run in a resumed frame. */
+uint32_t pcsx_control_request_reset(void);
+/* Finds the ticket in the last four results or the kept result.
+   Returns false during a concurrent write; callers retry. Reset yields ESP_OK. */
+bool pcsx_control_result(uint32_t ticket, esp_err_t *result);
+/* Handles requests between frames and while stopped. Returns true after a
+   request or resume so the caller can reset its timing window. state returns
+   the result of a save or load. */
+bool pcsx_control_wait(void (*quiesce)(void), esp_err_t (*state)(bool load, unsigned slot),
+        void (*reset)(void));
 
 #endif

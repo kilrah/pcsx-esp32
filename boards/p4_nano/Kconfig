@@ -40,6 +40,46 @@ config PCSX_P4_OSD
     help
         Disable to measure output without the overlay.
 
+config PCSX_P4_OSD_BLEND
+    bool "Show the game behind the status bars"
+    depends on PCSX_P4_OSD
+    default y
+    help
+        The PPA blends each sent frame's top and bottom rows at half
+        brightness under the status text. Otherwise the bars are black.
+
+choice PCSX_P4_DCACHE_AUTOLOAD
+    prompt "L1 data cache autoload"
+    default PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
+    help
+        Accesses in the chosen PSRAM areas load the next cache lines.
+        When VRAM is covered, VRAM fills by the PPA pause it. SD reads and
+        screen captures drop lines loaded during the DMA.
+
+config PCSX_P4_DCACHE_AUTOLOAD_OFF
+    bool "Off"
+
+config PCSX_P4_DCACHE_AUTOLOAD_RAM
+    bool "PS1 RAM"
+
+config PCSX_P4_DCACHE_AUTOLOAD_RAM_VRAM
+    bool "PS1 RAM and VRAM"
+
+config PCSX_P4_DCACHE_AUTOLOAD_PSRAM
+    bool "All PSRAM"
+
+config PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
+    bool "PSRAM except VRAM"
+
+endchoice
+
+config PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY
+    bool "Load next lines on misses only"
+    depends on !PCSX_P4_DCACHE_AUTOLOAD_OFF
+    default n
+    help
+        Without it, hits in an autoload area also load the next lines.
+
 config PCSX_P4_OUTPUT_NO_DROP
     bool "Keep every frame converted on CPU1"
     depends on PCSX_GPU_THREAD_VOUT

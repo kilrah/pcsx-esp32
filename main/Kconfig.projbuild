@@ -71,4 +71,13 @@ config PCSX_CORE_CHECK_ONLY
     bool "Run the core startup check without a host connection"
     default n
 
+config PCSX_STATE_LOAD_SLOT
+    int "Load a save-state slot at boot (-1 for none)"
+    range -1 9
+    default -1
+    help
+        Loads this slot after the disc is opened and before profiling starts.
+        Requires board state storage. A missing or invalid slot is logged
+        and the game starts normally.
+
 endmenu
