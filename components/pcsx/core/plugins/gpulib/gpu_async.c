@@ -165,8 +165,14 @@ static void run_thread_nolock(struct psx_gpu_async *agpu)
   }
 }
 
+#define FULL_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+
+// pair with the idle store and queue recheck before the thread sleeps
 static void run_thread(struct psx_gpu_async *agpu)
 {
+  FULL_FENCE();
+  if (!RDPOS(agpu->idle))
+    return;
   slock_lock(agpu->lock);
   run_thread_nolock(agpu);
   slock_unlock(agpu->lock);
@@ -461,6 +467,170 @@ breakloop:
   return pos;
 }
 
+// command cycles; 0 rejects the command, 1 marks state commands,
+// 2 marks rectangles with a variable size.
+static const uint8_t node_cycles[256] = {
+  [0x20 ... 0x23] = gput_poly_base(),    [0x24 ... 0x27] = gput_poly_base_t(),
+  [0x28 ... 0x2b] = gput_quad_base(),    [0x2c ... 0x2f] = gput_quad_base_t(),
+  [0x30 ... 0x33] = gput_poly_base_g(),  [0x34 ... 0x37] = gput_poly_base_gt(),
+  [0x38 ... 0x3b] = gput_quad_base_g(),  [0x3c ... 0x3f] = gput_quad_base_gt(),
+  [0x40 ... 0x47] = gput_line(0),        [0x50 ... 0x57] = gput_line(0),
+  [0x60 ... 0x67] = 2,                   [0x68 ... 0x6b] = gput_sprite(1, 1),
+  [0x70 ... 0x77] = gput_sprite(8, 8),   [0x78 ... 0x7f] = gput_sprite(16, 16),
+  [0xe0 ... 0xe2] = 1,                   [0xe5 ... 0xe7] = 1,
+};
+
+// skip leading no-ops and unchanged state; return -1 if a command
+// needs the full path or extends beyond the node.
+static int node_start(const struct psx_gpu *gpu, const uint32_t *list, int len)
+{
+  int start, pos, cmd;
+
+  // words that do_cmd_buffer() skips
+  for (start = 0; start < len; start++) {
+    uint32_t ecmd = LE32TOH(list[start]);
+    cmd = ecmd >> 24;
+    if (cmd < 0x20 && cmd != 0x02 && cmd != 0x1f)
+      continue;
+    if ((cmd & 0xf8) == 0xe0 && gpu->ex_regs[cmd & 7] == ecmd)
+      continue;
+    break;
+  }
+  for (pos = start; pos < len; pos += 1 + cmd_lengths[cmd]) {
+    cmd = LE32TOH(list[pos]) >> 24;
+    if (!node_cycles[cmd] || pos + 1 + cmd_lengths[cmd] > len)
+      return -1;
+  }
+  return start;
+}
+
+// copy accepted commands with their timing and register updates;
+// return nonzero if any command draws.
+static int node_cmds(struct psx_gpu *gpu, uint32_t *dst, const uint32_t *list,
+ int len, int *cyc_sum_p, int *cyc_p)
+{
+  int cyc_sum = *cyc_sum_p, cyc = *cyc_p;
+  int rendered_anything = 0;
+  int pos, cmd, k, n;
+
+  for (pos = 0; pos < len; pos += n) {
+    const uint32_t *c = list + pos;
+    const int16_t *slist = (const void *)c;
+
+    cmd = LE32TOH(c[0]) >> 24;
+    n = 1 + cmd_lengths[cmd];
+    switch (n) {
+      case 12: dst[pos + 11] = c[11]; // fallthrough
+      case 11: dst[pos + 10] = c[10]; // fallthrough
+      case 10: dst[pos + 9] = c[9];   // fallthrough
+      case 9:  dst[pos + 8] = c[8];   // fallthrough
+      case 8:  dst[pos + 7] = c[7];   // fallthrough
+      case 7:  dst[pos + 6] = c[6];   // fallthrough
+      case 6:  dst[pos + 5] = c[5];   // fallthrough
+      case 5:  dst[pos + 4] = c[4];   // fallthrough
+      case 4:  dst[pos + 3] = c[3];   // fallthrough
+      case 3:  dst[pos + 2] = c[2];   // fallthrough
+      case 2:  dst[pos + 1] = c[1];   // fallthrough
+      default: dst[pos] = c[0];
+    }
+    k = node_cycles[cmd];
+    if (k == 1) {
+      gpu->ex_regs[cmd & 7] = LE32TOH(c[0]);
+      continue;
+    }
+    if (k == 2) {
+      int i = cmd & 4 ? 6 : 4;
+      k = gput_sprite(LE16TOH(slist[i]) & 0x3FF, LE16TOH(slist[i + 1]) & 0x1FF);
+    }
+    gput_sum(cyc_sum, cyc, k);
+    if ((cmd & 0xe4) == 0x24) {
+      gpu->ex_regs[1] &= ~0x1ff;
+      gpu->ex_regs[1] |= (LE32TOH(c[4 + ((cmd >> 4) & 1)]) >> 16) & 0x1ff;
+    }
+    rendered_anything = 1;
+  }
+  *cyc_sum_p = cyc_sum;
+  *cyc_p = cyc;
+  return rendered_anything;
+}
+
+// queue complete supported nodes without wrapping; leave other nodes to
+// GPUdmaChain(). Return 1 if the loop check stops the chain.
+int gpu_async_dma_chain(struct psx_gpu *gpu, const uint32_t *rambase,
+ uint32_t *addr_p, int *count_p, uint32_t *ld_addr_p, int *ld_count_p,
+ int *cycles_sum, int *cycles_last)
+{
+  struct psx_gpu_async *agpu = gpu->async;
+  uint32_t addr = *addr_p, ld_addr = *ld_addr_p, pos_added = agpu->pos_added;
+  int count = *count_p, ld_count = *ld_count_p, ret = 0;
+  int cyc_sum = 0, cyc = *cycles_last, dirty = 0, space;
+
+  if ((gpu->dma.h && !gpu->dma_start.is_read) ||
+      (gpu->frameskip.active && gpu->frameskip.allow) ||
+      agpu->delayed_flip.src_x != -1)
+    return 0;
+
+  space = calc_space_for_add(agpu, pos_added);
+  while ((addr & 0x800000) == 0) {
+    const uint32_t *list = rambase + (addr & 0x1fffff) / 4;
+    uint32_t hdr = LE32TOH(list[0]);
+    int len = hdr >> 24, start = 0, words = 0;
+
+    if (len) {
+      start = node_start(gpu, list + 1, len);
+      if (start < 0)
+        break;
+      words = len - start;
+      // gpu_async_do_cmd_list() takes these directly while the thread is idle
+      if (words && (LE32TOH(list[1 + start]) >> 24 & 0xf8) == 0xe0 &&
+          RDPOS(agpu->idle) && pos_added == RDPOS(agpu->pos_used))
+        break;
+      if ((pos_added & AGPU_BUF_MASK) + words > AGPU_BUF_LEN)
+        break;
+      if (space < words && (space = calc_space_for_add(agpu, pos_added)) < words)
+        break;
+    }
+    addr = hdr & 0xffffff;
+    preload(rambase + (addr & 0x1fffff) / 4);
+    cyc_sum += 10;
+    if (len > 0)
+      cyc_sum += 5 + len;
+    if (words) {
+      int rendered = node_cmds(gpu, agpu->cmd_buffer + (pos_added & AGPU_BUF_MASK),
+          list + 1 + start, words, &cyc_sum, &cyc);
+
+      pos_added += words;
+      space -= words;
+      dirty |= rendered;
+      BARRIER();
+      WRPOS(agpu->pos_added, pos_added);
+      if (rendered)
+        run_thread(agpu);
+    }
+    if (addr == ld_addr) {
+      ret = 1;
+      break;
+    }
+    if (count == ld_count) {
+      ld_addr = addr;
+      ld_count *= 2;
+    }
+    count++;
+  }
+  *addr_p = addr;
+  *count_p = count;
+  *ld_addr_p = ld_addr;
+  *ld_count_p = ld_count;
+  *cycles_sum += cyc_sum;
+  *cycles_last = cyc;
+  // frame flags match do_cmd_buffer()
+  if (dirty) {
+    gpu->state.fb_dirty_display_area |= gpu->state.draw_display_intersect;
+    gpu->state.fb_dirty = 1;
+  }
+  return ret;
+}
+
 int gpu_async_try_dma(struct psx_gpu *gpu, const uint32_t *data, int words)
 {
   struct psx_gpu_async *agpu = gpu->async;
@@ -533,6 +703,12 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
           assert(0);
       }
       WRPOS(agpu->idle, 1);
+      // commands added by a producer that saw idle == 0 (see run_thread())
+      FULL_FENCE();
+      if (RDPOS(agpu->pos_added) != agpu->pos_used) {
+        WRPOS(agpu->idle, 0);
+        continue;
+      }
       //agpu_log(&gpu, "%u/%u sleep\n", agpu->pos_used, RDPOS(agpu->pos_added));
       scond_wait(agpu->cond_use, agpu->lock);
       continue;

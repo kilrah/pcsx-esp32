@@ -971,6 +971,16 @@ long GPUdmaChain(uint32_t *rambase, uint32_t start_addr,
   addr = ld_addr = start_addr & 0xffffff;
   for (count = 0; (addr & 0x800000) == 0; count++)
   {
+    // the GPU thread queue takes plain nodes; the rest goes on below
+    if (gpu_async_enabled(&gpu) && !progress_addr && gpu.cmd_len == 0) {
+      if (gpu_async_dma_chain(&gpu, rambase, &addr, &count, &ld_addr, &ld_count,
+            &cpu_cycles_sum, &cpu_cycles_last)) {
+        log_anomaly(&gpu, "GPUdmaChain: loop @ %08x, cnt=%u\n", addr, count);
+        break;
+      }
+      if (addr & 0x800000)
+        break;
+    }
     list = rambase + (addr & 0x1fffff) / 4;
     len = LE32TOH(list[0]) >> 24;
     addr = LE32TOH(list[0]) & 0xffffff;

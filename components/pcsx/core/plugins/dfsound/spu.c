@@ -32,6 +32,9 @@
 #ifdef __arm__
 #include "arm_features.h"
 #endif
+#ifdef PCSX_SPU_MIX
+#include "spu_mix.h"
+#endif
 #ifndef ARRAY_LEN
 #define ARRAY_LEN(x) (sizeof(x) / sizeof((x)[0]))
 #endif
@@ -56,8 +59,9 @@ SPUInfo         spu;
 SPUConfig       spu_config;
 
 static int iFMod[NSSIZE];
-static int RVB[NSSIZE * 2];
-int ChanBuf[NSSIZE];
+// 16-byte aligned for spu_mix()
+static int RVB[NSSIZE * 2] __attribute__((aligned(16)));
+int ChanBuf[NSSIZE] __attribute__((aligned(16)));
 
 #define CDDA_BUFFER_SIZE (16384 * sizeof(uint32_t)) // must be power of 2
 
@@ -362,11 +366,13 @@ static noinline int name(int * __restrict__ dst,              \
  int sbpos = (*sbpos_p) + sboffset;          \
  int spos = *spos_p;                         \
  int ns, d, ret = ns_to;                     \
+ const short *cur = buf + sbpos;             \
  interp_start;                               \
                                              \
  for (ns = 0; ns < ns_to; ns++)              \
  {                                           \
-  dst[ns] = interp_get(buf, sbpos, spos);    \
+  /* cur moves only on a new sample */       \
+  dst[ns] = interp_get(cur, 0, spos);        \
   fmod_code;                                 \
   spos += sinc;                              \
   if (spos < 0x10000)                        \
@@ -381,6 +387,7 @@ static noinline int name(int * __restrict__ dst,              \
     if (d && ns < ret)                       \
      ret = ns;                               \
   }                                          \
+  cur = buf + sbpos;                         \
   interp_update;                             \
  }                                           \
                                              \
@@ -390,9 +397,9 @@ static noinline int name(int * __restrict__ dst,              \
 }
 
 #define interp_none_start \
-  short fa = buf[sbpos]
+  short fa = cur[0]
 #define interp_none_get(...) fa
-#define interp_none_update fa = buf[sbpos]
+#define interp_none_update fa = cur[0]
 
 #define interp_simple_get(buf, sbpos, spos) \
   (buf[sbpos-2] * (0x10000 - spos) + buf[sbpos-1] * spos) >> 16
@@ -528,44 +535,63 @@ static int do_samples_noise(int *dst, int ch, int ns_to)
 #ifdef HAVE_ARMV5
 // asm code; lv and rv must be 0-3fff
 extern void mix_chan(int *SSumLR, int count, int lv, int rv);
-extern void mix_chan_rvb(int *SSumLR, int count, int lv, int rv, int *rvb);
 #else
+static void mix_chan_from(int *SSumLR, const int *src, int count, int lv, int rv)
+{
+ int l, r;
+
+ for (; count >= 2; count -= 2, src += 2, SSumLR += 4)
+  {
+   int s0 = src[0], s1 = src[1];
+
+   SSumLR[0] += (s0 * lv) >> 14;
+   SSumLR[1] += (s0 * rv) >> 14;
+   SSumLR[2] += (s1 * lv) >> 14;
+   SSumLR[3] += (s1 * rv) >> 14;
+  }
+ if (count)
+  {
+   int sval = *src;
+
+   l = (sval * lv) >> 14;
+   r = (sval * rv) >> 14;
+   SSumLR[0] += l;
+   SSumLR[1] += r;
+  }
+}
+
 static void mix_chan(int *SSumLR, int count, int lv, int rv)
 {
- const int *src = ChanBuf;
- int l, r;
-
- while (count--)
-  {
-   int sval = *src++;
-
-   l = (sval * lv) >> 14;
-   r = (sval * rv) >> 14;
-   *SSumLR++ += l;
-   *SSumLR++ += r;
-  }
+ mix_chan_from(SSumLR, ChanBuf, count, lv, rv);
 }
 
-static void mix_chan_rvb(int *SSumLR, int count, int lv, int rv, int *rvb)
+#ifdef PCSX_SPU_MIX
+// spu_mix() takes ChanBuf as 16-bit values. Noise, no or simple
+// interpolation and ADSR stay in that range; gaussian and cubic
+// interpolation (also used for frequency modulation) may not.
+static void mix_chan_narrow(int *SSumLR, int count, int lv, int rv, int narrow)
 {
- const int *src = ChanBuf;
- int *dst = SSumLR;
- int *drvb = rvb;
- int l, r;
+ int n = count & ~7;
 
- while (count--)
-  {
-   int sval = *src++;
-
-   l = (sval * lv) >> 14;
-   r = (sval * rv) >> 14;
-   *dst++ += l;
-   *dst++ += r;
-   *drvb++ += l;
-   *drvb++ += r;
-  }
+ if (narrow && n && spu_mix(SSumLR, ChanBuf, n, lv, rv))
+  mix_chan_from(SSumLR + 2 * n, ChanBuf + n, count - n, lv, rv);
+ else
+  mix_chan(SSumLR, count, lv, rv);
 }
 #endif
+#endif
+
+// Reverb channels are mixed into RVB only; RVB is then added to the sum.
+static void mix_rvb_input(int *SSumLR, const int *rvb, int count)
+{
+ int ns;
+
+ for (ns = 0; ns < count * 2; ns += 2)
+  {
+   SSumLR[ns] += rvb[ns];
+   SSumLR[ns + 1] += rvb[ns + 1];
+  }
+}
 
 // 0x0800-0x0bff  Voice 1
 // 0x0c00-0x0fff  Voice 3
@@ -627,7 +653,7 @@ static void do_silent_chans(int ns_to, int silentch)
 static void do_channels(int ns_to)
 {
  unsigned int mask;
- int do_rvb, ch, d;
+ int do_rvb, rvb_mixed = 0, ch, d;
  SPUCHAN *s_chan;
 
  do_rvb = spu.rvb->StartAddr && spu_config.iUseReverb;
@@ -672,12 +698,30 @@ static void do_channels(int ns_to)
     memcpy(iFMod, &ChanBuf, ns_to * sizeof(iFMod[0]));
    if (!(spu.spuCtrl & CTRL_MUTE))
     ;
-   else if (s_chan->bRVBActive && do_rvb)
-    mix_chan_rvb(spu.SSumLR, ns_to, s_chan->iLeftVolume, s_chan->iRightVolume, RVB);
+#ifdef PCSX_SPU_MIX
+   else {
+    int narrow = s_chan->bNoise || (spu.interpolation <= 1 && !s_chan->bFMod);
+
+    if (s_chan->bRVBActive && do_rvb) {
+     mix_chan_narrow(RVB, ns_to, s_chan->iLeftVolume, s_chan->iRightVolume, narrow);
+     rvb_mixed = 1;
+    }
+    else
+     mix_chan_narrow(spu.SSumLR, ns_to, s_chan->iLeftVolume, s_chan->iRightVolume,
+       narrow);
+   }
+#else
+   else if (s_chan->bRVBActive && do_rvb) {
+    mix_chan(RVB, ns_to, s_chan->iLeftVolume, s_chan->iRightVolume);
+    rvb_mixed = 1;
+   }
    else
     mix_chan(spu.SSumLR, ns_to, s_chan->iLeftVolume, s_chan->iRightVolume);
+#endif
   }
 
+  if (rvb_mixed)
+   mix_rvb_input(spu.SSumLR, RVB, ns_to);
   MixCD(spu.SSumLR, RVB, ns_to, spu.decode_pos);
 
   if (spu.rvb->StartAddr) {
@@ -895,7 +939,7 @@ static void do_channel_work(struct work_item *work)
 {
  unsigned int mask;
  int spos, sbpos;
- int d, ch, ns_to;
+ int d, ch, ns_to, rvb_mixed = 0;
 
  ns_to = work->ns_to;
 
@@ -934,12 +978,16 @@ static void do_channel_work(struct work_item *work)
 
    if (work->ch[ch].bFMod == 2)                         // fmod freq channel
     memcpy(iFMod, &ChanBuf, ns_to * sizeof(iFMod[0]));
-   if (work->ch[ch].bRVBActive && work->rvb_addr)
-    mix_chan_rvb(work->SSumLR, ns_to,
-      work->ch[ch].vol_l, work->ch[ch].vol_r, RVB);
+   if (work->ch[ch].bRVBActive && work->rvb_addr) {
+    mix_chan(RVB, ns_to, work->ch[ch].vol_l, work->ch[ch].vol_r);
+    rvb_mixed = 1;
+   }
    else
     mix_chan(work->SSumLR, ns_to, work->ch[ch].vol_l, work->ch[ch].vol_r);
   }
+
+  if (rvb_mixed)
+   mix_rvb_input(work->SSumLR, RVB, ns_to);
 
   if (work->rvb_addr)
    REVERBDo(work->SSumLR, RVB, ns_to, work->rvb_addr);
@@ -1265,7 +1313,14 @@ void ClearWorkingState(void)
 static void SetupStreams(void)
 { 
  spu.pSpuBuffer = (unsigned char *)malloc(32768);      // alloc mixing buffer
+#ifdef PCSX_SPU_MIX
+ // 16-byte aligned for spu_mix()
+ spu.SSumLR = aligned_alloc(16, NSSIZE * 2 * sizeof(spu.SSumLR[0]));
+ if (spu.SSumLR)
+  memset(spu.SSumLR, 0, NSSIZE * 2 * sizeof(spu.SSumLR[0]));
+#else
  spu.SSumLR = calloc(NSSIZE * 2, sizeof(spu.SSumLR[0]));
+#endif
 
  spu.XAStart = malloc(44100 * sizeof(uint32_t));       // alloc xa buffer
  spu.XAEnd   = spu.XAStart + 44100;

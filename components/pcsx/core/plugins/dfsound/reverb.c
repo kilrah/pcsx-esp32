@@ -96,6 +96,24 @@ static void reverb_interpolate(sample_buf_rvb *sb, int curr_addr,
 }
 #endif
 
+// Buffer taps of MixREVERB, as offsets from the current address
+enum {
+ T_MLSAME_M2, T_MRSAME_M2, T_MLDIFF_M2, T_MRDIFF_M2,
+ T_DLSAME, T_DRSAME, T_DLDIFF, T_DRDIFF,
+ T_MLSAME, T_MRSAME, T_MLDIFF, T_MRDIFF,
+ T_MLCOMB1, T_MLCOMB2, T_MLCOMB3, T_MLCOMB4,
+ T_MRCOMB1, T_MRCOMB2, T_MRCOMB3, T_MRCOMB4,
+ T_MLAPF1_D, T_MRAPF1_D, T_MLAPF1, T_MRAPF1,
+ T_MLAPF2_D, T_MRAPF2_D, T_MLAPF2, T_MRAPF2,
+ RVB_TAPS
+};
+
+// Tap t at sample i of a window; see MixREVERB
+#define t_get(t) ((int)(signed short)LE16TOH(tap[t][i]))
+#define t_set(t, iVal) \
+ ssat32_to_16(iVal); \
+ tap[t][i] = HTOLE16(iVal)
+
 static void MixREVERB(int *SSumLR, int *RVB, int ns_to, int curr_addr,
   int do_filter)
 {
@@ -113,7 +131,9 @@ static void MixREVERB(int *SSumLR, int *RVB, int ns_to, int curr_addr,
  int vLIN = rvb->vLIN >> 1, vRIN = rvb->vRIN >> 1;
  int vWALL = rvb->vWALL >> 1;
  int vIIR = rvb->vIIR;
- int ns;
+ int offs[RVB_TAPS];
+ unsigned short *tap[RVB_TAPS];
+ int ns, i, n, t;
 
 #if defined(USE_ASYNC_SPU) || defined(WANT_THREAD_CODE)
  // this is reusing sb_thread[] due to complications with spu_c64x
@@ -124,66 +144,102 @@ static void MixREVERB(int *SSumLR, int *RVB, int ns_to, int curr_addr,
  if (mldiff_m2o >= space) mldiff_m2o -= space;
  if (mrdiff_m2o >= space) mrdiff_m2o -= space;
 
+ offs[T_MLSAME_M2] = mlsame_m2o; offs[T_MRSAME_M2] = mrsame_m2o;
+ offs[T_MLDIFF_M2] = mldiff_m2o; offs[T_MRDIFF_M2] = mrdiff_m2o;
+ offs[T_DLSAME] = rvb->dLSAME; offs[T_DRSAME] = rvb->dRSAME;
+ offs[T_DLDIFF] = rvb->dLDIFF; offs[T_DRDIFF] = rvb->dRDIFF;
+ offs[T_MLSAME] = rvb->mLSAME; offs[T_MRSAME] = rvb->mRSAME;
+ offs[T_MLDIFF] = rvb->mLDIFF; offs[T_MRDIFF] = rvb->mRDIFF;
+ offs[T_MLCOMB1] = rvb->mLCOMB1; offs[T_MLCOMB2] = rvb->mLCOMB2;
+ offs[T_MLCOMB3] = rvb->mLCOMB3; offs[T_MLCOMB4] = rvb->mLCOMB4;
+ offs[T_MRCOMB1] = rvb->mRCOMB1; offs[T_MRCOMB2] = rvb->mRCOMB2;
+ offs[T_MRCOMB3] = rvb->mRCOMB3; offs[T_MRCOMB4] = rvb->mRCOMB4;
+ offs[T_MLAPF1_D] = rvb->mLAPF1_dAPF1; offs[T_MRAPF1_D] = rvb->mRAPF1_dAPF1;
+ offs[T_MLAPF1] = rvb->mLAPF1; offs[T_MRAPF1] = rvb->mRAPF1;
+ offs[T_MLAPF2_D] = rvb->mLAPF2_dAPF2; offs[T_MRAPF2_D] = rvb->mRAPF2_dAPF2;
+ offs[T_MLAPF2] = rvb->mLAPF2; offs[T_MRAPF2] = rvb->mRAPF2;
+
  for (ns = 0; ns < ns_to * 2; )
   {
-   int Lin = RVB[ns];
-   int Rin = RVB[ns+1];
-   int mlsame_m2 = g_buffer(mlsame_m2o) << (15-1);
-   int mrsame_m2 = g_buffer(mrsame_m2o) << (15-1);
-   int mldiff_m2 = g_buffer(mldiff_m2o) << (15-1);
-   int mrdiff_m2 = g_buffer(mrdiff_m2o) << (15-1);
-   int Lout, Rout, out0[2], out1[2];
+   // End the window before any tap or the current address wraps.
+   n = 0x40000 - curr_addr;
+   if (n > (ns_to * 2 - ns + 3) / 4)
+    n = (ns_to * 2 - ns + 3) / 4;
+   for (t = 0; t < RVB_TAPS; t++)
+    {
+     int a = curr_addr + offs[t];
 
-   ssat32_to_16(Lin); Lin *= vLIN;
-   ssat32_to_16(Rin); Rin *= vRIN;
+     if (a >= 0x40000)
+      a -= space;
+     else if (0x40000 - a < n)
+      n = 0x40000 - a;
+     tap[t] = spuMem + a;
+    }
 
-   // from nocash psx-spx
-   mlsame_m2 += ((Lin + g_buffer(rvb->dLSAME) * vWALL - mlsame_m2) >> 15) * vIIR;
-   mrsame_m2 += ((Rin + g_buffer(rvb->dRSAME) * vWALL - mrsame_m2) >> 15) * vIIR;
-   mldiff_m2 += ((Lin + g_buffer(rvb->dLDIFF) * vWALL - mldiff_m2) >> 15) * vIIR;
-   mrdiff_m2 += ((Rin + g_buffer(rvb->dRDIFF) * vWALL - mrdiff_m2) >> 15) * vIIR;
-   mlsame_m2 >>= (15-1); s_buffer_w(rvb->mLSAME, mlsame_m2);
-   mrsame_m2 >>= (15-1); s_buffer_w(rvb->mRSAME, mrsame_m2);
-   mldiff_m2 >>= (15-1); s_buffer_w(rvb->mLDIFF, mldiff_m2);
-   mrdiff_m2 >>= (15-1); s_buffer_w(rvb->mRDIFF, mrdiff_m2);
+   for (i = 0; i < n; i++)
+    {
+     int Lin = RVB[ns];
+     int Rin = RVB[ns+1];
+     int mlsame_m2 = t_get(T_MLSAME_M2) << (15-1);
+     int mrsame_m2 = t_get(T_MRSAME_M2) << (15-1);
+     int mldiff_m2 = t_get(T_MLDIFF_M2) << (15-1);
+     int mrdiff_m2 = t_get(T_MRDIFF_M2) << (15-1);
+     int Lout, Rout, out0[2], out1[2];
 
-   Lout = vCOMB1 * g_buffer(rvb->mLCOMB1) + vCOMB2 * g_buffer(rvb->mLCOMB2)
-        + vCOMB3 * g_buffer(rvb->mLCOMB3) + vCOMB4 * g_buffer(rvb->mLCOMB4);
-   Rout = vCOMB1 * g_buffer(rvb->mRCOMB1) + vCOMB2 * g_buffer(rvb->mRCOMB2)
-        + vCOMB3 * g_buffer(rvb->mRCOMB3) + vCOMB4 * g_buffer(rvb->mRCOMB4);
+     ssat32_to_16(Lin); Lin *= vLIN;
+     ssat32_to_16(Rin); Rin *= vRIN;
 
-   preload(SSumLR + ns + 64*2/4 - 4);
+     // from nocash psx-spx
+     mlsame_m2 += ((Lin + t_get(T_DLSAME) * vWALL - mlsame_m2) >> 15) * vIIR;
+     mrsame_m2 += ((Rin + t_get(T_DRSAME) * vWALL - mrsame_m2) >> 15) * vIIR;
+     mldiff_m2 += ((Lin + t_get(T_DLDIFF) * vWALL - mldiff_m2) >> 15) * vIIR;
+     mrdiff_m2 += ((Rin + t_get(T_DRDIFF) * vWALL - mrdiff_m2) >> 15) * vIIR;
+     mlsame_m2 >>= (15-1); t_set(T_MLSAME, mlsame_m2);
+     mrsame_m2 >>= (15-1); t_set(T_MRSAME, mrsame_m2);
+     mldiff_m2 >>= (15-1); t_set(T_MLDIFF, mldiff_m2);
+     mrdiff_m2 >>= (15-1); t_set(T_MRDIFF, mrdiff_m2);
 
-   Lout -= vAPF1 * g_buffer(rvb->mLAPF1_dAPF1); Lout >>= (15-1);
-   Rout -= vAPF1 * g_buffer(rvb->mRAPF1_dAPF1); Rout >>= (15-1);
-   s_buffer_w(rvb->mLAPF1, Lout);
-   s_buffer_w(rvb->mRAPF1, Rout);
-   Lout = Lout * vAPF1 + (g_buffer(rvb->mLAPF1_dAPF1) << (15-1));
-   Rout = Rout * vAPF1 + (g_buffer(rvb->mRAPF1_dAPF1) << (15-1));
+     Lout = vCOMB1 * t_get(T_MLCOMB1) + vCOMB2 * t_get(T_MLCOMB2)
+          + vCOMB3 * t_get(T_MLCOMB3) + vCOMB4 * t_get(T_MLCOMB4);
+     Rout = vCOMB1 * t_get(T_MRCOMB1) + vCOMB2 * t_get(T_MRCOMB2)
+          + vCOMB3 * t_get(T_MRCOMB3) + vCOMB4 * t_get(T_MRCOMB4);
 
-   preload(RVB + ns + 64*2/4 - 4);
+     preload(SSumLR + ns + 64*2/4 - 4);
 
-   Lout -= vAPF2 * g_buffer(rvb->mLAPF2_dAPF2); Lout >>= (15-1);
-   Rout -= vAPF2 * g_buffer(rvb->mRAPF2_dAPF2); Rout >>= (15-1);
-   s_buffer_w(rvb->mLAPF2, Lout);
-   s_buffer_w(rvb->mRAPF2, Rout);
-   Lout = Lout * vAPF2 + (g_buffer(rvb->mLAPF2_dAPF2) << (15-1));
-   Rout = Rout * vAPF2 + (g_buffer(rvb->mRAPF2_dAPF2) << (15-1));
+     Lout -= vAPF1 * t_get(T_MLAPF1_D); Lout >>= (15-1);
+     Rout -= vAPF1 * t_get(T_MRAPF1_D); Rout >>= (15-1);
+     t_set(T_MLAPF1, Lout);
+     t_set(T_MRAPF1, Rout);
+     Lout = Lout * vAPF1 + (t_get(T_MLAPF1_D) << (15-1));
+     Rout = Rout * vAPF1 + (t_get(T_MRAPF1_D) << (15-1));
 
-   out0[0] = out1[0] = (Lout >> (15-1)) * rvb->VolLeft  >> 15;
-   out0[1] = out1[1] = (Rout >> (15-1)) * rvb->VolRight >> 15;
-   //if (do_filter)
-   // reverb_interpolate(sb, curr_addr, out0, out1);
+     preload(RVB + ns + 64*2/4 - 4);
 
-   SSumLR[ns++] += out0[0];
-   SSumLR[ns++] += out0[1];
-   SSumLR[ns++] += out1[0];
-   SSumLR[ns++] += out1[1];
+     Lout -= vAPF2 * t_get(T_MLAPF2_D); Lout >>= (15-1);
+     Rout -= vAPF2 * t_get(T_MRAPF2_D); Rout >>= (15-1);
+     t_set(T_MLAPF2, Lout);
+     t_set(T_MRAPF2, Rout);
+     Lout = Lout * vAPF2 + (t_get(T_MLAPF2_D) << (15-1));
+     Rout = Rout * vAPF2 + (t_get(T_MRAPF2_D) << (15-1));
 
-   curr_addr++;
+     out0[0] = out1[0] = (Lout >> (15-1)) * rvb->VolLeft  >> 15;
+     out0[1] = out1[1] = (Rout >> (15-1)) * rvb->VolRight >> 15;
+     //if (do_filter)
+     // reverb_interpolate(sb, curr_addr, out0, out1);
+
+     SSumLR[ns++] += out0[0];
+     SSumLR[ns++] += out0[1];
+     SSumLR[ns++] += out1[0];
+     SSumLR[ns++] += out1[1];
+    }
+
+   curr_addr += n;
    curr_addr = rvb_wrap(curr_addr, space);
   }
 }
+
+#undef t_get
+#undef t_set
 
 static void MixREVERB_off(int *SSumLR, int ns_to, int curr_addr)
 {
