@@ -149,14 +149,39 @@ static int try_lock(pthread_mutex_t *mutex)
 #undef pthread_mutex_trylock
 #undef pthread_create
 
+/* TSan does not take volatile accesses as synchronization. */
+#if defined(__SANITIZE_THREAD__)
+#define TSAN_BUILD 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define TSAN_BUILD 1
+#endif
+#endif
+#ifdef TSAN_BUILD
+#define RDPOS(pos_) __atomic_load_n(&(pos_), __ATOMIC_ACQUIRE)
+#define WRPOS(pos_, d_) __atomic_store_n(&(pos_), (d_), __ATOMIC_RELEASE)
+#endif
+
 /* Real queue and adapter, with a small ordered-command renderer. */
 #include "gpu_async.c"
 #include "pcsx_control.c"
 
 struct psx_gpu gpu;
-const unsigned char cmd_lengths[256] = {[2] = 2};
+/* gpulib lengths of fills, polygons, lines and rectangles */
+const unsigned char cmd_lengths[256] = {
+    [0x02] = 2,
+    [0x20 ... 0x23] = 3, [0x24 ... 0x27] = 6, [0x28 ... 0x2b] = 4, [0x2c ... 0x2f] = 8,
+    [0x30 ... 0x33] = 5, [0x34 ... 0x37] = 8, [0x38 ... 0x3b] = 7, [0x3c ... 0x3f] = 11,
+    [0x40 ... 0x47] = 2, [0x48 ... 0x4f] = 3, [0x50 ... 0x57] = 3, [0x58 ... 0x5f] = 4,
+    [0x60 ... 0x63] = 2, [0x64 ... 0x67] = 3, [0x68 ... 0x6b] = 1,
+    [0x70 ... 0x73] = 1, [0x74 ... 0x77] = 2, [0x78 ... 0x7b] = 1, [0x7c ... 0x7f] = 2,
+    [0x80 ... 0x9f] = 3,
+};
 static uint16_t vram[1024 * 512];
 static unsigned rendered, expected, screen_count, interlace_count, flips;
+/* words of polygons, lines and rectangles in drawing order (test_dma_chain) */
+static uint32_t drawn[16384];
+static unsigned drawn_len;
 static uint32_t renderer_regs[8];
 
 void SysPrintf(const char *fmt, ...) {}
@@ -176,14 +201,25 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *regs,
             pos++;
         else if (cmd == 2)
         {
+            unsigned n = rendered + 1;
             assert(pos + 3 <= count);
-            assert((list[pos] & 0xffffff) == ++rendered);
-            vram[0] = rendered;
+            assert((list[pos] & 0xffffff) == n);
+            vram[0] = n;
+            /* read without the lock by test_wakeups() */
+            __atomic_store_n(&rendered, n, __ATOMIC_RELEASE);
             pos += 3;
         }
         else if ((cmd & 0xf8) == 0xe0)
         {
             renderer_regs[cmd & 7] = regs[cmd & 7] = list[pos++];
+        }
+        else if (cmd >= 0x20 && cmd < 0x80)
+        {
+            int n = 1 + cmd_lengths[cmd];
+            assert(pos + n <= count && drawn_len + n <= 16384);
+            memcpy(drawn + drawn_len, list + pos, n * 4);
+            drawn_len += n;
+            pos += n;
         }
         else
             break;
@@ -375,6 +411,204 @@ static void test_idle(void)
     assert(gpu_async_do_cmd_list(&gpu, &cmd, 1, &sum, &last, &last_cmd, &dirty) == 1);
     assert(renderer_regs[1] == cmd && gpu.async->pos_added == pos);
     assert(enqueue());
+    check_idle();
+    gpu_async_stop(&gpu);
+}
+
+/* Queue commands around worker sleep without a sync that could mask a lost wakeup. */
+static void test_wakeups(unsigned rounds)
+{
+    unsigned seed = 1;
+
+    setup();
+    for (unsigned i = 0; i < rounds; i++)
+    {
+        seed = seed * 1103515245 + 12345;
+        for (unsigned n = 1 + (seed >> 30) % 3; n; n--)
+        {
+            uint32_t cmd[] = {0x02000000 | (expected + 1), 0, 0x00010010};
+            int sum = 0, last = 0, last_cmd = 0, dirty = 0;
+
+            assert(gpu_async_do_cmd_list(&gpu, cmd, 3, &sum, &last, &last_cmd, &dirty) == 3);
+            expected++;
+        }
+        if (seed & 0x30000)
+        {
+            int64_t until = esp_timer_get_time() + 1000000;
+            while (__atomic_load_n(&rendered, __ATOMIC_ACQUIRE) != expected)
+                if (esp_timer_get_time() > until)
+                {
+                    printf("FAIL lost wakeup in round %u: %u of %u rendered\n",
+                           i, __atomic_load_n(&rendered, __ATOMIC_ACQUIRE), expected);
+                    abort();
+                }
+        }
+        for (unsigned spin = (seed >> 8) & 2047; spin; spin--)
+            __asm__ volatile("" ::: "memory");
+    }
+    check_idle();
+    gpu_async_stop(&gpu);
+}
+
+static uint32_t ram[0x200000 / 4];
+
+/* Drawing and state commands that start with a polygon; returns the length */
+static int make_cmds(uint32_t *l, unsigned *seed)
+{
+    static const uint8_t cmds[] = {0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c,
+        0x40, 0x50, 0x60, 0x64, 0x68, 0x70, 0x74, 0x78, 0x7c, 0xe1, 0xe2, 0xe5, 0xe6};
+    int len = 0, count;
+
+    *seed = *seed * 1103515245 + 12345;
+    count = 1 + (*seed >> 16) % 4;
+    for (int i = 0; i < count; i++)
+    {
+        unsigned cmd;
+        *seed = *seed * 1103515245 + 12345;
+        cmd = i ? cmds[(*seed >> 16) % sizeof(cmds)] : cmds[(*seed >> 16) % 8];
+        cmd |= (*seed >> 8) & ((cmd & 0xe0) == 0xe0 ? 0 : 3);
+        for (int w = 0; w <= cmd_lengths[cmd]; w++)
+        {
+            *seed = *seed * 1103515245 + 12345;
+            l[len + w] = *seed;
+        }
+        l[len] = cmd << 24 | (l[len] & 0xffffff);
+        len += 1 + cmd_lengths[cmd];
+    }
+    return len;
+}
+
+/* An ordering table: nodes at descending addresses, every third empty;
+   node 'stop' holds a fill, node 'back' links to node 1 */
+static uint32_t make_chain(int nodes, int stop, int back, unsigned *seed)
+{
+    uint32_t addr[512];
+    for (int i = 0; i < nodes; i++)
+        addr[i] = 0x100000 - i * 0x100;
+    for (int i = 0; i < nodes; i++)
+    {
+        uint32_t *node = ram + addr[i] / 4;
+        uint32_t next = i + 1 < nodes ? addr[i + 1] : 0xffffff;
+        int len = 0;
+        if (i == back)
+            next = addr[1];
+        if (i == stop)
+        {
+            node[1] = 0x02000001; node[2] = 0; node[3] = 0x00010010;
+            len = 3;
+        }
+        else if (i % 3)
+            len = make_cmds(node + 1, seed);
+        node[0] = len << 24 | next;
+    }
+    return addr[0];
+}
+
+/* Up to 'nodes' nodes as GPUdmaChain() takes them with gpu_async_do_cmd_list() */
+static int chain_ref(uint32_t *addr_p, int *count_p, uint32_t *ld_addr_p, int *ld_count_p,
+        int *sum, int *last, int nodes)
+{
+    uint32_t addr = *addr_p, ld_addr = *ld_addr_p;
+    int count = *count_p, ld_count = *ld_count_p, ret = 0;
+    for (; (addr & 0x800000) == 0 && nodes-- > 0; count++)
+    {
+        uint32_t *list = ram + (addr & 0x1fffff) / 4;
+        int len = list[0] >> 24, cmd = 0, dirty = 0;
+        if (len && (list[1] >> 24) == 0x02)
+            break;
+        addr = list[0] & 0xffffff;
+        *sum += 10;
+        if (len)
+        {
+            *sum += 5 + len;
+            assert(gpu_async_do_cmd_list(&gpu, list + 1, len, sum, last, &cmd, &dirty) == len);
+        }
+        if (addr == ld_addr)
+        {
+            ret = 1;
+            break;
+        }
+        if (count == ld_count)
+        {
+            ld_addr = addr;
+            ld_count *= 2;
+        }
+    }
+    *addr_p = addr; *count_p = count; *ld_addr_p = ld_addr; *ld_count_p = ld_count;
+    return ret;
+}
+
+/* gpu_async_dma_chain() walks, queues, times and updates registers as
+   GPUdmaChain() with gpu_async_do_cmd_list(), and stops before other nodes. */
+static void test_dma_chain(void)
+{
+    static uint32_t words_ref[16384];
+    uint32_t regs0[8], regs_ref[8];
+    unsigned seed = 11, wraps = 0;
+
+    setup();
+    for (int round = 0; round < 300; round++)
+    {
+        int nodes = 2 + round % 200, stop = -1, back = -1;
+        if (round % 5 == 1)
+            stop = round % nodes;
+        if (round % 7 == 2)
+            back = nodes - 1;
+        uint32_t start = make_chain(nodes, stop, back, &seed);
+        uint32_t a_ref = start, ld_ref = start, a = start, ld = start;
+        int c_ref = 0, ldc_ref = 32, c = 0, ldc = 32;
+        int sum_ref = 3, last_ref = 5, sum = 3, last = 5, ret_ref, ret, wrapped = 0;
+        unsigned len_ref;
+
+        memcpy(regs0, gpu.ex_regs, sizeof(regs0));
+        gpu_async_sync(&gpu);
+        drawn_len = 0;
+        ret_ref = chain_ref(&a_ref, &c_ref, &ld_ref, &ldc_ref, &sum_ref, &last_ref, 1 << 30);
+        gpu_async_sync(&gpu);
+        len_ref = drawn_len;
+        memcpy(words_ref, drawn, len_ref * 4);
+        memcpy(regs_ref, gpu.ex_regs, sizeof(regs_ref));
+
+        memcpy(gpu.ex_regs, regs0, sizeof(regs0));
+        drawn_len = 0;
+        gpu.state.fb_dirty = 0;
+        gpu.state.fb_dirty_display_area = 0;
+        gpu.state.draw_display_intersect = round & 1;
+        for (;;)
+        {
+            ret = gpu_async_dma_chain(&gpu, ram, &a, &c, &ld, &ldc, &sum, &last);
+            uint32_t *list = ram + (a & 0x1fffff) / 4;
+            if (ret || (a & 0x800000) || (list[0] >> 24 && (list[1] >> 24) == 0x02))
+                break;
+            /* otherwise it stops only before a node that would wrap the queue */
+            assert((gpu.async->pos_added & AGPU_BUF_MASK) + (list[0] >> 24) > AGPU_BUF_LEN);
+            wraps++;
+            wrapped = 1;
+            ret = chain_ref(&a, &c, &ld, &ldc, &sum, &last, 1);
+            if (ret)
+                break;
+        }
+        gpu_async_sync(&gpu);
+        assert(ret == ret_ref && a == a_ref && c == c_ref && ld == ld_ref && ldc == ldc_ref);
+        assert(sum == sum_ref && last == last_ref);
+        assert(drawn_len == len_ref && !memcmp(drawn, words_ref, len_ref * 4));
+        assert(!memcmp(gpu.ex_regs, regs_ref, sizeof(regs_ref)));
+        /* do_cmd_buffer(), not gpu_async_do_cmd_list(), marks the frame */
+        assert(wrapped || gpu.state.fb_dirty == (len_ref != 0));
+        assert(wrapped || gpu.state.fb_dirty_display_area == (len_ref && (round & 1)));
+    }
+    assert(wraps > 0);
+
+    /* Nothing changes while a delayed flip is pending. */
+    {
+        uint32_t start = make_chain(10, -1, -1, &seed), a = start, ld = start;
+        int c = 0, ldc = 32, sum = 1, last = 2;
+        uint32_t pos = gpu.async->pos_added;
+        gpu.async->delayed_flip.src_x = 0;
+        assert(gpu_async_dma_chain(&gpu, ram, &a, &c, &ld, &ldc, &sum, &last) == 0);
+        assert(a == start && c == 0 && sum == 1 && last == 2 && gpu.async->pos_added == pos);
+        gpu.async->delayed_flip.src_x = -1;
+    }
     check_idle();
     gpu_async_stop(&gpu);
 }
@@ -610,10 +844,12 @@ static void test_yield(void)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     if (!strcmp(argv[1], "queue")) test_queue();
     else if (!strcmp(argv[1], "screen")) test_screen();
     else if (!strcmp(argv[1], "idle")) test_idle();
+    else if (!strcmp(argv[1], "wakeups")) test_wakeups(argc == 3 ? atoi(argv[2]) : 200000);
+    else if (!strcmp(argv[1], "dma_chain")) test_dma_chain();
     else if (!strcmp(argv[1], "flip")) test_flip();
     else if (!strcmp(argv[1], "flip_limit")) test_flip_limit();
     else if (!strcmp(argv[1], "failure")) test_failure();

@@ -18,7 +18,8 @@ target_include_directories(${COMPONENT_LIB} PRIVATE "${pcsx_component_dir}/unai"
 # gpu.h: video RAM for the range checks
 target_include_directories(${COMPONENT_LIB} PRIVATE "${pcsx_component_dir}/core/plugins/gpulib")
 if(CONFIG_IDF_TARGET_ESP32P4 AND NOT "$ENV{PCSX_BOARD}" STREQUAL "espemu")
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_MDEC_RGB24)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_MDEC_RGB24 PCSX_SPU_MIX)
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${pcsx_component_dir}/spu")
 endif()
 
 if(CONFIG_PCSX_GPU_THREAD)

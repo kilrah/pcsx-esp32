@@ -24,6 +24,9 @@
 #ifdef PCSX_MDEC_RGB24
 #include "mdec_rgb24.h"
 #endif
+#ifdef PCSX_SPU_MIX
+#include "spu_mix.h"
+#endif
 #include "mdec_run.h"
 #if CONFIG_PCSX_MDEC_RUN_SPLIT
 #include "mdec_split.h"
@@ -381,6 +384,10 @@ esp_err_t pcsx_frontend_run(const char *path)
         mdec_run_join();
     }
 #endif
+#endif
+#ifdef PCSX_SPU_MIX
+    /* Check on the task that mixes SPU channels; failure keeps C mixing. */
+    spu_mix_check();
 #endif
     /* The counts cover the game only. */
     mdec_run_reset();

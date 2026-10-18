@@ -17,7 +17,7 @@ class GpuAsyncTest(unittest.TestCase):
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.directory.cleanup)
-        root = Path(cls.directory.name)
+        root = cls.root = Path(cls.directory.name)
         # ESP configuration and control APIs are stubbed; pthreads and the
         # queue/adapter code run on the host. This does not test RVWMO fences.
         headers = {
@@ -73,25 +73,30 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
-        cls.binary = root / "gpu_async_test"
+        cls.binary = cls.build("gpu_async_test", "address,undefined")
+
+    @classmethod
+    def build(cls, name, sanitize):
+        binary = cls.root / name
         build = subprocess.run([
             shutil.which("cc"), "-std=gnu11", "-O2", "-g", "-pthread",
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
             "-Wno-unused-variable", "-Wno-sign-compare",
-            "-fsanitize=address,undefined", "-DUSE_ASYNC_GPU",
-            "-I" + str(root), "-I" + str(REPO / "main"),
+            "-fsanitize=" + sanitize, "-DUSE_ASYNC_GPU",
+            "-I" + str(cls.root), "-I" + str(REPO / "main"),
             "-I" + str(REPO / "components/pcsx_platform"),
             "-I" + str(REPO / "components/pcsx_platform/include"),
             "-I" + str(REPO / "components/pcsx/core/frontend"),
             "-I" + str(REPO / "components/pcsx/core/plugins/gpulib"),
-            str(REPO / "tools/tests/gpu_async_test.c"), "-o", str(cls.binary),
+            str(REPO / "tools/tests/gpu_async_test.c"), "-o", str(binary),
         ], capture_output=True, text=True)
         if build.returncode:
             raise AssertionError(build.stdout + build.stderr)
+        return binary
 
-    def run_case(self, case):
-        result = subprocess.run([str(self.binary), case], capture_output=True,
-                                text=True, timeout=20)
+    def run_case(self, case, *args, binary=None):
+        result = subprocess.run([str(binary or self.binary), case, *args],
+                                capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_queue_full_wrap_and_reuse(self):
@@ -102,6 +107,16 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
 
     def test_idle_state_commands(self):
         self.run_case("idle")
+
+    def test_wakeups_without_sync(self):
+        self.run_case("wakeups")
+
+    def test_wakeups_under_thread_sanitizer(self):
+        self.run_case("wakeups", "20000",
+                      binary=self.build("gpu_async_tsan", "thread"))
+
+    def test_dma_chain_matches_command_lists(self):
+        self.run_case("dma_chain")
 
     def test_flip_runs_in_drawing_order(self):
         self.run_case("flip")

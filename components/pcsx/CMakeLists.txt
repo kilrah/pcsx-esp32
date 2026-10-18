@@ -157,6 +157,11 @@ if(CONFIG_IDF_TARGET_ESP32P4)
         set_source_files_properties("cspace/cspace_rgb565.c"
             PROPERTIES COMPILE_DEFINITIONS "PCSX_CSPACE_ESP_PIE")
         list(APPEND pcsx_mdec_defs "PCSX_MDEC_RGB24")
+        # SPU channel mixing in dfsound's do_channels()
+        target_sources(${COMPONENT_LIB} PRIVATE "spu/spu_mix.c" "spu/spu_mix_esp_pie.S")
+        target_include_directories(${COMPONENT_LIB} PRIVATE "spu")
+        set_source_files_properties("core/plugins/dfsound/spu.c"
+            PROPERTIES COMPILE_DEFINITIONS "PCSX_SPU_MIX")
         # 48-byte VRAM line writes in gpulib's do_vram_line()
         target_sources(${COMPONENT_LIB} PRIVATE "vram/vram_copy48_esp_pie.S")
         target_include_directories(${COMPONENT_LIB} PRIVATE "vram")

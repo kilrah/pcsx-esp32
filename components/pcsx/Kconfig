@@ -74,6 +74,14 @@ config PCSX_MDEC_CHECKSUM
         Debug: sums all bytes that MDEC output DMAs write and logs the sum
         when the game stops, to compare decoding placements.
 
+config PCSX_SPU_MIX_LONG_CHECK
+    bool "Long boot check of the SPU vector mixing"
+    default n
+    depends on IDF_TARGET_ESP32P4
+    help
+        Debug: the boot check compares the vector mixing with the C mixing
+        on about 10^6 samples instead of about 5000.
+
 config PCSX_RV32REC_CODE_KB
     int "RV32 recompiler code cache size (KiB)"
     default 8192
