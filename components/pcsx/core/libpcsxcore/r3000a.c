@@ -141,6 +141,8 @@ void psxBranchTest(psxRegisters *regs) {
 	if ((regs->cycle - regs->psxNextsCounter) >= regs->psxNextCounter)
 		psxRcntUpdate();
 
+	psxGteBusyRefresh(regs, 0);
+
 	irq_test(&regs->CP0);
 
 	if (unlikely(regs->pc == regs->biosBranchCheck))

@@ -1708,6 +1708,7 @@ void psxDma3(u32 madr, u32 bcr, u32 chcr) {
 			}
 			else {
 				// halted
+				psxGteBusyRefresh(&psxRegs, cycles - 20);
 				psxRegs.cycle += cycles - 20;
 			}
 			if (canDoTurbo() && cdr.Reading && cdr.FifoOffset >= 2048)

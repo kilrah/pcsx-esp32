@@ -398,6 +398,7 @@ static void mips_return_void(void)
 
 static void use_cycles(u32 cycle)
 {
+	psxGteBusyRefresh(&psxRegs, cycle * 2);
 	psxRegs.cycle += cycle * 2;
 }
 

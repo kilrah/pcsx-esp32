@@ -245,6 +245,17 @@ typedef struct psxRegisters {
 
 extern psxRegisters psxRegs;
 
+/* A GTE busy cycle at most 44 ahead is pending, otherwise past. Before the
+   cycle grows by extra, one that would then be over 2^30 cycles old moves
+   to the new cycle, so it does not wrap into the 32-bit stall window. */
+static inline void psxGteBusyRefresh(psxRegisters *regs, u32 extra) {
+	u32 ahead = regs->gteBusyCycle - regs->cycle;
+	s64 age = ahead <= 44 ? -(s64)ahead : (s64)(u32)-ahead;
+
+	if (age + extra > (1 << 30))
+		regs->gteBusyCycle = regs->cycle + extra;
+}
+
 /* new_dynarec stuff */
 void ndrc_freeze(void *f, int mode);
 void ndrc_clear_full(void);
