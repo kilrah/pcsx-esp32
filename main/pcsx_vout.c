@@ -41,15 +41,16 @@ static struct layout drawn[LAYOUTS];
 static uint32_t other_time(void)
 {
 #if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS && CONFIG_FREERTOS_USE_TRACE_FACILITY
-    TaskHandle_t task = pcsx_board_frame_task();
+    TaskHandle_t tasks[] = {pcsx_board_frame_task(), pcsx_board_audio_task()};
     uint32_t time = ulTaskGetIdleRunTimeCounterForCore(esp_cpu_get_core_id());
 
-    if (task)
-    {
-        TaskStatus_t status;
-        vTaskGetInfo(task, &status, pdFALSE, eReady);
-        time += status.ulRunTimeCounter;
-    }
+    for (unsigned i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++)
+        if (tasks[i])
+        {
+            TaskStatus_t status;
+            vTaskGetInfo(tasks[i], &status, pdFALSE, eReady);
+            time += status.ulRunTimeCounter;
+        }
     return time;
 #else
     return 0;

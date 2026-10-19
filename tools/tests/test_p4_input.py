@@ -214,7 +214,7 @@ class InputTest(unittest.TestCase):
 
     def test_menu_and_reset(self):
         menu = [b"I (1) pcsx: Game state: stopped, frames=40\r\n",
-                b"I (1) p4_nano: Menu open, item=Save slot=3\r\n", self.response("done", "status")]
+                b"I (1) p4_nano: Menu open, page=Main item=Save State slot=3\r\n", self.response("done", "status")]
         # With the menu open, buttons for the stopped game go to the menu.
         pad = self.pad(menu)
         pad.check_running()

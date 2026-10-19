@@ -160,6 +160,7 @@ static void (*in_call)(void);
 static void (*idle_given)(void);
 static uint32_t submits[4];
 static int submit_count;
+static int output_wakes;
 
 /* One scale at a time: the idle token guards it. A call takes 100 us. */
 int ppa_do_scale_rotate_mirror(ppa_client_handle_t client, const ppa_srm_oper_config_t *config)
@@ -196,6 +197,11 @@ BaseType_t xSemaphoreTake(SemaphoreHandle_t s, uint32_t wait)
 {
     while (!s->count && wait && advance())
         ;
+    if (!s->count && s == frame_freed && wait == portMAX_DELAY)
+    {
+        printf("FAIL the producer waits for a buffer nothing frees\n");
+        exit(1);
+    }
     if (!s->count)
         return pdFALSE;
     s->count--;
@@ -224,6 +230,19 @@ BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *woken)
     return given;
 }
 
+/* The LCD task takes a capture at once. */
+void xTaskNotifyGive(TaskHandle_t t)
+{
+    if (t == output_task)
+        output_wakes++;
+    else if (t == task && capture_request)
+    {
+        capture_request->result = ESP_OK;
+        xSemaphoreGive(capture_request->done);
+        capture_request = NULL;
+    }
+}
+
 int esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t panel, int x0, int y0, int x1, int y1,
         const void *data)
 {
@@ -249,7 +268,6 @@ uint32_t p4_nano_rgb_crc(const uint16_t *pixels, unsigned width, unsigned y0, un
     return 0;
 }
 
-void p4_nano_menu_set_redraw(void (*redraw)(void)) {}
 void p4_nano_osd_init(void) {}
 bool p4_nano_osd_update(uint32_t sent) { return false; }
 void p4_nano_osd_draw(uint16_t *top, uint16_t *bottom) {}
@@ -403,6 +421,14 @@ static void end_scale(void)
     scale_done(ppa, NULL, NULL);
 }
 
+/* The LCD task sends the ready buffers. Without drops a frame waits for it. */
+static void panel_sends(void)
+{
+    for (int i = 0; i < LCD_BUFFERS; i++)
+        if (state[i] == BUFFER_READY)
+            state[i] = BUFFER_FREE;
+}
+
 static void frame_scales(void)
 {
     static struct ppa_client srm_client;
@@ -426,6 +452,7 @@ static void frame_scales(void)
     p4_nano_lcd_frame_submit(second, 320, 240, pitch, 2);
     check(scales == 1, "running scale: the next frame waits");
     end_scale();
+    panel_sends();
     check(start_ready() && scales == 2, "the output task starts the waiting scale");
     end_scale();
     check(!start_ready() && scales == 2, "no ready frame: no scale");
@@ -434,12 +461,13 @@ static void frame_scales(void)
 
 static int next_source;
 
-/* A ends at 200 us; B is submitted on CPU1 at 300 and its call returns at
-   400; A's call returns at 500. */
+/* A ends at 200 us and is sent; B is submitted on CPU1 at 300 and its call
+   returns at 400; A's call returns at 500. */
 static void scale_in_call(void)
 {
     mock_now = 200;
     end_scale();
+    panel_sends();
     mock_now = 300;
     p4_nano_lcd_frame_submit(next_source, 320, 240, 640, 4);
     mock_now = 500;
@@ -457,6 +485,7 @@ static void scale_handoff(void)
     size_t pitch;
     int first = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
 
+    panel_sends();
     next_source = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
     mock_now = 100;
     submit_count = 0;
@@ -470,6 +499,91 @@ static void scale_handoff(void)
     end_scale();
     check(frame_freed->count == 1, "the done callback reads job before giving the token");
     printf("ok scale handoff\n");
+}
+
+static int ready_buffers(void)
+{
+    int count = 0;
+
+    for (int i = 0; i < LCD_BUFFERS; i++)
+        count += state[i] == BUFFER_READY;
+    return count;
+}
+
+static bool both_ready;
+
+/* Two converted frames come in while a menu picture scales. */
+static void frames_in_call(void)
+{
+    void *pixels;
+    size_t pitch;
+
+    for (int i = 0; i < P4_NANO_FRAMES; i++)
+    {
+        int index = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
+        p4_nano_lcd_frame_submit(index, 320, 240, pitch, 20 + i);
+    }
+    both_ready = frames.state[0] == P4_NANO_FRAME_READY
+            && frames.state[1] == P4_NANO_FRAME_READY;
+    end_scale();
+}
+
+/* In menu mode only menu pictures scale. Frames from the frontend and the
+   GPU thread are dropped, also those waiting, so the GPU thread gets its
+   buffers back. */
+static void menu_mode_scales(void)
+{
+    static uint16_t picture[320 * 240], saved[320 * 240];
+    void *pixels;
+    size_t pitch;
+
+    for (int i = 0; i < LCD_BUFFERS; i++)
+        state[i] = BUFFER_FREE;
+    task = (TaskHandle_t)2;
+    int before = scales;
+    int first = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
+    p4_nano_lcd_frame_submit(first, 320, 240, pitch, 7);
+    int second = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
+    p4_nano_lcd_frame_submit(second, 320, 240, pitch, 8);
+    check(scales == before + 1 && frames.state[second] == P4_NANO_FRAME_READY,
+            "before the menu: a frame waits behind a scale");
+    int wakes = output_wakes;
+    check(p4_nano_lcd_menu_open(saved) == ESP_OK && atomic_load(&menu_mode)
+            && output_wakes == wakes + 1, "menu open: the output task wakes");
+    end_scale();
+    xSemaphoreTake(frame_freed, 0);
+    check(!start_ready() && scales == before + 1 && scale_idle->count == 1
+            && frames.state[second] == P4_NANO_FRAME_FREE && frame_freed->count == 1,
+            "menu open: the waiting frame is dropped");
+    check(p4_nano_lcd_present(sources[0], 320, 240, 640) == ESP_OK && scales == before + 1
+            && scale_idle->count == 1, "menu mode: a frontend frame is dropped");
+    int index = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
+    xSemaphoreTake(frame_freed, 0);
+    p4_nano_lcd_frame_submit(index, 320, 240, pitch, 9);
+    check(scales == before + 1 && scale_idle->count == 1
+            && frames.state[index] == P4_NANO_FRAME_FREE && frame_freed->count == 1,
+            "menu mode: a converted frame is dropped");
+    in_call = frames_in_call;
+    check(p4_nano_lcd_menu_present(picture) == ESP_OK && scales == before + 2 && both_ready
+            && ready_buffers() == 1 && scale_idle->count == 1,
+            "menu mode: the picture scales while two frames come in");
+    check(!start_ready() && frames.state[0] == P4_NANO_FRAME_FREE
+            && frames.state[1] == P4_NANO_FRAME_FREE, "menu mode: both waiting frames are dropped");
+    index = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
+    p4_nano_lcd_frame_submit(index, 320, 240, pitch, 22);
+    check(scales == before + 2 && frames.state[index] == P4_NANO_FRAME_FREE,
+            "menu mode: the producer gets a buffer without waiting");
+    in_call = end_scale;
+    p4_nano_lcd_menu_close(saved);
+    check(scales == before + 3 && !atomic_load(&menu_mode) && ready_buffers() == 1,
+            "menu close: the saved picture scales and the mode ends");
+    check(!start_ready() && scales == before + 3, "after the menu: no frame is left");
+    panel_sends();
+    index = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
+    p4_nano_lcd_frame_submit(index, 320, 240, pitch, 10);
+    check(scales == before + 4, "after the menu: a new frame scales");
+    end_scale();
+    printf("ok menu mode\n");
 }
 
 int main(void)
@@ -507,6 +621,7 @@ int main(void)
     stuck_engine();
     frame_scales();
     scale_handoff();
+    menu_mode_scales();
     printf("PASS status bar blends and frame scales\n");
     return 0;
 }

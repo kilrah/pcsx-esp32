@@ -1,0 +1,136 @@
+/* Copyright (C) 2026 Midworld Kim
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+/* unai_poly.c with its PIE pass replaced by a C model of
+   unai_poly_esp_pie.S: the same state offsets, row order and lane
+   operations, with saturating 16-bit lanes. LOGICAL=1 models right shifts
+   of esp.vsld.16 as logical, else arithmetic; the pass must match the C
+   loop with either. Runs unai_poly_check() on host. */
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "unai_poly.c"
+
+#ifndef LOGICAL
+#define LOGICAL 0
+#endif
+
+typedef struct { int16_t l[8]; } vec;
+
+static int16_t sat16(int32_t x)
+{
+	return x > 32767 ? 32767 : x < -32768 ? -32768 : (int16_t)x;
+}
+
+static vec vld(const uint8_t *st, unsigned *off)
+{
+	vec v;
+	memcpy(&v, st + *off, 16);
+	*off += 16;
+	return v;
+}
+
+static vec vsld(vec x, vec s)
+{
+	vec r;
+	for (int i = 0; i < 8; i++) {
+		int sh = s.l[i];
+		if (sh >= 0)
+			r.l[i] = sat16((int32_t)x.l[i] << sh);
+		else
+			r.l[i] = LOGICAL ? (int16_t)((uint16_t)x.l[i] >> -sh) : (int16_t)(x.l[i] >> -sh);
+	}
+	return r;
+}
+
+#define LANES(name, expr) \
+static vec name(vec a, vec b) \
+{ \
+	vec r; \
+	for (int i = 0; i < 8; i++) { \
+		int32_t x = a.l[i], y = b.l[i]; \
+		uint32_t ux = (uint16_t)a.l[i], uy = (uint16_t)b.l[i]; \
+		(void)x; (void)y; (void)ux; (void)uy; \
+		r.l[i] = (int16_t)(expr); \
+	} \
+	return r; \
+}
+LANES(andq, x & y)
+LANES(orq, x | y)
+LANES(vmul, sat16(x * y))
+LANES(vadds, sat16(x + y))
+LANES(vaddu, ux + uy > 0xffff ? 0xffff : ux + uy)
+LANES(vsubu, ux < uy ? 0 : ux - uy)
+
+static vec vsat(vec x, int16_t lo, int16_t hi)
+{
+	for (int i = 0; i < 8; i++)
+		x.l[i] = x.l[i] < lo ? lo : x.l[i] > hi ? hi : x.l[i];
+	return x;
+}
+
+/* One component: lights in memory at *loff, stepped and stored back */
+static vec component(uint8_t *st, unsigned *off, unsigned *loff, vec s, vec k1f, vec kff,
+	vec m8, int shift)
+{
+	vec light;
+	memcpy(&light, st + *loff, 16);
+	vec f = shift ? andq(vsld(s, vld(st, off)), k1f) : andq(s, k1f);
+	vec l = andq(vsld(light, m8), kff);
+	vec p = vmul(f, l);
+	light = vaddu(light, vld(st, off));
+	light = vsubu(light, vld(st, off));
+	memcpy(st + *loff, &light, 16);
+	*loff += 16;
+	p = vadds(p, vld(st, off));
+	p = vsat(p, 0, 0x7fff);
+	p = vsld(p, vld(st, off));
+	return shift ? vsld(p, vld(st, off)) : p;
+}
+
+unsigned unai_poly_4bpp_gd_esp_pie(uint16_t *dst, unsigned groups, struct gd_pie *pst)
+{
+	uint8_t *st = (uint8_t *)pst;
+	unsigned off = 18 * 16, done = 0;
+	vec k1f = vld(st, &off), kff = vld(st, &off), m8 = vld(st, &off);
+	const uint8_t *tex = pst->tba;
+	const uint16_t *clut = pst->cba;
+	uint32_t u = pst->u, v = pst->v, umask = pst->umask, vmask = pst->vmask;
+	int32_t u_inc = pst->u_inc, v_inc = pst->v_inc;
+
+	assert(!((uintptr_t)st & 15) && !((uintptr_t)dst & 3));
+	for (; done < groups; done++) {
+		vec s;
+		for (int k = 0; k < 8; k++) {
+			uint32_t t = tex[((u >> 11) & umask) + (v & vmask)] >> ((u >> 8) & 4) & 15;
+			uint16_t c = clut[t];
+			u += u_inc;
+			v += v_inc;
+			if (!c)
+				return done;
+			s.l[k] = (int16_t)c;
+		}
+		unsigned loff = 21 * 16;
+		off = 0;
+		vec q1 = component(st, &off, &loff, s, k1f, kff, m8, 0);
+		q1 = orq(q1, component(st, &off, &loff, s, k1f, kff, m8, 1));
+		q1 = orq(q1, component(st, &off, &loff, s, k1f, kff, m8, 1));
+		q1 = orq(q1, andq(s, vld(st, &off)));
+		q1 = orq(q1, vld(st, &off));
+		assert(off == 18 * 16 && loff == 24 * 16);
+		memcpy(dst, &q1, 16);
+		dst += 8;
+	}
+	return done;
+}
+
+int main(void)
+{
+	/* the pass matched the C loop and is in use */
+	assert(unai_poly_check() == 1);
+	printf("PASS unai PIE model%s\n", LOGICAL ? " (logical right shifts)" : "");
+	return 0;
+}

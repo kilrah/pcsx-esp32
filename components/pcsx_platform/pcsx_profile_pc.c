@@ -7,6 +7,7 @@
    so the sampled core runs no profiling code. */
 
 #include "pcsx_profile_pc.h"
+#include "pcsx_profile_calls.h"
 
 #if CONFIG_PCSX_PROFILE_PC
 
@@ -250,12 +251,14 @@ void pcsx_profile_pc_begin(unsigned range)
     for (unsigned core = 0; core < TARGETS; core++)
         gptimer_start(timers[core]);
     running = true;
+    pcsx_profile_calls_begin(range);
 }
 
 void pcsx_profile_pc_end(void)
 {
     if (!running)
         return;
+    pcsx_profile_calls_end();
     for (unsigned core = 0; core < TARGETS; core++)
     {
         gptimer_stop(timers[core]);
@@ -308,6 +311,7 @@ void pcsx_profile_pc_log(const char *tag, unsigned range)
         }
         free(list);
     }
+    pcsx_profile_calls_log(tag, range);
 }
 
 #endif

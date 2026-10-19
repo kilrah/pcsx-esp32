@@ -48,6 +48,14 @@ config PCSX_P4_OSD_BLEND
         The PPA blends each sent frame's top and bottom rows at half
         brightness under the status text. Otherwise the bars are black.
 
+config PCSX_P4_MENU
+    bool "Full-screen menu"
+    default y
+    help
+        Home, or Select and Start together, stops the game and opens a menu
+        over it: resume, state slots, reset, the game list and settings.
+        Without it, home answers busy and the buttons go to the game.
+
 choice PCSX_P4_DCACHE_AUTOLOAD
     prompt "L1 data cache autoload"
     default PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
@@ -80,6 +88,14 @@ config PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY
     help
         Without it, hits in an autoload area also load the next lines.
 
+config PCSX_P4_PANIC_RECORDS
+    bool "Print error records at a panic"
+    default n
+    help
+        For diagnosis. Before the panic report, prints the L2 memory, TCM,
+        bus, cache access failure and MSPI error records. Uses about 0.5 KiB
+        of IRAM and 0.6 KiB of DRAM.
+
 config PCSX_P4_OUTPUT_NO_DROP
     bool "Keep every frame converted on CPU1"
     depends on PCSX_GPU_THREAD_VOUT
@@ -88,6 +104,52 @@ config PCSX_P4_OUTPUT_NO_DROP
         For checking output. Conversion waits for a free source buffer and
         a frame waits for the panel to take the previous one, so emulation
         slows to the panel rate.
+
+config PCSX_P4_AUDIO
+    bool "Play sound on the speaker"
+    default y
+    help
+        ES8311 DAC (I2C0 SDA 7, SCL 8, address 0x18) and NS4150B amplifier
+        (enable GPIO 53) on I2S0 (MCLK 13, BCLK 12, WS 10, DOUT 9), 44100 Hz.
+        Turns on frame pacing by default. Measurement configurations turn it
+        off.
+
+config PCSX_P4_AUDIO_VOLUME_DB
+    int "Speaker volume at first boot (dB)"
+    depends on PCSX_P4_AUDIO
+    range -60 0
+    default -6
+    help
+        The DAC volume until a volume is saved in /sdcard/settings.txt.
+        The core mix is 6 dB lower to avoid clipping.
+
+choice PCSX_P4_AUDIO_STRETCH
+    prompt "When the game cannot keep up"
+    depends on PCSX_P4_AUDIO
+    default PCSX_P4_AUDIO_STRETCH_WSOLA
+    help
+        The stretch at boot until one is saved in /sdcard/settings.txt. The
+        console command "audio stretch" changes it.
+
+config PCSX_P4_AUDIO_STRETCH_WSOLA
+    bool "Play up to 2.5 times longer, same pitch"
+    help
+        When the game runs slower than real time, the player stretches the
+        sound by up to 2.5 times with WSOLA on CPU1, so it keeps the game's
+        speed and pitch with some echo. Fades at each start and shortage.
+
+config PCSX_P4_AUDIO_STRETCH_RATE
+    bool "Play up to 6% slower"
+    help
+        Below 90 ms of queued sound, the player reads up to 6% slower, so
+        pitch falls instead of sound stopping.
+
+config PCSX_P4_AUDIO_STRETCH_OFF
+    bool "Play unchanged"
+    help
+        After a shortage, sound waits until 100 ms are queued again.
+
+endchoice
 
 config PCSX_SD_LDO_CHAN
     int "On-chip LDO channel for SD power (-1 for none)"

@@ -17,7 +17,7 @@ HEADERS = {
     "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_FAIL -1\n"
         "#define ESP_ERR_NO_MEM 0x101\n#define ESP_ERR_INVALID_ARG 0x102\n"
         "#define ESP_ERR_INVALID_STATE 0x103\n#define ESP_ERR_NOT_FOUND 0x105\n"
-        "#define ESP_ERR_TIMEOUT 0x107\n"
+        "#define ESP_ERR_TIMEOUT 0x107\n#define ESP_ERR_NOT_ALLOWED 0x10c\n"
         "static inline const char *esp_err_to_name(esp_err_t e) { return \"\"; }\n"
         "void mock_check(esp_err_t result, const char *expression);\n"
         "#define ESP_ERROR_CHECK(x) mock_check((x), #x)\n",
@@ -138,7 +138,7 @@ HEADERS = {
         "static inline void vTaskDelay(unsigned ticks) {}\n"
         "static inline uint32_t ulTaskNotifyTake(BaseType_t clear, uint32_t wait) "
         "{ return 0; }\n"
-        "static inline void xTaskNotifyGive(TaskHandle_t t) {}\n"
+        "void xTaskNotifyGive(TaskHandle_t t);\n"
         "static inline void vTaskNotifyGiveFromISR(TaskHandle_t t, BaseType_t *w) {}\n"
         "static inline BaseType_t xTaskCreatePinnedToCore(void (*f)(void *), const char *n, "
         "uint32_t s, void *a, unsigned p, TaskHandle_t *h, int c) { return pdPASS; }\n",
@@ -148,25 +148,29 @@ HEADERS = {
 @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
 class LcdPpaTest(unittest.TestCase):
     def test_blends_and_scales_finish(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for name, text in HEADERS.items():
-                (root / name).parent.mkdir(exist_ok=True)
-                (root / name).write_text("#pragma once\n" + text)
-            binary = root / "lcd_ppa_test"
-            build = subprocess.run([
-                shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                "-Wno-unused-parameter", "-Wno-unused-function", "-fsanitize=address,undefined",
-                "-g", "-I" + str(root), "-I" + str(REPO / "boards/p4_nano"),
-                "-I" + str(REPO / "boards/p4_nano/include"),
-                "-I" + str(REPO / "components/pcsx_platform/include"),
-                str(REPO / "tools/tests/lcd_ppa_test.c"),
-                str(REPO / "boards/p4_nano/p4_nano_fill.c"),
-                str(REPO / "boards/p4_nano/p4_nano_ppa.c"), "-o", str(binary),
-            ], capture_output=True, text=True)
-            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Converted frames are dropped for a newer one, or wait with NO_DROP.
+        for flags in ([], ["-DCONFIG_PCSX_P4_OUTPUT_NO_DROP=1"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for name, text in HEADERS.items():
+                    (root / name).parent.mkdir(exist_ok=True)
+                    (root / name).write_text("#pragma once\n" + text)
+                binary = root / "lcd_ppa_test"
+                build = subprocess.run([
+                    shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-parameter", "-Wno-unused-function",
+                    "-fsanitize=address,undefined", "-g", *flags, "-I" + str(root),
+                    "-I" + str(REPO / "boards/p4_nano"),
+                    "-I" + str(REPO / "boards/p4_nano/include"),
+                    "-I" + str(REPO / "components/pcsx_platform/include"),
+                    str(REPO / "tools/tests/lcd_ppa_test.c"),
+                    str(REPO / "boards/p4_nano/p4_nano_fill.c"),
+                    str(REPO / "boards/p4_nano/p4_nano_ppa.c"), "-o", str(binary),
+                ], capture_output=True, text=True)
+                self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+                result = subprocess.run([str(binary)], capture_output=True, text=True,
+                        timeout=60)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

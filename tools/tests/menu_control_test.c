@@ -12,6 +12,8 @@
 
 #include "pcsx_control.c"
 #include "pcsx_serial.c"
+#include "p4_nano_board.h"
+#include "p4_nano_lcd.h"
 
 static EventBits_t bits;
 
@@ -61,6 +63,80 @@ void mock_log(const char *format, ...)
 {
 }
 
+void *heap_caps_malloc(size_t size, unsigned caps)
+{
+    return malloc(size);
+}
+
+void heap_caps_free(void *p)
+{
+    free(p);
+}
+
+bool p4_nano_audio_volume(int steps, int *db)
+{
+    return false;
+}
+
+bool p4_nano_audio_state(bool *on, const char **stretch)
+{
+    return false;
+}
+
+int p4_nano_game_folders(char (*names)[P4_NANO_GAME_NAME], int max)
+{
+    return 0;
+}
+
+const char *p4_nano_game_path(void)
+{
+    return "/sdcard/roms/Game/Game.cue";
+}
+
+/* Every slot holds a state. */
+long p4_nano_state_size(unsigned slot)
+{
+    return 1000;
+}
+
+void p4_nano_game(const char *folder)
+{
+}
+
+bool p4_nano_sd_ready(void)
+{
+    return true;
+}
+
+void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
+{
+}
+
+bool p4_nano_setting_get(const char *key, char *value, size_t size)
+{
+    return false;
+}
+
+bool p4_nano_setting_set(const char *key, const char *value)
+{
+    return true;
+}
+
+esp_err_t p4_nano_lcd_menu_open(uint16_t *saved)
+{
+    memset(saved, 0, 320 * 240 * 2);
+    return ESP_OK;
+}
+
+esp_err_t p4_nano_lcd_menu_present(const uint16_t *picture)
+{
+    return ESP_OK;
+}
+
+void p4_nano_lcd_menu_close(const uint16_t *saved)
+{
+}
+
 /* The frontend finishes the queued save or load. */
 static void complete_current(esp_err_t result)
 {
@@ -96,12 +172,13 @@ static void menu_load(void)
     assert(p4_nano_menu_toggle(0));
     for (int i = 0; i < 3; i++)
     {
-        assert(p4_nano_menu_input(PCSX_SERIAL_RIGHT));
+        assert(p4_nano_menu_input(PCSX_SERIAL_DOWN));
         p4_nano_menu_input(0);
     }
-    assert(p4_nano_menu_input(PCSX_SERIAL_B));
+    assert(menu.items[menu.cursor] == ITEM_LOAD);
+    assert(p4_nano_menu_input(PCSX_SERIAL_A));
     p4_nano_menu_input(0);
-    assert(p4_nano_menu_pending());
+    assert(menu.pending == PENDING_LOAD);
 }
 
 /* Each text "load" is queued and fails before the next line. */
@@ -110,15 +187,6 @@ static void console_line(void *context, const char *line)
     assert(!strcmp(line, "load"));
     assert(pcsx_control_request_state(true, 0, false));
     complete_current(-1);
-}
-
-static const char *menu_line(void)
-{
-    static char text[P4_NANO_MENU_CHARS + 1];
-    enum p4_nano_menu_style style[P4_NANO_MENU_CHARS];
-
-    text[p4_nano_menu_line(text, style)] = '\0';
-    return text;
 }
 
 int main(int argc, char **argv)
@@ -133,13 +201,13 @@ int main(int argc, char **argv)
         finish_prior = true;
     }
     menu_load();
-    p4_nano_menu_poll();
-    assert(p4_nano_menu_pending() && !pcsx_control_running());
+    p4_nano_menu_tick();
+    assert(menu.pending == PENDING_LOAD && !pcsx_control_running());
     if (order == 1)
     {
         complete_current(ESP_OK);
-        p4_nano_menu_poll();
-        assert(!p4_nano_menu_pending() && pcsx_control_running());
+        p4_nano_menu_tick();
+        assert(!menu.open && pcsx_control_running());
         puts("menu control 1 OK");
         return 0;
     }
@@ -149,9 +217,9 @@ int main(int argc, char **argv)
         /* A console save finishes after the failed menu load. */
         assert(pcsx_control_request_state(false, 9, false));
         complete_current(ESP_OK);
-        p4_nano_menu_poll();
-        assert(!p4_nano_menu_pending() && !pcsx_control_running());
-        assert(!strcmp(menu_line(), "MENU  Load slot 0 failed"));
+        p4_nano_menu_tick();
+        assert(menu.open && menu.pending == PENDING_NONE && !pcsx_control_running());
+        assert(!strcmp(menu.message, "Load slot 0 failed"));
         puts("menu control 2 OK");
         return 0;
     }
@@ -162,9 +230,9 @@ int main(int argc, char **argv)
 
     pcsx_serial_parser_init(&parser);
     pcsx_serial_parse(&parser, (const uint8_t *)chunk, sizeof(chunk) - 1, &handler);
-    p4_nano_menu_poll();
-    assert(!p4_nano_menu_pending() && !pcsx_control_running());
-    assert(!strcmp(menu_line(), "MENU  Load slot 0 failed"));
+    p4_nano_menu_tick();
+    assert(menu.open && menu.pending == PENDING_NONE && !pcsx_control_running());
+    assert(!strcmp(menu.message, "Load slot 0 failed"));
     puts("menu control 3 OK");
     return 0;
 }

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "p4_nano_audio.h"
 #include "p4_nano_board.h"
 #include "p4_nano_console.h"
 #include "p4_nano_file.h"
@@ -34,6 +35,15 @@
 static const char *TAG = "p4_nano";
 static SemaphoreHandle_t lock;
 
+/* File, game and state commands use the SD card. */
+static bool card_ready(void)
+{
+    if (p4_nano_sd_ready())
+        return true;
+    ESP_LOGW(TAG, "SD card unavailable");
+    return false;
+}
+
 static bool state_command(const char *line)
 {
     bool load = strncmp(line, "load", 4) == 0;
@@ -49,6 +59,8 @@ static bool state_command(const char *line)
         }
         slot = line[5] - '0';
     }
+    if (!card_ready())
+        return true;
     if (!pcsx_control_request_state(load, slot, false))
         ESP_LOGW(TAG, "State request busy");
     return true;
@@ -81,6 +93,10 @@ static void measure_command(const char *args)
         ESP_LOGW(TAG, "Measure busy or invalid");
     else
     {
+        unsigned threshold;
+
+        if (pcsx_board_frameskip(&threshold, NULL))
+            ESP_LOGI(TAG, "Frameskip is off for the range");
         /* A game stopped after a load starts the count with its next frame. */
         p4_nano_menu_close();
         pcsx_control_set_running(true);
@@ -95,8 +111,50 @@ static void resume(void)
 
 static void status(void)
 {
+    int db;
+
     pcsx_control_status();
     p4_nano_menu_status();
+    if (p4_nano_audio_volume(0, &db))
+        ESP_LOGI(TAG, "Volume: %d dB", db);
+    else
+        ESP_LOGI(TAG, "Volume: no speaker");
+}
+
+/* Prints the volume after steps of 3 dB; false without a speaker. */
+static bool volume(int steps)
+{
+    int db;
+
+    if (!p4_nano_audio_volume(steps, &db))
+    {
+        ESP_LOGW(TAG, "Volume: no speaker");
+        return false;
+    }
+    ESP_LOGI(TAG, "Volume: %d dB", db);
+    return true;
+}
+
+/* "audio": the state; "audio on|off"; "audio stretch wsola|rate|off" */
+static void audio_command(const char *args)
+{
+    int mode = !strncmp(args, "stretch ", 8) ? p4_nano_audio_stretch(args + 8) : -1;
+    int on = !strcmp(args, "on") ? 1 : !strcmp(args, "off") ? 0 : -1;
+    const char *name;
+    bool enabled;
+
+    if (args[0] && on < 0 && mode < 0)
+    {
+        ESP_LOGW(TAG, "Use audio [on|off|stretch wsola|rate|off]");
+        return;
+    }
+    if (args[0] ? !p4_nano_audio_set(on, mode) : !p4_nano_audio_state(&enabled, &name))
+    {
+        ESP_LOGW(TAG, "Audio: no speaker");
+        return;
+    }
+    p4_nano_audio_state(&enabled, &name);
+    ESP_LOGI(TAG, "Audio: %s, stretch %s", enabled ? "on" : "off", name);
 }
 
 static void command_line(const char *line)
@@ -126,11 +184,22 @@ static void command_line(const char *line)
     else if (strcmp(line, "info") == 0)
         p4_nano_info();
     else if (strncmp(line, "file", 4) == 0 && (!line[4] || line[4] == ' '))
-        p4_nano_file_command(line[4] ? line + 5 : "");
-    else if (strcmp(line, "game") == 0)
-        p4_nano_game(NULL);
-    else if (strncmp(line, "game ", 5) == 0)
-        p4_nano_game(line + 5);
+    {
+        if (card_ready())
+            p4_nano_file_command(line[4] ? line + 5 : "");
+    }
+    else if (strcmp(line, "sd") == 0 || strncmp(line, "sd ", 3) == 0)
+        p4_nano_sd_command(line[2] ? line + 3 : "");
+    else if (strncmp(line, "audio", 5) == 0 && (!line[5] || line[5] == ' '))
+        audio_command(line[5] ? line + 6 : "");
+    else if (strcmp(line, "volume") == 0 || strcmp(line, "volume +") == 0
+            || strcmp(line, "volume -") == 0)
+        volume(!line[6] ? 0 : line[7] == '+' ? 1 : -1);
+    else if (strcmp(line, "game") == 0 || strncmp(line, "game ", 5) == 0)
+    {
+        if (card_ready())
+            p4_nano_game(line[4] ? line + 5 : NULL);
+    }
     else
         state_command(line);
 }
@@ -147,6 +216,8 @@ static const char *command_name(unsigned id)
     case PCSX_SERIAL_COMMAND_STOP: return "stop";
     case PCSX_SERIAL_COMMAND_RESUME: return "resume";
     case PCSX_SERIAL_COMMAND_RESET: return "reset";
+    case PCSX_SERIAL_COMMAND_VOLUME_DOWN: return "volume_down";
+    case PCSX_SERIAL_COMMAND_VOLUME_UP: return "volume_up";
     default: return NULL;
     }
 }
@@ -166,7 +237,8 @@ static void serial_command(const struct pcsx_serial_input *input)
     case PCSX_SERIAL_COMMAND_LOAD_STATE:
         if (arg > 9)
             result = "invalid";
-        else if (!pcsx_control_request_state(id == PCSX_SERIAL_COMMAND_LOAD_STATE, arg, false))
+        else if (!p4_nano_sd_ready()
+                || !pcsx_control_request_state(id == PCSX_SERIAL_COMMAND_LOAD_STATE, arg, false))
             result = "busy";
         else
             result = "queued";
@@ -175,7 +247,8 @@ static void serial_command(const struct pcsx_serial_input *input)
         status();
         break;
     case PCSX_SERIAL_COMMAND_HOME:
-        if (!p4_nano_menu_toggle(input->buttons))
+        /* The menu saves and loads states on the card. */
+        if (!p4_nano_sd_ready() || !p4_nano_menu_toggle(input->buttons))
             result = "busy";
         break;
     case PCSX_SERIAL_COMMAND_SCREENSHOT:
@@ -190,6 +263,11 @@ static void serial_command(const struct pcsx_serial_input *input)
         break;
     case PCSX_SERIAL_COMMAND_RESET:
         result = pcsx_control_request_reset() ? "queued" : "busy";
+        break;
+    case PCSX_SERIAL_COMMAND_VOLUME_DOWN:
+    case PCSX_SERIAL_COMMAND_VOLUME_UP:
+        if (!volume(id == PCSX_SERIAL_COMMAND_VOLUME_UP ? 1 : -1))
+            result = "unsupported";
         break;
     default:
         result = "unsupported";
@@ -239,8 +317,8 @@ static void console_receive(const uint8_t *data, size_t size)
 }
 
 /* Text commands, one per line, and binary input messages. While buttons are
-   held, wakes to release them after a silence; while a menu save or load
-   runs, wakes to show its result. */
+   held, wakes to release them after a silence; while the menu is open, wakes
+   every 20 ms for its key repeat, scrolling and results. */
 static void console_task(void *arg)
 {
     const uart_port_t port = CONFIG_ESP_CONSOLE_UART_NUM;
@@ -250,9 +328,9 @@ static void console_task(void *arg)
     {
         uint8_t data[PCSX_SERIAL_MESSAGE_SIZE];
         size_t more = 0;
-        p4_nano_menu_poll();
-        TickType_t wait = pcsx_serial_release_expired() || p4_nano_menu_pending()
-                ? pdMS_TO_TICKS(50) : portMAX_DELAY;
+        p4_nano_menu_tick();
+        TickType_t wait = p4_nano_menu_active() ? pdMS_TO_TICKS(20)
+                : pcsx_serial_release_expired() ? pdMS_TO_TICKS(50) : portMAX_DELAY;
 
         if (uart_read_bytes(port, data, 1, wait) != 1)
             continue;

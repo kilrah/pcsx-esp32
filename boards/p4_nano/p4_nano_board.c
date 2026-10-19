@@ -3,20 +3,29 @@
  */
 
 #include "pcsx_board.h"
+#include "p4_nano_audio.h"
 #include "p4_nano_board.h"
 #include "p4_nano_cache.h"
 #include "p4_nano_console.h"
+#include "p4_nano_font.h"
 #include "p4_nano_lcd.h"
+#include "p4_nano_menu.h"
+#include "p4_nano_sdmount.h"
+#include "p4_nano_sdread.h"
 #include "pcsx_serial.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
+#include "driver/gpio.h"
 #include "driver/sdmmc_host.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
@@ -27,10 +36,12 @@
 #include "esp_system.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
 #include "sdkconfig.h"
 #include "sdmmc_cmd.h"
+#include "soc/sdmmc_struct.h"
 
 #define SD_MOUNT_PATH "/sdcard"
 #define SD_GAME_DIR SD_MOUNT_PATH "/roms"
@@ -40,7 +51,11 @@
    BINs stay open while the game runs. The VFS has 64 descriptors in total,
    so a few are left for other files. */
 #define SD_MAX_FILES 48
-#define SD_MOUNT_ATTEMPTS 3
+/* Slot 0: D0-D3 on GPIO39-42, CLK on GPIO43, CMD on GPIO44 */
+#define SD_PIN_D0 39
+#define SD_PIN_CMD 44
+/* The card supply switch: high turns it off; a pull-down keeps it on. */
+#define SD_POWER_GATE GPIO_NUM_45
 /* Matches the core's CUE line buffer. */
 #define CUE_LINE_BYTES 256
 
@@ -50,6 +65,11 @@
 
 static const char *TAG = "p4_nano";
 static sdmmc_card_t *card;
+/* Set after the mount and the read cache; console file commands wait for it. */
+static atomic_bool sd_ready;
+static atomic_int sd_error = ESP_ERR_INVALID_STATE;
+static StaticSemaphore_t sd_retry_buffer;
+static SemaphoreHandle_t sd_retry;
 /* The CUE of this boot and where its folder came from. */
 static char game_cue[PATH_BYTES];
 static const char *game_source = "none";
@@ -91,7 +111,20 @@ esp_err_t pcsx_board_state_path(const char *game_path, char *path, size_t capaci
     return n > 0 && (size_t)n < capacity ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
-/* Slot 0 has fixed pins on the P4. */
+/* Logs the host state when the card clock does not change. */
+static esp_err_t sd_set_card_clk(int slot, uint32_t freq_khz)
+{
+    esp_err_t result = sdmmc_host_set_card_clk(slot, freq_khz);
+
+    if (result != ESP_OK)
+        ESP_LOGW(TAG, "SD clock %"PRIu32" kHz failed: %s; cmd %08"PRIx32" status %08"PRIx32
+                " rintsts %08"PRIx32" clkena %08"PRIx32" clkdiv %08"PRIx32" D0 %d", freq_khz,
+                esp_err_to_name(result), SDMMC.cmd.val, SDMMC.status.val, SDMMC.rintsts.val,
+                SDMMC.clkena.val, SDMMC.clkdiv.val, gpio_get_level(SD_PIN_D0));
+    return result;
+}
+
+/* One attempt; slot 0 has fixed pins on the P4. */
 static esp_err_t sd_mount(void)
 {
     const esp_vfs_fat_mount_config_t mount_config = {
@@ -107,16 +140,24 @@ static esp_err_t sd_mount(void)
     const sd_pwr_ctrl_ldo_config_t ldo_config = {
         .ldo_chan_id = CONFIG_PCSX_SD_LDO_CHAN,
     };
-    sd_pwr_ctrl_handle_t power;
+    /* Kept on: the LDO also supplies the SD pins and the supply switch. */
+    static sd_pwr_ctrl_handle_t power;
 
-    result = sd_pwr_ctrl_new_on_chip_ldo(&ldo_config, &power);
-    if (result != ESP_OK)
-        return result;
+    if (!power)
+    {
+        result = sd_pwr_ctrl_new_on_chip_ldo(&ldo_config, &power);
+        if (result != ESP_OK)
+        {
+            power = NULL;
+            return result;
+        }
+    }
     host.pwr_ctrl_handle = power;
 #endif
 
     host.slot = SDMMC_HOST_SLOT_0;
     host.do_transaction = sd_transaction;
+    host.set_card_clk = sd_set_card_clk;
     /* 40 MHz high speed; card init falls back when a card lacks it. */
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
     slot_config.width = 4;
@@ -124,14 +165,154 @@ static esp_err_t sd_mount(void)
     result = esp_vfs_fat_sdmmc_mount(SD_MOUNT_PATH, &host, &slot_config,
             &mount_config, &card);
     if (result == ESP_OK)
+    {
         ESP_LOGI(TAG, "SD card mounted: %s, %llu MiB", card->cid.name,
                 (unsigned long long)card->csd.capacity * card->csd.sector_size
                         / (1024 * 1024));
-#if CONFIG_PCSX_SD_LDO_CHAN >= 0
-    else
-        sd_pwr_ctrl_del_on_chip_ldo(power);
-#endif
+        esp_err_t cache = p4_nano_sdread_init(card);
+        if (cache != ESP_OK)
+            ESP_LOGW(TAG, "SD read cache off: %s", esp_err_to_name(cache));
+    }
     return result;
+}
+
+/* Drives the SD pins to 0 or releases them. gpio_reset_pin() also ends the
+   host's hold on D3. */
+static void sd_pins_low(bool low)
+{
+    const gpio_config_t pins = {
+        .pin_bit_mask = 0x3fULL << SD_PIN_D0,
+        .mode = GPIO_MODE_OUTPUT,
+    };
+
+    for (int pin = SD_PIN_D0; pin <= SD_PIN_CMD; pin++)
+    {
+        gpio_reset_pin(pin);
+        if (low)
+            gpio_set_level(pin, 0);
+    }
+    if (low)
+        gpio_config(&pins);
+}
+
+static void sd_power(bool on)
+{
+    const gpio_config_t gate = {
+        .pin_bit_mask = 1ULL << SD_POWER_GATE,
+        .mode = GPIO_MODE_OUTPUT,
+    };
+
+    gpio_set_level(SD_POWER_GATE, !on);
+    gpio_config(&gate);
+}
+
+static void sd_delay_ms(unsigned ms)
+{
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+/* Mounts the card and marks it ready. */
+static esp_err_t sd_start(void)
+{
+    const struct p4_nano_sd_ops ops = {
+        .mount = sd_mount,
+        .pins_low = sd_pins_low,
+        .power = sd_power,
+        .delay_ms = sd_delay_ms,
+    };
+    esp_err_t result = p4_nano_sd_mount(&ops);
+
+    atomic_store(&sd_error, result);
+    if (result != ESP_OK)
+    {
+        ESP_LOGE(TAG, "SD card mount failed: %s", esp_err_to_name(result));
+        return result;
+    }
+    atomic_store_explicit(&sd_ready, true, memory_order_release);
+    return ESP_OK;
+}
+
+bool p4_nano_sd_ready(void)
+{
+    return atomic_load_explicit(&sd_ready, memory_order_acquire);
+}
+
+void p4_nano_sd_command(const char *args)
+{
+    if (!strcmp(args, "retry"))
+    {
+        esp_err_t error = atomic_load(&sd_error);
+
+        if (p4_nano_sd_ready())
+            ESP_LOGI(TAG, "SD card already mounted");
+        else if (!p4_nano_sd_can_remount(error))
+            ESP_LOGW(TAG, "SD card unavailable: %s; restart the board", esp_err_to_name(error));
+        else
+        {
+            xSemaphoreGive(sd_retry);
+            ESP_LOGI(TAG, "SD card retry requested");
+        }
+    }
+    else if (args[0])
+        ESP_LOGW(TAG, "Use sd or sd retry");
+    else if (p4_nano_sd_ready())
+        ESP_LOGI(TAG, "SD card mounted: %s, %llu MiB", card->cid.name,
+                (unsigned long long)card->csd.capacity * card->csd.sector_size
+                        / (1024 * 1024));
+    else
+        ESP_LOGI(TAG, "SD card unavailable: %s", esp_err_to_name(atomic_load(&sd_error)));
+}
+
+/* Two centered lines on black */
+static void show_message(const char *first, const char *second)
+{
+    const char *lines[] = {first, second};
+    void *pixels;
+    size_t pitch;
+
+    if (!p4_nano_lcd_framebuffer(320, 240, &pixels, &pitch))
+        return;
+    uint16_t *frame = pixels;
+    memset(frame, 0, 240 * pitch);
+    for (int i = 0; i < 2; i++)
+    {
+        int length = strlen(lines[i]);
+        uint16_t *cell = frame + (120 - P4_NANO_FONT_HEIGHT - 3 + i * (P4_NANO_FONT_HEIGHT + 6))
+                * (pitch / 2) + (320 - length * P4_NANO_FONT_WIDTH) / 2;
+
+        for (int c = 0; c < length; c++, cell += P4_NANO_FONT_WIDTH)
+        {
+            const uint8_t *glyph = p4_nano_font_glyph(lines[i][c]);
+            for (int row = 0; row < P4_NANO_FONT_HEIGHT; row++)
+                for (int column = 0; column < P4_NANO_FONT_WIDTH; column++)
+                    if (glyph[row] >> column & 1)
+                        cell[row * (pitch / 2) + column] = 0xffff;
+        }
+    }
+    p4_nano_lcd_present(pixels, 320, 240, pitch);
+}
+
+/* Without a card: a message on the LCD until "sd retry" mounts one. After
+   a failure that may leave the card registered only a restart helps. */
+static void wait_for_card(void)
+{
+    bool remount = p4_nano_sd_can_remount(atomic_load(&sd_error));
+
+    while (!p4_nano_sd_ready())
+    {
+        /* Drawn again after each attempt, whose error may allow no retry. */
+        show_message("SD card unavailable", remount ? "Console: sd retry" : "Restart the board");
+        if (remount)
+            ESP_LOGW(TAG, "SD card unavailable; waiting for \"sd retry\"");
+        else
+            ESP_LOGW(TAG, "SD card unavailable; restart the board");
+        xSemaphoreTake(sd_retry, portMAX_DELAY);
+        /* A request queued during an attempt that ended in such a failure
+           must not mount again. */
+        if (remount)
+            sd_start();
+        remount = p4_nano_sd_can_remount(atomic_load(&sd_error));
+    }
 }
 
 /* Keeps the first CUE file by path name, in the directory or one level below. */
@@ -202,6 +383,55 @@ static void chosen_game(char *folder, size_t capacity, bool *keep)
     if (fgets(mode, sizeof(mode), file))
         *keep = strncmp(mode, "keep", 4) == 0;
     fclose(file);
+}
+
+static int compare_names(const void *a, const void *b)
+{
+    return strcmp(a, b);
+}
+
+int p4_nano_game_folders(char (*names)[P4_NANO_GAME_NAME], int max)
+{
+    char path[PATH_BYTES], cue[PATH_BYTES];
+    struct dirent *entry;
+    DIR *dir = opendir(SD_GAME_DIR);
+    int count = 0;
+
+    while (dir && count < max && (entry = readdir(dir)) != NULL)
+    {
+        size_t length = strlen(entry->d_name);
+        int n = snprintf(path, sizeof(path), SD_GAME_DIR "/%s", entry->d_name);
+
+        if (entry->d_type != DT_DIR || entry->d_name[0] == '.' || length >= P4_NANO_GAME_NAME
+                || n < 0 || (size_t)n >= sizeof(path))
+            continue;
+        cue[0] = '\0';
+        find_cue(path, true, cue, sizeof(cue));
+        if (cue[0])
+            memcpy(names[count++], entry->d_name, length + 1);
+    }
+    if (dir)
+        closedir(dir);
+    qsort(names, count, sizeof(*names), compare_names);
+    return count;
+}
+
+const char *p4_nano_game_path(void)
+{
+    return game_cue;
+}
+
+long p4_nano_state_size(unsigned slot)
+{
+    char path[PATH_BYTES + 1];
+    struct stat info;
+
+    if (slot > 9 || pcsx_board_state_path(game_cue, path, sizeof(path) - 1) != ESP_OK)
+        return -1;
+    /* Slots 1 to 9 add their digit to the slot 0 name. */
+    if (slot)
+        snprintf(path + strlen(path), 2, "%u", slot);
+    return stat(path, &info) == 0 ? (long)info.st_size : -1;
 }
 
 void p4_nano_info(void)
@@ -285,26 +515,25 @@ esp_err_t pcsx_board_init(void)
     result = p4_nano_lcd_init();
     if (result != ESP_OK)
         return result;
+    sd_retry = xSemaphoreCreateBinaryStatic(&sd_retry_buffer);
+    /* Without a card, pcsx_board_connect() waits for one. */
+    sd_start();
+    /* Before the console, which uses them; they read their settings only
+       from a mounted card. Without the speaker the game runs silent. */
+    p4_nano_audio_init();
+    p4_nano_menu_init();
 #if CONFIG_ESP_CONSOLE_UART
     p4_nano_console_start();
 #endif
-    result = sd_mount();
-    /* Retry timeouts; other failures may leave FAT registered. */
-    for (int attempt = 1; result == ESP_ERR_TIMEOUT && attempt < SD_MOUNT_ATTEMPTS; attempt++)
-    {
-        ESP_LOGW(TAG, "SD card mount timed out; trying again");
-        vTaskDelay(pdMS_TO_TICKS(100));
-        result = sd_mount();
-    }
-    if (result != ESP_OK)
-        ESP_LOGE(TAG, "SD card mount failed: %s", esp_err_to_name(result));
-    return result;
+    return ESP_OK;
 }
 
 esp_err_t pcsx_board_connect(char *game_path, size_t capacity)
 {
     if (!capacity)
         return ESP_ERR_INVALID_SIZE;
+    if (!p4_nano_sd_ready())
+        wait_for_card();
     char chosen[PATH_BYTES], path[PATH_BYTES];
     bool keep;
     game_path[0] = '\0';
@@ -405,6 +634,12 @@ void pcsx_board_drain_output(void)
 #else
     fflush(stdout);
 #endif
+}
+
+void pcsx_board_frame_end(void)
+{
+    p4_nano_audio_upkeep();
+    p4_nano_menu_upkeep();
 }
 
 /* The profiler already logs each report. */

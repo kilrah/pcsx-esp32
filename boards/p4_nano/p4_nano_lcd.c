@@ -8,11 +8,11 @@
 #include "p4_nano_crc.h"
 #include "p4_nano_frames.h"
 #include "p4_nano_lcd.h"
-#include "p4_nano_menu.h"
 #include "p4_nano_osd.h"
 #include "p4_nano_ppa.h"
 #include "pcsx_profile.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,6 +53,10 @@
 #define SOURCE_BYTES (640 * 512 * 2)
 /* LCD buffers not from a converted frame. */
 #define NO_FRAME UINT32_MAX
+/* The source index of menu pictures; frontend frames use -1. */
+#define MENU_SOURCE (-2)
+/* A game frame while the menu shows: dropped, so no producer waits for it */
+#define MENU_DROP ESP_ERR_NOT_ALLOWED
 #if CONFIG_PCSX_P4_OUTPUT_NO_DROP
 #define OUTPUT_DROPS false
 #else
@@ -143,6 +147,8 @@ static SemaphoreHandle_t sent;
 /* Given while no scale runs. */
 static SemaphoreHandle_t scale_idle;
 static TaskHandle_t task;
+/* While set, only menu pictures are scaled. */
+static atomic_bool menu_mode;
 
 /* The scale in flight; source is -1 for frames from the frontend task. */
 static struct
@@ -336,12 +342,6 @@ static void join_blends(int n)
 }
 #endif
 
-/* The menu line changed: the bars go out without waiting for a frame. */
-static void redraw_menu(void)
-{
-    xTaskNotifyGive(task);
-}
-
 /* Sends the newest ready buffer; the emulator never waits for the SPI.
    With the overlay, a frame sends only the rows between the bars, and the
    bars go out only after they change or failed to send. Blended bars go
@@ -525,8 +525,11 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
         size_t pitch, int source_index, uint32_t frame)
 {
     struct geometry geometry = {0};
-    bool frontend = source_index < 0;
+    bool frontend = source_index == -1, menu_picture = source_index == MENU_SOURCE;
     int index = -1;
+
+    if (atomic_load(&menu_mode) && !menu_picture)
+        return MENU_DROP;
 
     /* Scale the width in 1/16 steps, allowing cropped edges or side borders.
        Heights up to 240 lines stay 1:1. */
@@ -540,7 +543,7 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
     for (int i = 0; i < LCD_BUFFERS; i++)
         waiting |= state[i] == BUFFER_READY;
     /* Without drops, a frame waits for the panel to take the last one. */
-    if (frontend || OUTPUT_DROPS || !waiting)
+    if (frontend || menu_picture || OUTPUT_DROPS || !waiting)
         for (int i = 0; i < LCD_BUFFERS && index < 0; i++)
             if (state[i] == BUFFER_FREE)
                 index = i;
@@ -603,7 +606,7 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
         uint32_t submit_us = esp_timer_get_time() - submit_start;
         if (frontend)
             pcsx_profile_record(PCSX_PROFILE_SCALE_SUBMIT, submit_us);
-        else
+        else if (!menu_picture)
             pcsx_profile_output(PCSX_PROFILE_OUT_SUBMIT, submit_us);
     }
     if (result != ESP_OK)
@@ -629,7 +632,7 @@ esp_err_t p4_nano_lcd_present(const void *pixels, unsigned width, unsigned heigh
     if (result != ESP_OK)
     {
         xSemaphoreGive(scale_idle);
-        return result == ESP_ERR_NOT_FOUND ? ESP_OK : result;
+        return result == ESP_ERR_NOT_FOUND || result == MENU_DROP ? ESP_OK : result;
     }
 
     /* The core may reuse its own buffer at once, so wait for that scale. */
@@ -675,28 +678,33 @@ static bool start_ready(void)
 {
     if (xSemaphoreTake(scale_idle, 0) != pdTRUE)
         return false;
-    struct source_info info = {0};
-    portENTER_CRITICAL(&lock);
-    int index = p4_nano_frames_take(&frames);
-    if (index >= 0)
-        info = source_info[index];
-    portEXIT_CRITICAL(&lock);
-    esp_err_t result = index < 0 ? ESP_ERR_NOT_FOUND
-            : start_scale(sources[index], info.width, info.height, info.pitch, index,
-                    info.frame);
-    if (result == ESP_OK)
-        return true;
-    if (index >= 0)
+    esp_err_t result;
+    do
     {
+        struct source_info info = {0};
         portENTER_CRITICAL(&lock);
-        if (result == ESP_ERR_NOT_FOUND)
-            p4_nano_frames_untake(&frames, index);
-        else
-            p4_nano_frames_release(&frames, index);
+        int index = p4_nano_frames_take(&frames);
+        if (index >= 0)
+            info = source_info[index];
         portEXIT_CRITICAL(&lock);
-        if (result != ESP_ERR_NOT_FOUND)
-            xSemaphoreGive(frame_freed);
-    }
+        result = index < 0 ? ESP_ERR_NOT_FOUND
+                : start_scale(sources[index], info.width, info.height, info.pitch, index,
+                        info.frame);
+        if (result == ESP_OK)
+            return true;
+        if (index >= 0)
+        {
+            portENTER_CRITICAL(&lock);
+            if (result == ESP_ERR_NOT_FOUND)
+                p4_nano_frames_untake(&frames, index);
+            else
+                p4_nano_frames_release(&frames, index);
+            portEXIT_CRITICAL(&lock);
+            if (result != ESP_ERR_NOT_FOUND)
+                xSemaphoreGive(frame_freed);
+        }
+        /* While the menu shows, every waiting frame goes. */
+    } while (result == MENU_DROP);
     xSemaphoreGive(scale_idle);
     return false;
 }
@@ -728,23 +736,18 @@ void p4_nano_lcd_frame_submit(int index, unsigned width, unsigned height, size_t
     xTaskNotifyGive(output_task);
 }
 
-/* Copies the panel picture as sent into a new PSRAM buffer. */
-static esp_err_t capture_screen(uint8_t **pixels)
+/* Copies the panel picture as sent into pixels. */
+static esp_err_t capture_into(uint8_t *pixels)
 {
     if (!task)
         return ESP_ERR_INVALID_STATE;
     struct screenshot capture = {
-        .pixels = heap_caps_malloc(LCD_BYTES, MALLOC_CAP_SPIRAM),
+        .pixels = pixels,
         .done = xSemaphoreCreateBinary(),
     };
 
-    if (!capture.pixels || !capture.done)
-    {
-        free(capture.pixels);
-        if (capture.done)
-            vSemaphoreDelete(capture.done);
+    if (!capture.done)
         return ESP_ERR_NO_MEM;
-    }
     portENTER_CRITICAL(&lock);
     bool queued = capture_request == NULL;
     if (queued)
@@ -758,11 +761,51 @@ static esp_err_t capture_screen(uint8_t **pixels)
     else
         capture.result = ESP_ERR_INVALID_STATE;
     vSemaphoreDelete(capture.done);
-    if (capture.result == ESP_OK)
-        *pixels = capture.pixels;
-    else
-        free(capture.pixels);
     return capture.result;
+}
+
+/* Copies the panel picture as sent into a new PSRAM buffer. */
+static esp_err_t capture_screen(uint8_t **pixels)
+{
+    uint8_t *buffer = heap_caps_malloc(LCD_BYTES, MALLOC_CAP_SPIRAM);
+
+    if (!buffer)
+        return ESP_ERR_NO_MEM;
+    esp_err_t result = capture_into(buffer);
+    if (result == ESP_OK)
+        *pixels = buffer;
+    else
+        free(buffer);
+    return result;
+}
+
+esp_err_t p4_nano_lcd_menu_open(uint16_t *saved)
+{
+    atomic_store(&menu_mode, true);
+    /* The output task drops the converted frames that wait. */
+    if (output_task)
+        xTaskNotifyGive(output_task);
+    return capture_into((uint8_t *)saved);
+}
+
+esp_err_t p4_nano_lcd_menu_present(const uint16_t *picture)
+{
+    if (!task)
+        return ESP_ERR_INVALID_STATE;
+    acquire_scale();
+    esp_err_t result = start_scale(picture, LCD_WIDTH, LCD_HEIGHT, LCD_WIDTH * 2, MENU_SOURCE,
+            NO_FRAME);
+    if (result == ESP_OK)
+        /* The caller draws the next picture into the same buffer. */
+        acquire_scale();
+    xSemaphoreGive(scale_idle);
+    return result;
+}
+
+void p4_nano_lcd_menu_close(const uint16_t *saved)
+{
+    p4_nano_lcd_menu_present(saved);
+    atomic_store(&menu_mode, false);
 }
 
 esp_err_t p4_nano_lcd_screenshot(bool deflate)
@@ -963,7 +1006,6 @@ esp_err_t p4_nano_lcd_init(void)
     if (xTaskCreatePinnedToCore(lcd_task, "pcsx_lcd", 3072, NULL,
             tskIDLE_PRIORITY + 5, &task, LCD_TASK_CORE) != pdPASS)
         return ESP_ERR_NO_MEM;
-    p4_nano_menu_set_redraw(redraw_menu);
 #if CONFIG_PCSX_GPU_THREAD_VOUT
     /* Converted frames come from CPU1, which also renders. Their scales start
        on CPU1 when the PPA is idle, else in this task on CPU0. */

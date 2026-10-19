@@ -70,12 +70,20 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
       created or deleted inside the range are noted.
     - `GPU_WAIT`: frontend GPU waits by caller address, `lock` or `cond`.
       Resolve the address with `riscv32-esp-elf-addr2line -f -i`.
+    - `AUDIO`, with the P4 Nano speaker: sound queued and not yet played
+      after each frame (mean and minimum ms), shortages, I2S send queue overflows, the mean stretch
+      ratio, and stretched blocks with their mean and longest time and the
+      time per second (`wsola_ms_s`). Periodic reports print it too.
+    - The speaker task (`pcsx_audio`, CPU1, priority 6) preempts the GPU
+      thread and the LCD task. `BLIT_RUN` subtracts its run time like the
+      LCD task's; other times taken inside the GPU thread include it.
+      Compare such times without the speaker.
     - `OUTPUT`, for frames converted on the GPU thread: conversions with
       mean/max time, frames since the request at conversion, source buffer
       wait, border clears and color conversion inside it, the color
-      conversion without the idle and LCD tasks of CPU1 (`run`), dropped source
-      frames, PPA submissions, dropped panel frames, and frames since the
-      request when the panel transfer ends.
+      conversion without the idle, LCD and speaker tasks of CPU1 (`run`),
+      dropped source frames, PPA submissions, dropped panel frames, and
+      frames since the request when the panel transfer ends.
       Other tasks and interrupts remain in `run`.
       Ages count frontend frames finished after the one that made the
       request.
@@ -167,11 +175,34 @@ python3 tools/pc-profile.py board.log build-p4/pcsx_esp32.map
     can be over- or under-counted. `lost` PCs are not in any part, and PCs
     seen first keep their slots, so with many `lost` the function list is
     biased.
+- Call counts: also enable `CONFIG_PCSX_PROFILE_CALLS` (default off).
+  - The linker wraps memset, memcpy, esp_cache_msync, the slock and scond
+    functions, pthread mutexes, xQueueSemaphoreTake, xQueueGenericSend,
+    __udivdi3 and vTaskDelay. Each call in a PC sample range is counted by
+    core and return address.
+  - To add a function, add a line to `WRAPPED` in
+    `components/pcsx_platform/pcsx_profile_calls.c` and its name to the wrap
+    list in `components/pcsx_platform/CMakeLists.txt`.
+  - Only the last range keeps its counts. It logs `CALLS cpuN mhz=M
+    entries=E lost=L moved=V` per core, then `CALL cpuN FUNCTION RA n=CALLS
+    cyc=CYCLES bytes=BYTES` per call site.
+  - `cyc` is elapsed cycles from call to return, including waits,
+    preemption and nested wrapped calls, so nested entries overlap. It wraps
+    for a call longer than 2^32 cycles (10.7 s at 400 MHz).
+  - `bytes` is the size for memset, memcpy and esp_cache_msync.
+  - A call counts only if it starts and returns in the same range and on
+    the same core (the cores at entry and return are compared). `moved`
+    calls returned on the other core; `lost` calls found no free entry
+    within 32 probes.
+  - `RA - 2` is inside the call instruction;
+    `riscv32-esp-elf-addr2line -f -e build-p4/pcsx_esp32.elf` names it.
+  - The wrappers add time to every call, so use counts and relative times,
+    not frame times.
 - The P4 Nano console uses UART0 and a 4 KiB TX buffer. Messages shorter than
   512 bytes use one driver call; the writer sleeps until the message fits.
   Longer messages and configurations with a secondary console use VFS.
 - `STAT` shows `report=` as the mean and maximum microseconds per report.
-- The frontend yields one tick at the first frame end after 100 ms, so the
+- The frontend yields one tick at the first frame end after 1 s, so the
   idle tasks run for the task watchdog. `wait` is that time; other frames record 0.
 - For instruction traces, pass `--trace profiles/trace.json --elf
   build-espemu/pcsx_esp32.elf` to `tools/run-espemu.sh`.

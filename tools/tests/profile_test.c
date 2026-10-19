@@ -213,15 +213,27 @@ static void check_ranges(const char *text, unsigned count)
 
 static bool stop_outputs;
 static unsigned output_writers;
+/* The main thread's round, and the last round each writer recorded for */
+static unsigned output_round, served_rounds[2];
 
+/* At most one event per round, racing with the range edges. */
 static void *record_outputs(void *arg)
 {
+    unsigned *served_round = arg, served = 0;
+
     pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT, 7);
     __atomic_fetch_add(&output_writers, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&stop_outputs, __ATOMIC_RELAXED))
     {
+        unsigned round = __atomic_load_n(&output_round, __ATOMIC_ACQUIRE);
+        if (round == served)
+        {
+            sched_yield();
+            continue;
+        }
+        served = round;
         pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT, 7);
-        sched_yield();
+        __atomic_store_n(served_round, round, __ATOMIC_RELEASE);
     }
     return NULL;
 }
@@ -247,15 +259,26 @@ static void check_output_snapshots(void)
     assert(saved[PCSX_PROFILE_OUT_CONVERT].total == 0);
     assert(saved[PCSX_PROFILE_OUT_CONVERT].max == 0);
 
-    /* Concurrent events must stay whole at both range edges. */
+    /* Concurrent events must stay whole at both range edges. Every 20th
+       range starts its round only after it begins and ends only after both
+       writers recorded for it, so those events fall inside. */
     for (unsigned i = 0; i < 2; i++)
-        assert(!pthread_create(&writers[i], NULL, record_outputs, NULL));
+        assert(!pthread_create(&writers[i], NULL, record_outputs, &served_rounds[i]));
     while (__atomic_load_n(&output_writers, __ATOMIC_ACQUIRE) != 2)
         sched_yield();
-    for (unsigned i = 0; i < 10000; i++)
+    for (unsigned i = 0; i < 2000; i++)
     {
+        bool inside = !(i % 20);
+
+        if (!inside)
+            __atomic_store_n(&output_round, i + 1, __ATOMIC_RELEASE);
         sample_outputs(saved);
+        if (inside)
+            __atomic_store_n(&output_round, i + 1, __ATOMIC_RELEASE);
         sched_yield();
+        while (inside && (__atomic_load_n(&served_rounds[0], __ATOMIC_ACQUIRE) != i + 1
+                || __atomic_load_n(&served_rounds[1], __ATOMIC_ACQUIRE) != i + 1))
+            sched_yield();
         end_outputs(saved);
         struct output_stat s = saved[PCSX_PROFILE_OUT_CONVERT];
         assert(s.total == s.count * 7);
@@ -265,7 +288,7 @@ static void check_output_snapshots(void)
     __atomic_store_n(&stop_outputs, true, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < 2; i++)
         assert(!pthread_join(writers[i], NULL));
-    assert(observed > 0);
+    assert(observed >= 200);
 }
 
 int main(void)

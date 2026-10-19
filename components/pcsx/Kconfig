@@ -82,6 +82,22 @@ config PCSX_SPU_MIX_LONG_CHECK
         Debug: the boot check compares the vector mixing with the C mixing
         on about 10^6 samples instead of about 5000.
 
+config PCSX_UNAI_PIE_LONG_CHECK
+    bool "Long check of the vector polygon spans"
+    default n
+    depends on IDF_TARGET_ESP32P4
+    help
+        Debug: the check of the vector 4 bpp Gouraud spans compares 100000
+        random spans with the C loop instead of 64.
+
+config PCSX_UNAI_PIE_OFF
+    bool "Keep the vector polygon spans off"
+    default n
+    depends on IDF_TARGET_ESP32P4
+    help
+        Debug: the check runs and the C loop draws all spans, with the same
+        code as with the vector pass on.
+
 config PCSX_RV32REC_CODE_KB
     int "RV32 recompiler code cache size (KiB)"
     default 12288

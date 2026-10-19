@@ -1,0 +1,33 @@
+/* Copyright (C) 2026 Midworld Kim
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#ifndef PCSX_FRAMESKIP_H
+#define PCSX_FRAMESKIP_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* The core's frameskip options from the board's choice: 0 off, -1 auto
+   (skip while the speaker queue, less its stretch, is below the threshold),
+   1-9 frames skipped after each drawn one. Measured ranges run without it. */
+struct pcsx_frameskip
+{
+    char text[12];
+    /* What the core last read */
+    uint32_t changes;
+    bool quiet;
+};
+
+/* The value of a frameskip option, or NULL for other keys and for the
+   interval outside fixed frameskip. */
+const char *pcsx_frameskip_option(struct pcsx_frameskip *state, const char *key, int frames,
+        unsigned threshold, uint32_t changes, bool quiet);
+/* True when the choice or the measured-range state changed since the core
+   last read the options. */
+bool pcsx_frameskip_update(const struct pcsx_frameskip *state, uint32_t changes, bool quiet);
+/* Queue level for Auto: reduced by 5% of its original value for each 1%
+   of stretch, then clamped to 0..100. Stretch below 1 does not raise it. */
+unsigned pcsx_frameskip_occupancy(float fill, float stretch);
+
+#endif

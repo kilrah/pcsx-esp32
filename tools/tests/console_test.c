@@ -91,6 +91,13 @@ bool pcsx_profile_measure(uint32_t warmup, uint32_t frames)
     measure_args[1] = frames;
     return true;
 }
+/* Frameskip as the menu keeps it */
+static int frameskip_frames;
+int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
+{
+    *threshold = 50;
+    return frameskip_frames;
+}
 static unsigned infos;
 void p4_nano_info(void)
 {
@@ -100,6 +107,18 @@ void p4_nano_game(const char *folder)
 {
     games++;
     snprintf(game_arg, sizeof(game_arg), "%s", folder ? folder : "(null)");
+}
+/* The SD card; tests clear it to check the commands that need it. */
+static bool sd_ready = true;
+static char sd_args[64];
+bool p4_nano_sd_ready(void)
+{
+    return sd_ready;
+}
+void p4_nano_sd_command(const char *args)
+{
+    size_t used = strlen(sd_args);
+    snprintf(sd_args + used, sizeof(sd_args) - used, "[%s]", args);
 }
 static unsigned state_requests, state_slot;
 static bool state_load, state_busy;
@@ -185,16 +204,56 @@ void p4_nano_menu_close(void)
     menu_closes++;
     menu_open = false;
 }
-bool p4_nano_menu_pending(void)
+bool p4_nano_menu_active(void)
 {
-    return false;
+    return menu_open;
 }
-void p4_nano_menu_poll(void)
+void p4_nano_menu_tick(void)
 {
 }
 void p4_nano_menu_status(void)
 {
     menu_statuses++;
+}
+/* The speaker volume, as the audio driver keeps it */
+static bool speaker = true;
+static int volume_db = -6;
+static unsigned volume_calls;
+bool p4_nano_audio_volume(int steps, int *db)
+{
+    volume_calls++;
+    if (!speaker)
+        return false;
+    volume_db += 3 * steps;
+    volume_db = volume_db > 0 ? 0 : volume_db < -60 ? -60 : volume_db;
+    *db = volume_db;
+    return true;
+}
+static bool audio_on = true;
+static int audio_mode = 2;
+static const char *const audio_modes[] = {"off", "rate", "wsola"};
+bool p4_nano_audio_set(int on, int stretch)
+{
+    if (!speaker)
+        return false;
+    audio_on = on >= 0 ? on : audio_on;
+    audio_mode = stretch >= 0 ? stretch : audio_mode;
+    return true;
+}
+bool p4_nano_audio_state(bool *on, const char **stretch)
+{
+    if (!speaker)
+        return false;
+    *on = audio_on;
+    *stretch = audio_modes[audio_mode];
+    return true;
+}
+int p4_nano_audio_stretch(const char *name)
+{
+    for (int i = 0; i < 3; i++)
+        if (!strcmp(name, audio_modes[i]))
+            return i;
+    return -1;
 }
 
 static void reset(void)
@@ -298,7 +357,8 @@ static void test_serial(void)
     assert(reset_requests == 1 && state_requests == requests + 2);
 
     receive(9, 0, PCSX_SERIAL_COMMAND_STATUS);
-    assert(statuses == status0 + 2 && !strcmp(logs, "I SERIAL seq=9 command=status slot=0 result=done\n"));
+    assert(statuses == status0 + 2 && !strcmp(logs,
+            "I Volume: -6 dB\nI SERIAL seq=9 command=status slot=0 result=done\n"));
     receive(10, 0, PCSX_SERIAL_COMMAND_RESUME);
     assert(running == 1 && !strcmp(logs, "I SERIAL seq=10 command=resume slot=0 result=done\n"));
     receive(11, 0, PCSX_SERIAL_COMMAND_STOP);
@@ -342,6 +402,48 @@ static void test_serial(void)
     assert(!strcmp(logs, "I SERIAL seq=4294967295 command=200 slot=1 result=unsupported\n"));
     assert(events == PCSX_PROFILE_COMMAND);
 
+    /* Volume by 3 dB from the console and the serial input */
+    receive_text("volume\n");
+    assert(!strcmp(logs, "I Volume: -6 dB\n") && events == PCSX_PROFILE_COMMAND);
+    receive_text("volume +\nvolume -\nvolume -\n");
+    assert(!strcmp(logs, "I Volume: -3 dB\nI Volume: -6 dB\nI Volume: -9 dB\n"));
+    unsigned calls = volume_calls;
+    receive_text("volume+\nvolumes\nvolume  +\n");
+    assert(volume_calls == calls && !logs[0]);
+    receive(30, 0, PCSX_SERIAL_COMMAND_VOLUME_UP);
+    assert(!strcmp(logs, "I Volume: -6 dB\nI SERIAL seq=30 command=volume_up slot=0 result=done\n"));
+    receive(31, 0, PCSX_SERIAL_COMMAND_VOLUME_DOWN);
+    assert(!strcmp(logs, "I Volume: -9 dB\nI SERIAL seq=31 command=volume_down slot=0 result=done\n"));
+    assert(events == PCSX_PROFILE_COMMAND);
+    speaker = false;
+    receive(32, 0, PCSX_SERIAL_COMMAND_VOLUME_UP);
+    assert(!strcmp(logs, "W Volume: no speaker\n"
+            "I SERIAL seq=32 command=volume_up slot=0 result=unsupported\n"));
+    receive_text("volume\n");
+    assert(!strcmp(logs, "W Volume: no speaker\n"));
+    receive_text("audio\n");
+    assert(!strcmp(logs, "W Audio: no speaker\n"));
+    /* Status adds the volume, or that there is no speaker. */
+    receive(33, 0, PCSX_SERIAL_COMMAND_STATUS);
+    assert(!strcmp(logs, "I Volume: no speaker\nI SERIAL seq=33 command=status slot=0 "
+            "result=done\n"));
+    speaker = true;
+
+    /* Speaker on or off and the stretch */
+    receive_text("audio\n");
+    assert(!strcmp(logs, "I Audio: on, stretch wsola\n"));
+    receive_text("audio off\naudio stretch rate\n");
+    assert(!strcmp(logs, "I Audio: off, stretch wsola\nI Audio: off, stretch rate\n"));
+    receive_text("audio on\naudio stretch off\n");
+    assert(!strcmp(logs, "I Audio: on, stretch rate\nI Audio: on, stretch off\n"));
+    assert(audio_on && audio_mode == 0);
+    receive_text("audio stretch\naudio stretch fast\naudio x\n");
+    assert(!strcmp(logs, "W Use audio [on|off|stretch wsola|rate|off]\n"
+            "W Use audio [on|off|stretch wsola|rate|off]\n"
+            "W Use audio [on|off|stretch wsola|rate|off]\n") && audio_mode == 0);
+    receive_text("audios\n");
+    assert(!logs[0]);
+
     /* A header with an unsupported field is reported once. */
     uint8_t message[PCSX_SERIAL_MESSAGE_SIZE];
     pcsx_serial_write_input(message, 15, 0, 0, 0);
@@ -349,6 +451,47 @@ static void test_serial(void)
     log_size = 0;
     console_receive(message, sizeof(message));
     assert(!strcmp(logs, "W SERIAL rejected reason=version\n"));
+}
+
+/* Without the SD card, file, game and state commands, serial save and load,
+   and HOME are refused; sd, status and the other commands still run. */
+static void test_card(void)
+{
+    unsigned files = file_commands, game_count = games, requests = state_requests;
+    unsigned status0 = statuses;
+    bool open = menu_open;
+
+    pcsx_serial_parser_init(&parser);
+    sd_ready = false;
+    state_busy = false;
+    receive_text("file ls\ngame\ngame GT2\nload 3\nsave\n");
+    assert(!strcmp(logs, "W SD card unavailable\nW SD card unavailable\n"
+            "W SD card unavailable\nW SD card unavailable\nW SD card unavailable\n"));
+    assert(file_commands == files && games == game_count && state_requests == requests);
+    receive_text("save 10\n");
+    assert(!strcmp(logs, "W Use save [0-9] or load [0-9]\n"));
+    receive(40, 0, PCSX_SERIAL_COMMAND_LOAD_STATE | 2 << 8);
+    assert(!strcmp(logs, "I SERIAL seq=40 command=load slot=2 result=busy\n"));
+    receive(41, 0, PCSX_SERIAL_COMMAND_SAVE_STATE);
+    assert(!strcmp(logs, "I SERIAL seq=41 command=save slot=0 result=busy\n"));
+    receive(42, 0, PCSX_SERIAL_COMMAND_HOME);
+    assert(!strcmp(logs, "I SERIAL seq=42 command=home slot=0 result=busy\n"));
+    assert(state_requests == requests && menu_open == open);
+    receive(43, 0, PCSX_SERIAL_COMMAND_STATUS);
+    receive_text("status\n");
+    assert(statuses == status0 + 2);
+
+    /* sd and sd ARGS go to the board; other words do not. */
+    sd_args[0] = '\0';
+    receive_text("sd\nsd retry\nsdx\nsd  x\n");
+    assert(!strcmp(sd_args, "[][retry][ x]") && !logs[0]);
+
+    sd_ready = true;
+    receive_text("file ls\ngame GT2\nload 3\n");
+    assert(file_commands == files + 1 && games == game_count + 1);
+    assert(state_requests == requests + 1 && state_load && state_slot == 3 && !logs[0]);
+    receive(44, 0, PCSX_SERIAL_COMMAND_HOME);
+    assert(menu_open != open);
 }
 
 int main(void)
@@ -456,6 +599,13 @@ int main(void)
     assert(measures == 1 && running == -1 && mock_warnings == 3);
     command_line("measure 4294967295 1");
     assert(mock_warnings == 4);
+    /* A range runs without frameskip, and says so. */
+    measure_busy = false;
+    frameskip_frames = 2;
+    log_size = 0;
+    command_line("measure 1 2");
+    assert(measures == 2 && strstr(logs, "I Frameskip is off for the range\n"));
+    frameskip_frames = 0;
 
     /* game, game FOLDER (with spaces) and game -. */
     command_line("game");
@@ -481,6 +631,7 @@ int main(void)
     command_line("load 2");
     assert(state_load && state_slot == 2);
     test_serial();
+    test_card();
     puts("console OK");
     return 0;
 }

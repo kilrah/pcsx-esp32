@@ -17,7 +17,7 @@
 
 #define STATE_BYTES 0x440000
 static uint8_t core[STATE_BYTES];
-static unsigned saves, loads, allocations, live, yields;
+static unsigned saves, loads, allocations, live, peak, yields;
 static unsigned fail_alloc, fail_save, fail_load, fail_rename, rename_calls;
 static bool fail_write, fail_sync;
 
@@ -28,8 +28,8 @@ void *heap_caps_malloc(size_t size, unsigned caps)
     if (fail_alloc == allocations)
         return NULL;
     void *p = malloc(size);
-    if (p)
-        live++;
+    if (p && ++live > peak)
+        peak = live;
     return p;
 }
 
@@ -68,12 +68,14 @@ bool retro_serialize(void *data, size_t size)
     return true;
 }
 
+/* A rejected state leaves the guest state unchanged. */
 bool retro_unserialize(const void *data, size_t size)
 {
     assert(size == sizeof(core));
-    loads++;
+    if (fail_load == ++loads)
+        return false;
     memcpy(core, data, size);
-    return fail_load != loads;
+    return true;
 }
 
 static size_t test_write(const void *p, size_t size, size_t count, FILE *f)
@@ -127,13 +129,17 @@ static int test_mkdir(const char *path, mode_t mode)
 #undef mkdir
 #include "board_path.h"
 
+/* A load takes one buffer and does not serialize the running state. */
 static void load_fill(unsigned slot, uint8_t fill)
 {
+    unsigned before = allocations, saved = saves;
+
     memset(core, 0xab, sizeof(core));
+    peak = 0;
     assert(pcsx_state_load(slot) == ESP_OK);
     for (unsigned i = 0; i < sizeof(core); i++)
         assert(core[i] == fill);
-    assert(!live);
+    assert(!live && peak == 1 && allocations == before + 1 && saves == saved);
 }
 
 int main(int argc, char **argv)
@@ -209,19 +215,19 @@ int main(int argc, char **argv)
 
     fail_alloc = allocations + 1;
     assert(pcsx_state_save(0) == ESP_ERR_NO_MEM && !live);
-    fail_alloc = allocations + 2;
+    fail_alloc = allocations + 1;
     assert(pcsx_state_load(0) == ESP_ERR_NO_MEM && loads == before && !live);
     fail_alloc = 0;
     fail_save = saves + 1;
     assert(pcsx_state_save(0) == ESP_FAIL && !live);
-    fail_save = saves + 1;
-    assert(pcsx_state_load(0) == ESP_FAIL && loads == before && !live);
     fail_save = 0;
+    /* The core rejects the state: the running game stays as it was. */
     memset(core, 0x9a, sizeof(core));
     fail_load = loads + 1;
-    assert(pcsx_state_load(0) == ESP_FAIL && loads == before + 2 && !live);
+    assert(pcsx_state_load(0) == ESP_FAIL && loads == before + 1 && !live);
     for (unsigned i = 0; i < sizeof(core); i++)
         assert(core[i] == 0x9a);
+    load_fill(0, 0x78);
     assert(yields > 100);
     puts("state files OK");
     return 0;

@@ -55,6 +55,16 @@ config PCSX_PROFILE_PC_CPU1
     help
         The interrupt that samples CPU1 runs on CPU0.
 
+config PCSX_PROFILE_CALLS
+    bool "Count calls by call site in PC sample ranges"
+    default n
+    depends on PCSX_PROFILE_PC
+    help
+        For diagnosis. Wraps the functions in WRAPPED of
+        components/pcsx_platform/pcsx_profile_calls.c and counts calls,
+        cycles and bytes per core and return address. The wrappers add time
+        to every call. Uses 8 KiB of DRAM and about 1.5 KiB of IRAM.
+
 config PCSX_VIDEO_RGB565
     bool
     help
@@ -66,6 +76,15 @@ config PCSX_VIDEO_OUTPUT
     help
         Disable to measure execution without video copy and output.
         Software rendering and video callbacks still run.
+
+config PCSX_FRAME_PACING
+    bool "Pace frames to the game's rate"
+    default y if PCSX_P4_AUDIO
+    help
+        Frames start at the game's frame rate. With a speaker, the rate
+        moves by up to 0.5% to keep the sound queue near its target, and
+        late frames run back to back for up to 12 frames. Without it,
+        frames run as fast as they can.
 
 config PCSX_CORE_CHECK_ONLY
     bool "Run the core startup check without a host connection"

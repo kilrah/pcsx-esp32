@@ -2,28 +2,32 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+/* boards/p4_nano/p4_nano_menu.c with fakes for the run state, the request
+   queue, the speaker, the card, the settings file and the LCD: pages, rows,
+   the cursor and its repeat, values, actions and their results, the
+   frameskip and its storage, Select+Start, and what the picture shows. */
+
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "p4_nano_board.h"
+#include "p4_nano_lcd.h"
 #include "pcsx_control.h"
 #include "pcsx_profile.h"
 
 static bool running = true, quiet, state_busy, last_load, last_keep;
-static unsigned stops, resumes, state_requests, resets, last_slot, redraws;
-static char last_log[128];
-/* Tickets given out, and the finished requests with their results. */
-static uint32_t tickets, previous;
+static unsigned stops, resumes, state_requests, resets, last_slot;
+static char last_log[160];
+static uint32_t tickets;
 static struct
 {
     uint32_t ticket;
     esp_err_t result;
 } done[16];
 static unsigned done_count;
-/* The frontend finishes the previous request and frees the queue inside the
-   next request call. */
-static bool finish_previous_on_queue;
 
 static void complete(uint32_t ticket, esp_err_t result)
 {
@@ -48,12 +52,6 @@ bool pcsx_control_running(void)
 
 uint32_t pcsx_control_request_state(bool load, unsigned slot, bool keep)
 {
-    if (finish_previous_on_queue)
-    {
-        finish_previous_on_queue = false;
-        complete(previous, ESP_OK);
-        state_busy = false;
-    }
     if (state_busy)
         return 0;
     state_requests++;
@@ -87,6 +85,36 @@ bool pcsx_profile_quiet(void)
     return quiet;
 }
 
+static unsigned disturbs;
+void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
+{
+    assert(event == PCSX_PROFILE_COMMAND);
+    disturbs++;
+}
+
+/* The settings file: frameskip and frameskip_threshold */
+static char setting_frameskip[16], setting_threshold[16];
+static unsigned setting_writes;
+bool p4_nano_setting_get(const char *key, char *value, size_t size)
+{
+    const char *text = !strcmp(key, "frameskip") ? setting_frameskip
+            : !strcmp(key, "frameskip_threshold") ? setting_threshold : "";
+    if (!text[0] || strlen(text) >= size)
+        return false;
+    strcpy(value, text);
+    return true;
+}
+
+bool p4_nano_setting_set(const char *key, const char *value)
+{
+    char *text = !strcmp(key, "frameskip") ? setting_frameskip
+            : !strcmp(key, "frameskip_threshold") ? setting_threshold : NULL;
+    assert(text && strlen(value) < sizeof(setting_frameskip));
+    strcpy(text, value);
+    setting_writes++;
+    return true;
+}
+
 void mock_log(const char *format, ...)
 {
     va_list args;
@@ -96,190 +124,660 @@ void mock_log(const char *format, ...)
     va_end(args);
 }
 
+static int64_t now_us = 1000000;
+int64_t esp_timer_get_time(void)
+{
+    return now_us;
+}
+
+static bool no_memory;
+void *heap_caps_malloc(size_t size, unsigned caps)
+{
+    return no_memory ? NULL : malloc(size);
+}
+
+void heap_caps_free(void *p)
+{
+    free(p);
+}
+
+/* The speaker, and whether it plays ("audio on") */
+static bool speaker_on = true, speaker_plays = true;
+static int volume = -6;
+bool p4_nano_audio_state(bool *on, const char **stretch)
+{
+    if (!speaker_on)
+        return false;
+    *on = speaker_plays;
+    *stretch = "wsola";
+    return true;
+}
+bool p4_nano_audio_volume(int steps, int *db)
+{
+    if (!speaker_on)
+        return false;
+    volume += 3 * steps;
+    volume = volume > 0 ? 0 : volume < -60 ? -60 : volume;
+    *db = volume;
+    return true;
+}
+
+/* The card: game folders, this boot's game and the state files */
+static const char *folders[] = {
+    "Gran Turismo 2 - Arcade Mode [NTSC-U] [SCUS-94455]", "Mr. Driller (USA)", "T3",
+    "Ape Escape", "Bust A Move 4", "Crash", "Driver", "Final Fantasy VII", "Gex", "Hogs",
+};
+static int folder_count = 3;
+static unsigned folder_reads;
+static bool card_ready = true;
+
+bool p4_nano_sd_ready(void)
+{
+    return card_ready;
+}
+static const char *game_path = "/sdcard/roms/Mr. Driller (USA)/Mr. Driller (USA).cue";
+static long sizes[10] = {-1, 2167850, -1, -1, -1, -1, -1, -1, -1, 300};
+static char started[200];
+
+int p4_nano_game_folders(char (*names)[P4_NANO_GAME_NAME], int max)
+{
+    int count = folder_count < max ? folder_count : max;
+
+    folder_reads++;
+
+    for (int i = 0; i < count; i++)
+        snprintf(names[i], P4_NANO_GAME_NAME, "%s", folders[i]);
+    return count;
+}
+
+const char *p4_nano_game_path(void)
+{
+    return game_path;
+}
+
+long p4_nano_state_size(unsigned slot)
+{
+    assert(slot < 10);
+    return sizes[slot];
+}
+
+void p4_nano_game(const char *folder)
+{
+    snprintf(started, sizeof(started), "%s", folder);
+}
+
+/* The LCD: what the panel shows and the menu mode */
+#define PICTURE_PIXELS (320 * 240)
+static uint16_t shown[PICTURE_PIXELS];
+static bool menu_mode, capture_fails;
+static unsigned presents, opens, closes;
+static const uint16_t *closed_with;
+/* The game picture under the menu */
+#define GAME_COLOR 0x8410
+
+esp_err_t p4_nano_lcd_menu_open(uint16_t *saved)
+{
+    assert(!menu_mode);
+    menu_mode = true;
+    opens++;
+    if (capture_fails)
+        return -1;
+    for (int i = 0; i < PICTURE_PIXELS; i++)
+        saved[i] = GAME_COLOR;
+    return ESP_OK;
+}
+
+esp_err_t p4_nano_lcd_menu_present(const uint16_t *picture)
+{
+    assert(menu_mode);
+    memcpy(shown, picture, sizeof(shown));
+    presents++;
+    return ESP_OK;
+}
+
+void p4_nano_lcd_menu_close(const uint16_t *saved)
+{
+    assert(menu_mode);
+    menu_mode = false;
+    closes++;
+    closed_with = saved;
+}
+
 #include "p4_nano_menu.c"
 
-static void redraw_count(void)
+static uint16_t pixel(int x, int y)
 {
-    redraws++;
+    return shown[y * 320 + x];
 }
 
-/* The menu line as text; the selected text, if any, goes to selected. */
-static const char *line(char *selected)
+/* Whether any pixel of a text line holds the color */
+static bool line_has(int y, int x0, int x1, uint16_t color)
 {
-    static char text[P4_NANO_MENU_CHARS + 1];
-    enum p4_nano_menu_style style[P4_NANO_MENU_CHARS];
-    int length = p4_nano_menu_line(text, style), n = 0;
-
-    text[length] = '\0';
-    for (int i = 0; selected && i < length; i++)
-        if (style[i] == P4_NANO_MENU_SELECTED || style[i] == P4_NANO_MENU_FAILED)
-            selected[n++] = text[i];
-    if (selected)
-        selected[n] = '\0';
-    return text;
+    for (int row = y; row < y + P4_NANO_FONT_HEIGHT; row++)
+        for (int x = x0; x < x1; x++)
+            if (pixel(x, row) == color)
+                return true;
+    return false;
 }
 
-/* Press and release; the release goes to the game once the press closed
-   the menu. */
+/* Whether the text was drawn at x, y in the color, as p4_nano_ui_text draws it */
+static bool text_at(int x, int y, const char *text, uint16_t color)
+{
+    static uint16_t expect[PICTURE_PIXELS];
+
+    memcpy(expect, shown, sizeof(expect));
+    p4_nano_ui_text(expect, x, y, text, 40, color);
+    return !memcmp(expect, shown, sizeof(expect));
+}
+
+/* A press and its release, as two messages */
 static void press(uint16_t buttons)
 {
     assert(p4_nano_menu_input(buttons));
     p4_nano_menu_input(0);
 }
 
-static void select_item(const char *name)
+static enum item item(void)
 {
-    char selected[P4_NANO_MENU_CHARS + 1];
-
-    for (int i = 0; i < ITEMS; i++)
-    {
-        line(selected);
-        if (strstr(selected, name))
-            return;
-        press(PCSX_SERIAL_RIGHT);
-    }
-    assert(!"item not found");
+    assert(menu.page != PAGE_GAMES);
+    return menu.items[menu.cursor];
 }
 
-int main(void)
+static void go_to(enum item wanted)
 {
-    char selected[P4_NANO_MENU_CHARS + 1];
+    for (int i = 0; i < menu.rows && item() != wanted; i++)
+        press(PCSX_SERIAL_DOWN);
+    assert(item() == wanted);
+}
 
-    p4_nano_menu_set_redraw(redraw_count);
+static void open(void)
+{
+    running = true;
+    assert(p4_nano_menu_toggle(0) && menu.open && !running && menu_mode);
+}
 
-    /* Closed: no line, buttons stay with the game. */
-    assert(!p4_nano_menu_input(PCSX_SERIAL_START) && !*line(NULL));
+static void test_open_and_rows(void)
+{
+    unsigned stops0 = stops;
+
+    open();
+    assert(stops == stops0 + 1 && presents == 1 && opens == 1);
+    /* Main page rows, in order */
+    static const enum item main_rows[] = {ITEM_RESUME, ITEM_SLOT, ITEM_SAVE, ITEM_LOAD,
+        ITEM_RESET, ITEM_GAME_LIST, ITEM_SETTINGS};
+    assert(menu.rows == 7 && !memcmp(menu.items, main_rows, sizeof(main_rows)));
+    assert(!strcmp(menu.name, "Mr. Driller (USA)") && menu.game_count == 3);
+    assert(menu.game_current == 1);
+    /* The title, the game name, the help line and the slot box */
+    assert(text_at(MENU_TEXT_X, MENU_TITLE_Y, MENU_TITLE, P4_NANO_UI_COLOR_TITLE));
+    assert(text_at(MENU_TEXT_X, MENU_TITLE_Y + 16, "Mr. Driller (USA)", P4_NANO_UI_COLOR_DIM));
+    assert(text_at(MENU_TEXT_X, MENU_FOOTER_Y, "A: OK  B: Back  Left/Right: Change",
+            P4_NANO_UI_COLOR_DIM));
+    assert(text_at(MENU_TEXT_X, MENU_LIST_Y, "Resume", P4_NANO_UI_COLOR_TEXT));
+    assert(text_at(MENU_LIST_RIGHT - 5 * 7, MENU_LIST_Y + 16, "< 0 >", P4_NANO_UI_COLOR_TEXT));
+    assert(text_at(MENU_LIST_RIGHT - 7, MENU_LIST_Y + 5 * 16, ">", P4_NANO_UI_COLOR_TEXT));
+    assert(text_at(MENU_BOX_X, MENU_LIST_Y - 2 + MENU_BOX_H + 4, "Slot 0", P4_NANO_UI_COLOR_DIM));
+    assert(line_has(MENU_LIST_Y - 2 + (MENU_BOX_H - 13) / 2, MENU_BOX_X, MENU_BOX_X + 120,
+            P4_NANO_UI_COLOR_DIM));
+    /* Backdrop: the game dimmed, then the panel; the cursor row tinted */
+    uint16_t backdrop = (GAME_COLOR >> 1) & 0x7bef;
+    uint16_t panel = p4_nano_ui_blend(backdrop, P4_NANO_UI_COLOR_PANEL);
+    assert(pixel(5, 5) == backdrop && pixel(P4_NANO_UI_PANEL_X, 100) == P4_NANO_UI_COLOR_BORDER);
+    assert(pixel(26, MENU_LIST_Y - 2) == p4_nano_ui_blend(panel, P4_NANO_UI_COLOR_CURSOR));
+    assert(pixel(26, MENU_LIST_Y + 14) == panel);
+    assert(pixel(MENU_LIST_RIGHT + 3, MENU_LIST_Y) == p4_nano_ui_blend(panel,
+            P4_NANO_UI_COLOR_CURSOR));
+    assert(pixel(MENU_LIST_RIGHT + 4, MENU_LIST_Y) == panel);
+    p4_nano_menu_status();
+    assert(!strcmp(last_log, "Menu open, page=Main item=Resume slot=0"));
+    /* Home closes and restores the run state from before. */
+    assert(p4_nano_menu_toggle(0) && !menu.open && running && closes == 1);
+    assert(closed_with == menu.saved);
     last_log[0] = '\0';
     p4_nano_menu_status();
     assert(!last_log[0]);
 
-    /* Not inside a measured range. */
-    quiet = true;
-    assert(!p4_nano_menu_toggle(0) && !stops && !redraws);
-    quiet = false;
-
-    /* Opening stops the game; buttons held then are not presses. */
-    assert(p4_nano_menu_toggle(PCSX_SERIAL_RIGHT) && !running && redraws == 1);
-    assert(!strcmp(line(selected), "MENU [Resume]  Slot 0   Save   Load   Reset  "));
-    assert(!strcmp(selected, "[Resume] "));
-    assert(p4_nano_menu_input(PCSX_SERIAL_RIGHT) && redraws == 1);
-    p4_nano_menu_status();
-    assert(!strcmp(last_log, "Menu open, item=Resume slot=0"));
-
-    /* LEFT and RIGHT wrap; holding does not repeat; UP and DOWN wrap the slot. */
-    assert(p4_nano_menu_input(PCSX_SERIAL_RIGHT | PCSX_SERIAL_UP));
-    line(selected);
-    assert(!strcmp(selected, "[Resume] ") && strstr(line(NULL), "Slot 1"));
-    press(PCSX_SERIAL_LEFT);
-    assert(!strcmp(line(selected), "MENU  Resume   Slot 1   Save   Load  [Reset] "));
-    press(PCSX_SERIAL_RIGHT);
-    press(PCSX_SERIAL_DOWN);
-    press(PCSX_SERIAL_DOWN);
-    assert(strstr(line(selected), "Slot 9") && !strcmp(selected, "[Resume] "));
-    press(PCSX_SERIAL_UP);
-    press(PCSX_SERIAL_UP);
-    press(PCSX_SERIAL_UP);
-    p4_nano_menu_status();
-    assert(!strcmp(last_log, "Menu open, item=Resume slot=2"));
-
-    /* Slot: confirm also steps the slot. */
-    select_item("Slot");
+    /* Without games there is no Game List. */
+    speaker_on = false;
+    folder_count = 0;
+    open();
+    assert(menu.rows == 6 && menu.items[4] == ITEM_RESET && menu.items[5] == ITEM_SETTINGS);
+    p4_nano_menu_close();
+    assert(!menu.open && !running);
+    speaker_on = true;
+    folder_count = 3;
+    /* A stopped game stays stopped after Back on the main page. */
+    running = false;
+    assert(p4_nano_menu_toggle(0));
     press(PCSX_SERIAL_B);
-    assert(strstr(line(selected), "[Slot 3]"));
+    assert(!menu.open && !running);
+}
 
-    /* Save stays open and shows the result; a held CROSS does not repeat. */
-    select_item("Save");
-    assert(p4_nano_menu_input(PCSX_SERIAL_B));
-    assert(state_requests == 1 && !last_load && last_slot == 3 && last_keep);
-    assert(!strcmp(line(NULL), "MENU  Saving slot 3...") && p4_nano_menu_pending());
-    p4_nano_menu_poll();
-    assert(p4_nano_menu_pending());
-    assert(p4_nano_menu_input(PCSX_SERIAL_B | PCSX_SERIAL_START) && state_requests == 1);
-    /* UP while waiting: the result names the requested slot. */
-    assert(p4_nano_menu_input(PCSX_SERIAL_B | PCSX_SERIAL_START | PCSX_SERIAL_UP));
+static void test_cursor_and_repeat(void)
+{
+    open();
+    /* Up from the first row wraps to the last; Down wraps back. */
+    press(PCSX_SERIAL_UP);
+    assert(menu.cursor == 6 && item() == ITEM_SETTINGS);
+    press(PCSX_SERIAL_DOWN);
+    assert(menu.cursor == 0);
+    /* Held: the first repeat after 300 ms, then every 80 ms */
+    assert(p4_nano_menu_input(PCSX_SERIAL_DOWN) && menu.cursor == 1);
+    now_us += 299999;
+    p4_nano_menu_tick();
+    assert(menu.cursor == 1);
+    now_us += 1;
+    p4_nano_menu_tick();
+    assert(menu.cursor == 2);
+    now_us += 79999;
+    p4_nano_menu_tick();
+    assert(menu.cursor == 2);
+    now_us += 1;
+    p4_nano_menu_tick();
+    assert(menu.cursor == 3);
+    /* The host keeps sending the held buttons. */
+    assert(p4_nano_menu_input(PCSX_SERIAL_DOWN) && menu.cursor == 3);
+    now_us += 80000;
+    p4_nano_menu_tick();
+    assert(menu.cursor == 4);
+    /* Released: no more moves */
+    assert(p4_nano_menu_input(0));
+    now_us += 1000000;
+    p4_nano_menu_tick();
+    assert(menu.cursor == 4);
+    /* Without messages, held buttons count as released after 500 ms. */
+    assert(p4_nano_menu_input(PCSX_SERIAL_UP) && menu.cursor == 3);
+    now_us += 500001;
+    p4_nano_menu_tick();
+    assert(menu.cursor == 3 && !menu.held);
+    now_us += 1000000;
+    p4_nano_menu_tick();
+    assert(menu.cursor == 3);
+    p4_nano_menu_close();
+}
+
+static void test_slot_save_load_reset(void)
+{
+    open();
+    go_to(ITEM_SLOT);
+    /* Left from 0 wraps to 9; Right goes back; the box reads each slot. */
+    press(PCSX_SERIAL_LEFT);
+    assert(menu.slot == 9 && menu.slot_size == 300);
+    assert(text_at(MENU_LIST_RIGHT - 5 * 7, MENU_LIST_Y + 16, "< 9 >", P4_NANO_UI_COLOR_TEXT));
+    assert(text_at(MENU_BOX_X, MENU_LIST_Y - 2 + MENU_BOX_H + 4, "Slot 9", P4_NANO_UI_COLOR_DIM));
+    press(PCSX_SERIAL_RIGHT);
+    press(PCSX_SERIAL_RIGHT);
+    assert(menu.slot == 1 && menu.slot_size == 2167850);
+    /* The slot also changes on Save State and Load State. */
+    go_to(ITEM_SAVE);
+    press(PCSX_SERIAL_RIGHT);
+    assert(menu.slot == 2 && menu.slot_size == -1);
+
+    /* Save: queued with its result kept, then the result in the footer */
+    press(PCSX_SERIAL_A);
+    assert(state_requests == 1 && !last_load && last_slot == 2 && last_keep);
+    assert(!strcmp(menu.message, "Saving slot 2..."));
+    assert(text_at(MENU_TEXT_X, MENU_FOOTER_Y, "Saving slot 2...", P4_NANO_UI_COLOR_TITLE));
+    /* While it runs, the slot does not change and A does not queue again. */
+    press(PCSX_SERIAL_RIGHT);
+    press(PCSX_SERIAL_A);
+    assert(menu.slot == 2 && state_requests == 1);
+    p4_nano_menu_tick();
+    assert(menu.pending == PENDING_SAVE);
+    sizes[2] = 1000;
     complete(tickets, ESP_OK);
-    p4_nano_menu_poll();
-    assert(!p4_nano_menu_pending() && !strcmp(line(NULL), "MENU  Saved slot 3") && !running);
-    assert(p4_nano_menu_input(PCSX_SERIAL_B) && state_requests == 1);
-    press(PCSX_SERIAL_DOWN);
-    press(PCSX_SERIAL_RIGHT);
-    assert(strstr(line(selected), "Slot 3") && !strcmp(selected, "[Load] "));
-
-    /* A failed save stays open with the error; a busy queue says so. */
-    press(PCSX_SERIAL_LEFT);
-    press(PCSX_SERIAL_START);
-    complete(tickets, -1);
-    p4_nano_menu_poll();
-    assert(!strcmp(line(selected), "MENU  Save slot 3 failed") && !strcmp(selected, "Save slot 3 failed"));
+    p4_nano_menu_tick();
+    assert(menu.pending == PENDING_NONE && !strcmp(menu.message, "Saved slot 2"));
+    assert(menu.slot_size == 1000 && menu.open);
+    /* A full queue answers Busy; a failed save is reported. */
     state_busy = true;
-    press(PCSX_SERIAL_B);
-    assert(!strcmp(line(NULL), "MENU  Save busy") && state_requests == 2);
+    press(PCSX_SERIAL_A);
+    assert(!strcmp(menu.message, "Busy") && state_requests == 1);
     state_busy = false;
-
-    /* A failed load stays open; a load that works closes and resumes. */
-    select_item("Load");
-    press(PCSX_SERIAL_B);
-    assert(state_requests == 3 && last_load && last_slot == 3);
+    press(PCSX_SERIAL_A);
     complete(tickets, -1);
-    p4_nano_menu_poll();
-    assert(!strcmp(line(NULL), "MENU  Load slot 3 failed") && !running);
-    press(PCSX_SERIAL_B);
-    complete(tickets, ESP_OK);
-    p4_nano_menu_poll();
-    assert(!*line(NULL) && running && !p4_nano_menu_input(PCSX_SERIAL_B));
+    p4_nano_menu_tick();
+    assert(!strcmp(menu.message, "Save slot 2 failed"));
+    /* A slot change clears the message. */
+    press(PCSX_SERIAL_RIGHT);
+    assert(menu.slot == 3 && !menu.message[0]);
 
-    /* Only the menu's own request counts. A console request that finishes
-       and frees the queue as the menu queues its load is not the load. */
-    assert(p4_nano_menu_toggle(0));
-    select_item("Load");
-    previous = ++tickets;
+    /* Load: an empty slot is not queued. */
+    go_to(ITEM_LOAD);
+    unsigned requests = state_requests;
+    press(PCSX_SERIAL_A);
+    assert(!strcmp(menu.message, "This slot is empty") && state_requests == requests);
+    press(PCSX_SERIAL_LEFT);
+    press(PCSX_SERIAL_A);
+    assert(last_load && last_slot == 2 && !strcmp(menu.message, "Loading slot 2..."));
+    complete(tickets, -1);
+    p4_nano_menu_tick();
+    assert(menu.open && !strcmp(menu.message, "Load slot 2 failed"));
+    /* A loaded state resumes the game. */
+    press(PCSX_SERIAL_A);
+    complete(tickets, ESP_OK);
+    p4_nano_menu_tick();
+    assert(!menu.open && running && !menu_mode);
+
+    /* Reset runs in the next frame: the menu closes and the game runs. */
+    open();
+    go_to(ITEM_RESET);
     state_busy = true;
-    finish_previous_on_queue = true;
-    press(PCSX_SERIAL_B);
-    assert(p4_nano_menu_pending() && done_count && done[done_count - 1].ticket == previous);
-    p4_nano_menu_poll();
-    assert(p4_nano_menu_pending() && !running);
-    complete(tickets, ESP_OK);
-    p4_nano_menu_poll();
-    assert(!*line(NULL) && running);
-    /* A failed menu load stays failed when a console save finishes after it. */
-    assert(p4_nano_menu_toggle(0));
-    select_item("Load");
-    press(PCSX_SERIAL_B);
-    complete(tickets, -1);
-    complete(pcsx_control_request_state(false, 9, false), ESP_OK);
-    p4_nano_menu_poll();
-    assert(!strcmp(line(NULL), "MENU  Load slot 3 failed") && !running);
     press(PCSX_SERIAL_A);
-    assert(!*line(NULL) && running);
-
-    /* The slot stays for the next opening; Resume resumes. */
-    assert(p4_nano_menu_toggle(0) && !running && strstr(line(selected), "Slot 3"));
-    assert(!strcmp(selected, "[Resume] "));
-    press(PCSX_SERIAL_B);
-    assert(!*line(NULL) && running);
-
-    /* Reset queues the reset, closes and resumes. */
-    assert(p4_nano_menu_toggle(0));
-    select_item("Reset");
-    press(PCSX_SERIAL_B);
-    assert(resets == 1 && !*line(NULL) && running);
-
-    /* CIRCLE and HOME restore the state from before: stopped stays stopped. */
-    pcsx_control_set_running(false);
-    assert(p4_nano_menu_toggle(0));
+    assert(menu.open && !strcmp(menu.message, "Busy") && !resets);
+    state_busy = false;
     press(PCSX_SERIAL_A);
-    assert(!*line(NULL) && !running);
-    pcsx_control_set_running(true);
-    assert(p4_nano_menu_toggle(0) && !running);
-    assert(p4_nano_menu_toggle(0) && running && !*line(NULL));
+    assert(resets == 1 && !menu.open && running);
+    /* Resume does the same without a request. */
+    open();
+    unsigned resumes0 = resumes;
+    press(PCSX_SERIAL_A);
+    assert(!menu.open && running && resumes == resumes0 + 1);
+    /* The slot is kept for the next opening. */
+    open();
+    assert(menu.slot == 2 && menu.cursor == 0);
+    p4_nano_menu_close();
+}
 
-    /* A console resume closes the menu without changing the game state. */
-    assert(p4_nano_menu_toggle(0));
-    unsigned before = resumes + stops;
+static void test_settings(void)
+{
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    assert(menu.page == PAGE_SETTINGS && menu.rows == 2 && item() == ITEM_FRAMESKIP);
+    assert(text_at(MENU_TEXT_X, MENU_TITLE_Y + 16, "Settings", P4_NANO_UI_COLOR_DIM));
+    assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y, "< Off >", P4_NANO_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_DOWN);
+    assert(item() == ITEM_VOLUME);
+    assert(text_at(MENU_WIDE_RIGHT - 9 * 7, MENU_LIST_Y + 16, "< -6 dB >",
+            P4_NANO_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    press(PCSX_SERIAL_RIGHT);
+    press(PCSX_SERIAL_RIGHT);
+    assert(volume == 0 && text_at(MENU_WIDE_RIGHT - 8 * 7, MENU_LIST_Y + 16, "< 0 dB >",
+            P4_NANO_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_LEFT);
+    assert(volume == -3);
+    p4_nano_menu_status();
+    assert(!strcmp(last_log, "Menu open, page=Settings item=Volume slot=2"));
+    /* Back returns to the row that opened the page. */
+    press(PCSX_SERIAL_B);
+    assert(menu.open && menu.page == PAGE_MAIN && item() == ITEM_SETTINGS);
+    /* Home closes from any page. */
+    press(PCSX_SERIAL_A);
+    assert(menu.page == PAGE_SETTINGS && p4_nano_menu_toggle(0) && !menu.open && running);
+}
+
+static int frameskip(unsigned *threshold, uint32_t *changes)
+{
+    return pcsx_board_frameskip(threshold, changes);
+}
+
+static void test_frameskip(void)
+{
+    unsigned threshold;
+    uint32_t changes, before;
+
+    /* Off at first; nothing to save */
+    p4_nano_menu_init();
+    assert(frameskip(&threshold, &before) == 0 && threshold == 50);
+    p4_nano_menu_upkeep();
+    assert(!setting_writes);
+
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    assert(item() == ITEM_FRAMESKIP && menu.rows == 2);
+    /* Right: Auto, which brings Threshold; Right again: 1 */
+    press(PCSX_SERIAL_RIGHT);
+    assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes != before);
+    assert(menu.rows == 3 && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
+    assert(text_at(MENU_WIDE_RIGHT - 8 * 7, MENU_LIST_Y, "< Auto >", P4_NANO_UI_COLOR_TEXT));
+    assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y + 16, "< 50% >", P4_NANO_UI_COLOR_TEXT));
+    /* Threshold in 10% steps, 10% to 90%; each step is a change for the core. */
+    press(PCSX_SERIAL_DOWN);
+    frameskip(&threshold, &before);
+    press(PCSX_SERIAL_RIGHT);
+    assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && threshold == 60
+            && changes != before);
+    for (int i = 0; i < 5; i++)
+        press(PCSX_SERIAL_RIGHT);
+    assert(frameskip(&threshold, NULL) == PCSX_BOARD_FRAMESKIP_AUTO && threshold == 90);
+    for (int i = 0; i < 10; i++)
+        press(PCSX_SERIAL_LEFT);
+    assert(frameskip(&threshold, NULL) == PCSX_BOARD_FRAMESKIP_AUTO && threshold == 10);
+    press(PCSX_SERIAL_RIGHT);
+    press(PCSX_SERIAL_UP);
+    press(PCSX_SERIAL_RIGHT);
+    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 2);
+    assert(text_at(MENU_WIDE_RIGHT - 5 * 7, MENU_LIST_Y, "< 1 >", P4_NANO_UI_COLOR_TEXT));
+    /* Up to 9, then Off; Left from Off wraps to 9 */
+    for (int i = 0; i < 8; i++)
+        press(PCSX_SERIAL_RIGHT);
+    assert(frameskip(&threshold, NULL) == 9);
+    press(PCSX_SERIAL_RIGHT);
+    assert(frameskip(&threshold, NULL) == 0);
+    press(PCSX_SERIAL_LEFT);
+    assert(frameskip(&threshold, NULL) == 9);
+    /* Without a speaker there is no Auto: Off is followed by 1. */
+    press(PCSX_SERIAL_RIGHT);
+    speaker_on = false;
+    press(PCSX_SERIAL_RIGHT);
+    assert(frameskip(&threshold, NULL) == 1);
+    speaker_on = true;
+    press(PCSX_SERIAL_LEFT);
+    assert(frameskip(&threshold, NULL) == PCSX_BOARD_FRAMESKIP_AUTO);
+    /* Auto reads as off without the speaker, and while it is turned off;
+       either way the core is told of a change. */
+    assert(frameskip(&threshold, &before) == PCSX_BOARD_FRAMESKIP_AUTO);
+    speaker_on = false;
+    assert(frameskip(&threshold, &changes) == 0 && changes != before);
+    speaker_on = true;
+    speaker_plays = false;
+    assert(frameskip(&threshold, &changes) == 0 && changes != before);
+    speaker_plays = true;
+    assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes == before);
+    press(PCSX_SERIAL_B);
     p4_nano_menu_close();
-    assert(!*line(NULL) && resumes + stops == before);
+
+    /* Saved between frames outside measured ranges, once */
+    quiet = true;
+    p4_nano_menu_upkeep();
+    assert(!setting_writes);
+    quiet = false;
+    unsigned disturbs0 = disturbs;
+    p4_nano_menu_upkeep();
+    assert(setting_writes == 2 && !strcmp(setting_frameskip, "auto")
+            && !strcmp(setting_threshold, "20") && disturbs == disturbs0 + 1);
+    p4_nano_menu_upkeep();
+    assert(setting_writes == 2);
+    assert(!strcmp(last_log, "Setting frameskip_threshold=20 saved in 0 ms"));
+
+    /* Read back at boot; bad values give the defaults. */
+    static const struct
+    {
+        const char *frameskip, *threshold;
+        int frames;
+        unsigned threshold_read;
+    } boot[] = {
+        {"auto", "20", PCSX_BOARD_FRAMESKIP_AUTO, 20}, {"3", "35", 3, 30}, {"off", "90", 0, 90},
+        {"10", "5", 0, 50}, {"0", "95", 0, 50}, {"2x", "", 0, 50}, {"", "abc", 0, 50},
+    };
+    for (unsigned i = 0; i < sizeof(boot) / sizeof(boot[0]); i++)
+    {
+        snprintf(setting_frameskip, sizeof(setting_frameskip), "%s", boot[i].frameskip);
+        snprintf(setting_threshold, sizeof(setting_threshold), "%s", boot[i].threshold);
+        p4_nano_menu_init();
+        assert(frameskip(&threshold, NULL) == boot[i].frames
+                && threshold == boot[i].threshold_read);
+    }
+    /* What was read counts as saved; the default threshold is not written. */
+    setting_writes = 0;
+    p4_nano_menu_upkeep();
+    assert(!setting_writes);
+}
+
+static void test_game_list(void)
+{
+    folder_count = 10;
+    open();
+    go_to(ITEM_GAME_LIST);
+    press(PCSX_SERIAL_A);
+    /* The cursor starts on this boot's game, which is marked. */
+    assert(menu.page == PAGE_GAMES && menu.rows == 10 && menu.cursor == 1 && !menu.top);
+    assert(text_at(MENU_TEXT_X, MENU_TITLE_Y, "Game List (10)", P4_NANO_UI_COLOR_TITLE));
+    assert(text_at(MENU_TEXT_X, MENU_GAMES_Y + 16, "*", P4_NANO_UI_COLOR_TITLE));
+    assert(text_at(MENU_TEXT_X, MENU_FOOTER_Y, "A: Play  B: Back", P4_NANO_UI_COLOR_DIM));
+    /* The whole name of the cursor game under the box right of the list */
+    const int name_y = MENU_GAMES_Y - 2 + MENU_BOX_H + 4;
+    assert(text_at(MENU_BOX_X, name_y, "Mr. Driller (USA)", P4_NANO_UI_COLOR_TEXT));
+    assert(line_has(MENU_GAMES_Y - 2 + (MENU_BOX_H - 13) / 2, MENU_BOX_X, MENU_BOX_X + 120,
+            P4_NANO_UI_COLOR_DIM));
+    p4_nano_menu_status();
+    assert(!strcmp(last_log, "Menu open, page=Game List item=Mr. Driller (USA) slot=2"));
+    int rows = MENU_ROWS(MENU_GAMES_Y);
+    assert(rows == 9);
+    /* Up and Down move; Right and Left turn a page; the list scrolls. */
+    press(PCSX_SERIAL_UP);
+    assert(menu.cursor == 0);
+    /* A long name wraps at spaces. */
+    static const char *const lines[] = {"Gran Turismo 2 -", "Arcade Mode", "[NTSC-U]",
+        "[SCUS-94455]"};
+    for (int i = 0; i < 4; i++)
+        assert(text_at(MENU_BOX_X, name_y + 16 * i, lines[i], P4_NANO_UI_COLOR_TEXT));
+    /* The list and the right column do not meet: list names end at
+       MENU_LIST_RIGHT, the box holds no name, and the name starts below it. */
+    assert(line_has(MENU_GAMES_Y, MENU_LIST_RIGHT - 7, MENU_LIST_RIGHT, P4_NANO_UI_COLOR_TEXT));
+    for (int y = MENU_GAMES_Y - 3; y < name_y; y++)
+        for (int x = MENU_LIST_RIGHT; x < MENU_BOX_X + MENU_BOX_W + 1; x++)
+            assert(pixel(x, y) != P4_NANO_UI_COLOR_TEXT);
+    for (int x = MENU_BOX_X - 1; x < MENU_BOX_X + MENU_BOX_W + 1; x++)
+        assert(pixel(x, MENU_GAMES_Y - 3) == P4_NANO_UI_COLOR_BORDER
+                && pixel(x, MENU_GAMES_Y - 2 + MENU_BOX_H) == P4_NANO_UI_COLOR_BORDER);
+    press(PCSX_SERIAL_RIGHT);
+    assert(menu.cursor == 9 && menu.top == 1);
+    assert(text_at(MENU_LIST_RIGHT + 1, MENU_GAMES_Y, "^", P4_NANO_UI_COLOR_DIM));
+    press(PCSX_SERIAL_RIGHT);
+    assert(menu.cursor == 9);
+    press(PCSX_SERIAL_LEFT);
+    assert(menu.cursor == 0 && menu.top == 0);
+    assert(text_at(MENU_LIST_RIGHT + 1, MENU_GAMES_Y + 8 * 16, "v", P4_NANO_UI_COLOR_DIM));
+    /* A long cursor name scrolls after a second, one pixel per 30 ms. */
+    unsigned presents0 = presents;
+    now_us += 999999;
+    p4_nano_menu_tick();
+    assert(presents == presents0 && !menu.marquee.offset);
+    now_us += 1;
+    p4_nano_menu_tick();
+    assert(presents == presents0 + 1 && menu.marquee.offset == 1);
+    now_us += 30000;
+    p4_nano_menu_tick();
+    assert(menu.marquee.offset == 2);
+    /* A moves to the game for every boot; the board restarts. */
+    press(PCSX_SERIAL_A);
+    assert(!strcmp(started, "keep Gran Turismo 2 - Arcade Mode [NTSC-U] [SCUS-94455]"));
+    assert(!strcmp(menu.message, "Cannot start this game"));
+    press(PCSX_SERIAL_B);
+    assert(menu.page == PAGE_MAIN && item() == ITEM_GAME_LIST);
     p4_nano_menu_close();
-    puts("menu OK");
+    folder_count = 3;
+
+    /* The current game far down the list starts half a page from the top. */
+    game_path = "/sdcard/roms/Hogs/Hogs.cue";
+    folder_count = 10;
+    open();
+    assert(menu.game_current == 9);
+    go_to(ITEM_GAME_LIST);
+    press(PCSX_SERIAL_A);
+    assert(menu.cursor == 9 && menu.top == 1);
+    p4_nano_menu_close();
+    /* A game outside a folder has no mark. */
+    game_path = "/sdcard/roms/Loose.cue";
+    open();
+    assert(menu.game_current == -1 && !strcmp(menu.name, "Loose"));
+    p4_nano_menu_close();
+    game_path = "";
+    open();
+    assert(!strcmp(menu.name, "No game loaded"));
+    p4_nano_menu_close();
+    game_path = "/sdcard/roms/Mr. Driller (USA)/Mr. Driller (USA).cue";
+    folder_count = 3;
+}
+
+static void test_select_start(void)
+{
+    /* Both in one message while the game runs: the menu opens and the game
+       gets no buttons. */
+    running = true;
+    assert(!p4_nano_menu_input(PCSX_SERIAL_SELECT));
+    assert(p4_nano_menu_input(PCSX_SERIAL_SELECT | PCSX_SERIAL_START) && menu.open);
+    /* Held keys are not presses inside the menu. */
+    assert(p4_nano_menu_input(PCSX_SERIAL_SELECT | PCSX_SERIAL_START) && menu.open);
+    assert(p4_nano_menu_input(PCSX_SERIAL_SELECT | PCSX_SERIAL_START | PCSX_SERIAL_B));
+    assert(!menu.open && running);
+    /* Still held after closing: no new opening until they are released */
+    assert(!p4_nano_menu_input(PCSX_SERIAL_SELECT | PCSX_SERIAL_START) && !menu.open);
+    assert(!p4_nano_menu_input(0));
+    /* Not while the game is stopped, nor during a measured range */
+    running = false;
+    assert(!p4_nano_menu_input(PCSX_SERIAL_SELECT | PCSX_SERIAL_START) && !menu.open);
+    assert(!p4_nano_menu_input(0));
+    running = true;
+    quiet = true;
+    assert(!p4_nano_menu_input(PCSX_SERIAL_SELECT | PCSX_SERIAL_START) && !menu.open);
+    assert(!p4_nano_menu_toggle(0) && running);
+    quiet = false;
+    assert(!p4_nano_menu_input(0));
+    /* Other buttons go to the game while closed. */
+    assert(!p4_nano_menu_input(PCSX_SERIAL_A | PCSX_SERIAL_START));
+    assert(!p4_nano_menu_input(0));
+    /* Without a mounted card neither home nor Select+Start opens it, and
+       the card is not read. */
+    card_ready = false;
+    unsigned reads = folder_reads, stops0 = stops;
+    assert(!p4_nano_menu_toggle(0) && !menu.open);
+    assert(!p4_nano_menu_input(PCSX_SERIAL_SELECT | PCSX_SERIAL_START) && !menu.open);
+    assert(!p4_nano_menu_input(0));
+    assert(folder_reads == reads && stops == stops0 && running);
+    card_ready = true;
+}
+
+static void test_capture_and_memory(void)
+{
+    /* Without a picture of the game the backdrop is black. */
+    capture_fails = true;
+    open();
+    assert(pixel(5, 5) == 0);
+    p4_nano_menu_close();
+    capture_fails = false;
+    /* Memory is kept from the first opening. */
+    uint16_t *picture = menu.picture;
+    open();
+    assert(menu.picture == picture);
+    p4_nano_menu_close();
+}
+
+static void test_no_memory(void)
+{
+    /* Run first: nothing is allocated yet. */
+    no_memory = true;
+    running = true;
+    assert(!p4_nano_menu_toggle(0) && running && !menu.open && !opens);
+    assert(!strcmp(last_log, "Menu unavailable: no memory"));
+    no_memory = false;
+}
+
+int main(void)
+{
+    test_no_memory();
+    test_open_and_rows();
+    test_cursor_and_repeat();
+    test_slot_save_load_reset();
+    test_settings();
+    test_frameskip();
+    test_game_list();
+    test_select_start();
+    test_capture_and_memory();
+    printf("PASS\n");
     return 0;
 }

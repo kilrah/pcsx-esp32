@@ -3,16 +3,64 @@
  */
 
 #include "p4_nano_menu.h"
+#include "p4_nano_audio.h"
+#include "p4_nano_board.h"
+#include "p4_nano_lcd.h"
+#include "p4_nano_settings.h"
+#include "p4_nano_ui.h"
+#include "pcsx_board.h"
 #include "pcsx_control.h"
 #include "pcsx_profile.h"
+#include "pcsx_serial.h"
 #include "pcsx_serial_protocol.h"
 
-#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
+#include "esp_timer.h"
+#include "sdkconfig.h"
+
+#if CONFIG_PCSX_P4_MENU
+
+#define MENU_TITLE "PCSX ReARMed (RV32 JIT by MK)"
+#define MENU_BYTES (P4_NANO_UI_WIDTH * P4_NANO_UI_HEIGHT * 2)
+#define MENU_REPEAT_DELAY_US 300000
+#define MENU_REPEAT_US 80000
+#define MENU_TEXT_X (P4_NANO_UI_PANEL_X + 10)
+#define MENU_TEXT_CHARS ((P4_NANO_UI_PANEL_W - 20) / P4_NANO_FONT_WIDTH)
+#define MENU_TITLE_Y (P4_NANO_UI_PANEL_Y + 8)
+#define MENU_LIST_Y (MENU_TITLE_Y + 2 * P4_NANO_UI_LINE + 8)
+#define MENU_GAMES_Y (MENU_TITLE_Y + P4_NANO_UI_LINE + 8)
+/* Values end here on the main page; the slot box sits right of the list. */
+#define MENU_LIST_RIGHT 160
+#define MENU_WIDE_RIGHT (P4_NANO_UI_PANEL_X + P4_NANO_UI_PANEL_W - 10)
+#define MENU_BOX_X 170
+#define MENU_BOX_W 120
+#define MENU_BOX_H 80
+#define MENU_BOX_CHARS (MENU_BOX_W / P4_NANO_FONT_WIDTH)
+#define MENU_NAME_LINES 4
+#define MENU_FOOTER_Y (P4_NANO_UI_PANEL_Y + P4_NANO_UI_PANEL_H - 8 - P4_NANO_FONT_HEIGHT)
+#define MENU_ROWS(y) ((MENU_FOOTER_Y - 4 - (y)) / P4_NANO_UI_LINE)
+#define MENU_DIRECTIONS (PCSX_SERIAL_UP | PCSX_SERIAL_DOWN | PCSX_SERIAL_LEFT | PCSX_SERIAL_RIGHT)
+#define MENU_OPEN_KEYS (PCSX_SERIAL_SELECT | PCSX_SERIAL_START)
+#define MENU_GAMES 128
+#define MENU_SLOTS 10
+#define FRAMESKIP_MAX 9
+#define THRESHOLD_MIN 10
+#define THRESHOLD_MAX 90
+#define THRESHOLD_STEP 10
+#define THRESHOLD_DEFAULT 50
+
+enum page
+{
+    PAGE_MAIN,
+    PAGE_SETTINGS,
+    PAGE_GAMES,
+};
 
 enum item
 {
@@ -21,6 +69,11 @@ enum item
     ITEM_SAVE,
     ITEM_LOAD,
     ITEM_RESET,
+    ITEM_GAME_LIST,
+    ITEM_SETTINGS,
+    ITEM_FRAMESKIP,
+    ITEM_THRESHOLD,
+    ITEM_VOLUME,
     ITEMS
 };
 
@@ -31,155 +84,642 @@ enum pending
     PENDING_LOAD
 };
 
-struct menu
+static const char *TAG = "p4_nano";
+static const char *const page_names[] = {"Main", "Settings", "Game List"};
+static const char *const item_names[ITEMS] = {
+    "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "Settings",
+    "Frameskip", "Threshold", "Volume",
+};
+static const enum page item_pages[ITEMS] = {
+    [ITEM_FRAMESKIP] = PAGE_SETTINGS,
+    [ITEM_THRESHOLD] = PAGE_SETTINGS,
+    [ITEM_VOLUME] = PAGE_SETTINGS,
+};
+/* The frameskip, changed by the console task and read by the frontend task:
+   0 off, PCSX_BOARD_FRAMESKIP_AUTO, or frames skipped after each drawn one */
+static atomic_int frameskip_frames;
+static atomic_uint frameskip_threshold = THRESHOLD_DEFAULT;
+static atomic_uint frameskip_changes;
+/* As in the settings file; frontend task only */
+static int frames_saved;
+static unsigned threshold_saved = THRESHOLD_DEFAULT;
+
+/* The console task owns all of it. */
+static struct
 {
-    bool open, was_running, failed;
-    enum item item;
+    bool open, was_running;
+    enum page page;
+    /* The pages under this one, for Back */
+    struct
+    {
+        enum page page;
+        int cursor, top;
+    } stack[2];
+    int depth;
+    enum item items[ITEMS];
+    int rows, cursor, top;
     unsigned slot;
+    /* The size of the selected slot's file, or -1 */
+    long slot_size;
     enum pending pending;
-    /* Ticket and slot of the pending save or load. */
     uint32_t ticket;
     unsigned request_slot;
-    char message[24];
-};
+    char message[40];
+    /* Buttons of the last message, the ones repeating and when */
+    uint16_t held;
+    uint16_t repeat;
+    int64_t repeat_us, input_us;
+    /* The game name on the main page; the cursor name in the game list */
+    char name[P4_NANO_GAME_NAME];
+    struct p4_nano_ui_marquee marquee;
+    char (*games)[P4_NANO_GAME_NAME];
+    int game_count, game_current;
+    uint16_t *picture, *saved;
+} menu;
+/* Buttons held while closed, for Select and Start */
+static uint16_t closed_held;
 
-static const char *TAG = "p4_nano";
-static const char *const names[ITEMS] = {"Resume", "Slot", "Save", "Load", "Reset"};
-/* Written by the console task only; the lock keeps the LCD task's copy whole. */
-static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
-static struct menu menu;
-static uint32_t version;
-/* Buttons of the last message, for presses. */
-static uint16_t held;
-static void (*redraw)(void);
-
-static void update(const struct menu *next)
+static bool speaker(void)
 {
-    portENTER_CRITICAL(&lock);
-    menu = *next;
-    __atomic_store_n(&version, version + 1, __ATOMIC_RELAXED);
-    portEXIT_CRITICAL(&lock);
-    if (redraw)
-        redraw();
+    int db;
+
+    return p4_nano_audio_volume(0, &db);
+}
+
+static int list_y(void)
+{
+    return menu.page == PAGE_GAMES ? MENU_GAMES_Y : MENU_LIST_Y;
+}
+
+static bool item_shown(enum item item)
+{
+    if (item_pages[item] != menu.page)
+        return false;
+    if (item == ITEM_GAME_LIST)
+        return menu.game_count > 0;
+    if (item == ITEM_THRESHOLD)
+        return atomic_load(&frameskip_frames) == PCSX_BOARD_FRAMESKIP_AUTO;
+    if (item == ITEM_VOLUME)
+        return speaker();
+    return true;
+}
+
+static void build_rows(void)
+{
+    menu.rows = 0;
+    if (menu.page == PAGE_GAMES)
+        menu.rows = menu.game_count;
+    else
+        for (int i = 0; i < ITEMS; i++)
+            if (item_shown((enum item)i))
+                menu.items[menu.rows++] = (enum item)i;
+    if (menu.cursor >= menu.rows)
+        menu.cursor = menu.rows ? menu.rows - 1 : 0;
+}
+
+/* The CUE file name without its extension */
+static void game_name(void)
+{
+    const char *path = p4_nano_game_path();
+    const char *base = strrchr(path, '/');
+
+    base = base ? base + 1 : path;
+    const char *dot = strrchr(base, '.');
+    int length = dot && dot != base ? (int)(dot - base) : (int)strlen(base);
+    snprintf(menu.name, sizeof(menu.name), "%.*s", length, base);
+    if (!menu.name[0])
+        snprintf(menu.name, sizeof(menu.name), "No game loaded");
+}
+
+/* The folder of this boot's game, as a game list index, or -1 */
+static int current_game(void)
+{
+    const char *prefix = "/sdcard/roms/";
+    const char *path = p4_nano_game_path();
+
+    if (strncmp(path, prefix, strlen(prefix)))
+        return -1;
+    path += strlen(prefix);
+    const char *slash = strchr(path, '/');
+    for (int i = 0; slash && i < menu.game_count; i++)
+        if (strlen(menu.games[i]) == (size_t)(slash - path)
+                && !strncmp(menu.games[i], path, slash - path))
+            return i;
+    return -1;
+}
+
+static bool item_value(enum item item, char *value, size_t size)
+{
+    int frames = atomic_load(&frameskip_frames), db;
+
+    if (item == ITEM_SLOT)
+        snprintf(value, size, "< %u >", menu.slot);
+    else if (item == ITEM_FRAMESKIP && frames == PCSX_BOARD_FRAMESKIP_AUTO)
+        snprintf(value, size, "< Auto >");
+    else if (item == ITEM_FRAMESKIP && frames)
+        snprintf(value, size, "< %d >", frames);
+    else if (item == ITEM_FRAMESKIP)
+        snprintf(value, size, "< Off >");
+    else if (item == ITEM_THRESHOLD)
+        snprintf(value, size, "< %u%% >", atomic_load(&frameskip_threshold));
+    else if (item == ITEM_VOLUME && p4_nano_audio_volume(0, &db))
+        snprintf(value, size, "< %d dB >", db);
+    else if (item == ITEM_GAME_LIST || item == ITEM_SETTINGS)
+        snprintf(value, size, ">");
+    else
+        return false;
+    return true;
+}
+
+/* The slot box: whether the slot holds a state, and its size */
+static void draw_slot(uint16_t *pixels)
+{
+    const int y0 = MENU_LIST_Y - 2;
+    char text[24];
+
+    p4_nano_ui_fill(pixels, MENU_BOX_X, y0, MENU_BOX_W, MENU_BOX_H, P4_NANO_UI_COLOR_EMPTY);
+    if (menu.slot_size < 0)
+        snprintf(text, sizeof(text), "Empty");
+    else
+        snprintf(text, sizeof(text), "Saved");
+    int x = MENU_BOX_X + (MENU_BOX_W - p4_nano_ui_text_width(text)) / 2;
+    int y = y0 + (MENU_BOX_H - P4_NANO_FONT_HEIGHT) / 2;
+    if (menu.slot_size >= 0)
+        y -= P4_NANO_UI_LINE / 2;
+    p4_nano_ui_text(pixels, x, y, text, MENU_BOX_CHARS, P4_NANO_UI_COLOR_DIM);
+    if (menu.slot_size >= 0)
+    {
+        snprintf(text, sizeof(text), "%ld KiB", (menu.slot_size + 1023) / 1024);
+        x = MENU_BOX_X + (MENU_BOX_W - p4_nano_ui_text_width(text)) / 2;
+        p4_nano_ui_text(pixels, x, y + P4_NANO_UI_LINE, text, MENU_BOX_CHARS,
+                P4_NANO_UI_COLOR_DIM);
+    }
+    p4_nano_ui_frame(pixels, MENU_BOX_X - 1, y0 - 1, MENU_BOX_W + 2, MENU_BOX_H + 2,
+            P4_NANO_UI_COLOR_BORDER);
+    snprintf(text, sizeof(text), "Slot %u", menu.slot);
+    p4_nano_ui_text(pixels, MENU_BOX_X, y0 + MENU_BOX_H + 4, text, MENU_BOX_CHARS,
+            P4_NANO_UI_COLOR_DIM);
+}
+
+/* Right of the list, a box in place of a picture, and the cursor's whole
+   name under it, wrapped at spaces */
+static void draw_game_name(uint16_t *pixels)
+{
+    const int y0 = MENU_GAMES_Y - 2;
+    const char *text = "No picture", *rest = menu.games[menu.cursor];
+
+    p4_nano_ui_fill(pixels, MENU_BOX_X, y0, MENU_BOX_W, MENU_BOX_H, P4_NANO_UI_COLOR_EMPTY);
+    p4_nano_ui_text(pixels, MENU_BOX_X + (MENU_BOX_W - p4_nano_ui_text_width(text)) / 2,
+            y0 + (MENU_BOX_H - P4_NANO_FONT_HEIGHT) / 2, text, MENU_BOX_CHARS,
+            P4_NANO_UI_COLOR_DIM);
+    p4_nano_ui_frame(pixels, MENU_BOX_X - 1, y0 - 1, MENU_BOX_W + 2, MENU_BOX_H + 2,
+            P4_NANO_UI_COLOR_BORDER);
+    for (int line = 0; line < MENU_NAME_LINES && *rest; line++)
+    {
+        char part[MENU_BOX_CHARS + 1];
+        int y = y0 + MENU_BOX_H + 4 + line * P4_NANO_UI_LINE;
+        size_t take = strlen(rest);
+
+        /* The last line takes the rest and ends in "..." if cut. */
+        if (line == MENU_NAME_LINES - 1 || take <= MENU_BOX_CHARS)
+        {
+            p4_nano_ui_text(pixels, MENU_BOX_X, y, rest, MENU_BOX_CHARS, P4_NANO_UI_COLOR_TEXT);
+            break;
+        }
+        take = MENU_BOX_CHARS;
+        for (size_t i = MENU_BOX_CHARS; i > 0; i--)
+            if (rest[i] == ' ')
+            {
+                take = i;
+                break;
+            }
+        memcpy(part, rest, take);
+        part[take] = '\0';
+        p4_nano_ui_text(pixels, MENU_BOX_X, y, part, MENU_BOX_CHARS, P4_NANO_UI_COLOR_TEXT);
+        rest += take;
+        while (*rest == ' ')
+            rest++;
+    }
+}
+
+static void compose(uint16_t *pixels)
+{
+    const bool games = menu.page == PAGE_GAMES;
+    const int right = menu.page == PAGE_SETTINGS ? MENU_WIDE_RIGHT : MENU_LIST_RIGHT;
+    const int y0 = list_y(), rows = MENU_ROWS(y0);
+    char text[48];
+    int y = MENU_TITLE_Y;
+
+    memcpy(pixels, menu.saved, MENU_BYTES);
+    p4_nano_ui_dim(pixels);
+    p4_nano_ui_panel(pixels);
+    if (games)
+        snprintf(text, sizeof(text), "Game List (%d)", menu.game_count);
+    p4_nano_ui_text(pixels, MENU_TEXT_X, y, games ? text : MENU_TITLE, MENU_TEXT_CHARS,
+            P4_NANO_UI_COLOR_TITLE);
+    y += P4_NANO_UI_LINE;
+    if (menu.page == PAGE_MAIN)
+        p4_nano_ui_text_clip(pixels, MENU_TEXT_X, y, menu.name, menu.marquee.offset,
+                P4_NANO_UI_PANEL_W - 20, P4_NANO_UI_COLOR_DIM);
+    else if (!games)
+        p4_nano_ui_text(pixels, MENU_TEXT_X, y, page_names[menu.page], MENU_TEXT_CHARS,
+                P4_NANO_UI_COLOR_DIM);
+
+    y = y0;
+    for (int i = menu.top; i < menu.rows && i < menu.top + rows; i++, y += P4_NANO_UI_LINE)
+    {
+        if (i == menu.cursor)
+            p4_nano_ui_tint(pixels, P4_NANO_UI_PANEL_X + 4, y - 2,
+                    right + 4 - P4_NANO_UI_PANEL_X - 4, P4_NANO_UI_LINE,
+                    P4_NANO_UI_COLOR_CURSOR);
+        if (games)
+        {
+            /* The game of this boot is marked. */
+            int x = MENU_TEXT_X;
+            if (i == menu.game_current)
+            {
+                p4_nano_ui_text(pixels, x, y, "*", 1, P4_NANO_UI_COLOR_TITLE);
+                x += 2 * P4_NANO_FONT_WIDTH;
+            }
+            p4_nano_ui_text_clip(pixels, x, y, menu.games[i],
+                    i == menu.cursor ? menu.marquee.offset : 0, right - x,
+                    P4_NANO_UI_COLOR_TEXT);
+            continue;
+        }
+        p4_nano_ui_text(pixels, MENU_TEXT_X, y, item_names[menu.items[i]], MENU_TEXT_CHARS,
+                P4_NANO_UI_COLOR_TEXT);
+        if (item_value(menu.items[i], text, sizeof(text)))
+            p4_nano_ui_text(pixels, right - p4_nano_ui_text_width(text), y, text,
+                    MENU_TEXT_CHARS, P4_NANO_UI_COLOR_TEXT);
+    }
+    if (games && !menu.rows)
+        p4_nano_ui_text(pixels, MENU_TEXT_X, y0, "No games on the card", MENU_TEXT_CHARS,
+                P4_NANO_UI_COLOR_DIM);
+    /* Marks for more rows above or below, right of the list */
+    if (menu.top)
+        p4_nano_ui_text(pixels, right + 1, y0, "^", 1, P4_NANO_UI_COLOR_DIM);
+    if (menu.top + rows < menu.rows)
+        p4_nano_ui_text(pixels, right + 1, y0 + (rows - 1) * P4_NANO_UI_LINE, "v", 1,
+                P4_NANO_UI_COLOR_DIM);
+    if (menu.page == PAGE_MAIN)
+        draw_slot(pixels);
+    else if (games && menu.rows)
+        draw_game_name(pixels);
+    /* A message takes the place of the button help. */
+    if (menu.message[0])
+        p4_nano_ui_text(pixels, MENU_TEXT_X, MENU_FOOTER_Y, menu.message, MENU_TEXT_CHARS,
+                P4_NANO_UI_COLOR_TITLE);
+    else
+        p4_nano_ui_text(pixels, MENU_TEXT_X, MENU_FOOTER_Y,
+                games ? "A: Play  B: Back" : "A: OK  B: Back  Left/Right: Change",
+                MENU_TEXT_CHARS, P4_NANO_UI_COLOR_DIM);
+}
+
+static void redraw(void)
+{
+    compose(menu.picture);
+    esp_err_t result = p4_nano_lcd_menu_present(menu.picture);
+    if (result != ESP_OK)
+        ESP_LOGW(TAG, "Menu draw failed: %s", esp_err_to_name(result));
+}
+
+static void show(const char *message)
+{
+    snprintf(menu.message, sizeof(menu.message), "%s", message);
+    redraw();
+}
+
+static void read_slot(void)
+{
+    menu.slot_size = p4_nano_state_size(menu.slot);
+}
+
+/* The marquee follows the main page's game name or the list's cursor name. */
+static void reset_marquee(void)
+{
+    p4_nano_ui_marquee_reset(&menu.marquee, esp_timer_get_time());
+}
+
+static void open_page(enum page page)
+{
+    menu.stack[menu.depth].page = menu.page;
+    menu.stack[menu.depth].cursor = menu.cursor;
+    menu.stack[menu.depth].top = menu.top;
+    menu.depth++;
+    menu.page = page;
+    menu.cursor = menu.top = 0;
+    menu.message[0] = '\0';
+    build_rows();
+    if (page == PAGE_GAMES && menu.game_current >= 0)
+    {
+        /* The cursor starts on this boot's game. */
+        int rows = MENU_ROWS(MENU_GAMES_Y);
+        menu.cursor = menu.game_current;
+        if (menu.cursor >= rows)
+            menu.top = menu.cursor - rows / 2;
+        if (menu.rows > rows && menu.top > menu.rows - rows)
+            menu.top = menu.rows - rows;
+    }
+    reset_marquee();
+    redraw();
+}
+
+/* False on the main page: Back then closes the menu. */
+static bool close_page(void)
+{
+    if (!menu.depth)
+        return false;
+    menu.depth--;
+    menu.page = menu.stack[menu.depth].page;
+    menu.cursor = menu.stack[menu.depth].cursor;
+    menu.top = menu.stack[menu.depth].top;
+    menu.message[0] = '\0';
+    build_rows();
+    reset_marquee();
+    redraw();
+    return true;
 }
 
 static void close_menu(bool restore)
 {
-    struct menu next = menu;
-
-    next.open = false;
-    next.pending = PENDING_NONE;
-    update(&next);
+    menu.open = false;
+    menu.pending = PENDING_NONE;
+    p4_nano_lcd_menu_close(menu.saved);
     if (restore)
         pcsx_control_set_running(menu.was_running);
 }
 
-/* The message replaces the items until a button press. */
-__attribute__((format(printf, 3, 4)))
-static void show(struct menu *next, bool failed, const char *format, ...)
+static void resume(void)
 {
-    va_list args;
-
-    va_start(args, format);
-    vsnprintf(next->message, sizeof(next->message), format, args);
-    va_end(args);
-    next->failed = failed;
+    close_menu(false);
+    pcsx_control_set_running(true);
 }
 
-/* CROSS or START on the selected item. */
-static void activate(struct menu *next)
+static void move_cursor(int to)
 {
-    bool load = next->item == ITEM_LOAD;
+    int rows = MENU_ROWS(list_y());
 
-    switch (next->item)
+    menu.cursor = to;
+    if (menu.cursor < menu.top)
+        menu.top = menu.cursor;
+    if (menu.cursor >= menu.top + rows)
+        menu.top = menu.cursor - rows + 1;
+    if (menu.page == PAGE_GAMES)
+        reset_marquee();
+}
+
+static void set_frameskip(int frames, unsigned threshold)
+{
+    atomic_store(&frameskip_frames, frames);
+    atomic_store(&frameskip_threshold, threshold);
+    atomic_fetch_add(&frameskip_changes, 1);
+}
+
+/* Off, then Auto (it reads the speaker queue), then 1 to 9 */
+static void step_frameskip(int step)
+{
+    int order[FRAMESKIP_MAX + 2], count = 0, index = 0;
+
+    order[count++] = 0;
+    if (speaker())
+        order[count++] = PCSX_BOARD_FRAMESKIP_AUTO;
+    for (int n = 1; n <= FRAMESKIP_MAX; n++)
+        order[count++] = n;
+    for (int i = 0; i < count; i++)
+        if (order[i] == atomic_load(&frameskip_frames))
+            index = i;
+    set_frameskip(order[(index + count + step) % count], atomic_load(&frameskip_threshold));
+    /* Threshold shows only with Auto. */
+    build_rows();
+}
+
+static void step_threshold(int step)
+{
+    int threshold = (int)atomic_load(&frameskip_threshold) + step * THRESHOLD_STEP;
+
+    threshold = threshold < THRESHOLD_MIN ? THRESHOLD_MIN
+            : threshold > THRESHOLD_MAX ? THRESHOLD_MAX : threshold;
+    set_frameskip(atomic_load(&frameskip_frames), (unsigned)threshold);
+}
+
+/* Moves the cursor or changes the value under it. */
+static void direction(uint16_t buttons)
+{
+    bool right = buttons & PCSX_SERIAL_RIGHT;
+    int db;
+
+    if (!menu.rows)
+        return;
+    if (buttons & (PCSX_SERIAL_UP | PCSX_SERIAL_DOWN))
+        move_cursor((menu.cursor + (buttons & PCSX_SERIAL_UP ? menu.rows - 1 : 1)) % menu.rows);
+    else if (menu.page == PAGE_GAMES)
+    {
+        /* Left and Right turn a page of names. */
+        int rows = MENU_ROWS(MENU_GAMES_Y);
+        int to = right ? menu.cursor + rows : menu.cursor - rows;
+        move_cursor(to < 0 ? 0 : to >= menu.rows ? menu.rows - 1 : to);
+    }
+    else if (menu.items[menu.cursor] == ITEM_VOLUME)
+        p4_nano_audio_volume(right ? 1 : -1, &db);
+    else if (menu.items[menu.cursor] == ITEM_FRAMESKIP)
+        step_frameskip(right ? 1 : -1);
+    else if (menu.items[menu.cursor] == ITEM_THRESHOLD)
+        step_threshold(right ? 1 : -1);
+    else if (menu.items[menu.cursor] == ITEM_SLOT || menu.items[menu.cursor] == ITEM_SAVE
+            || menu.items[menu.cursor] == ITEM_LOAD)
+    {
+        if (menu.pending != PENDING_NONE)
+            return;
+        menu.slot = (menu.slot + (right ? 1 : MENU_SLOTS - 1)) % MENU_SLOTS;
+        menu.message[0] = '\0';
+        read_slot();
+    }
+    else
+        return;
+    redraw();
+}
+
+static void request_state(bool load)
+{
+    char text[40];
+
+    if (load && menu.slot_size < 0)
+    {
+        show("This slot is empty");
+        return;
+    }
+    /* Keep the result across later console requests. */
+    menu.ticket = pcsx_control_request_state(load, menu.slot, true);
+    if (!menu.ticket)
+    {
+        show("Busy");
+        return;
+    }
+    menu.pending = load ? PENDING_LOAD : PENDING_SAVE;
+    menu.request_slot = menu.slot;
+    snprintf(text, sizeof(text), "%s slot %u...", load ? "Loading" : "Saving", menu.slot);
+    show(text);
+}
+
+/* A on the cursor row */
+static void activate(void)
+{
+    if (!menu.rows)
+        return;
+    if (menu.page == PAGE_GAMES)
+    {
+        char folder[P4_NANO_GAME_NAME + 8];
+
+        /* Saved for every boot; the board restarts. */
+        snprintf(folder, sizeof(folder), "keep %s", menu.games[menu.cursor]);
+        show("Starting...");
+        p4_nano_game(folder);
+        show("Cannot start this game");
+        return;
+    }
+    switch (menu.items[menu.cursor])
     {
     case ITEM_RESUME:
-        close_menu(false);
-        pcsx_control_set_running(true);
-        return;
-    case ITEM_SLOT:
-        next->slot = (next->slot + 1) % 10;
+        resume();
         break;
     case ITEM_SAVE:
     case ITEM_LOAD:
-        /* Preserve the result across later console requests. */
-        next->ticket = pcsx_control_request_state(load, next->slot, true);
-        if (!next->ticket)
-        {
-            show(next, true, "%s busy", names[next->item]);
-            break;
-        }
-        next->pending = load ? PENDING_LOAD : PENDING_SAVE;
-        next->request_slot = next->slot;
-        show(next, false, "%s slot %u...", load ? "Loading" : "Saving", next->slot);
+        if (menu.pending == PENDING_NONE)
+            request_state(menu.items[menu.cursor] == ITEM_LOAD);
         break;
     case ITEM_RESET:
-        if (!pcsx_control_request_reset())
-        {
-            show(next, true, "Reset busy");
-            break;
-        }
-        /* The reset runs in the next frame. */
-        close_menu(false);
-        pcsx_control_set_running(true);
-        return;
+        if (menu.pending != PENDING_NONE || !pcsx_control_request_reset())
+            show("Busy");
+        else
+            /* The reset runs in the next frame. */
+            resume();
+        break;
+    case ITEM_GAME_LIST:
+        open_page(PAGE_GAMES);
+        break;
+    case ITEM_SETTINGS:
+        open_page(PAGE_SETTINGS);
+        break;
     default:
         break;
     }
-    update(next);
+}
+
+/* Applies a finished save or load. */
+static void poll_state(void)
+{
+    char text[40];
+    esp_err_t result;
+
+    /* Only this menu request's result */
+    if (menu.pending == PENDING_NONE || !pcsx_control_result(menu.ticket, &result))
+        return;
+    bool load = menu.pending == PENDING_LOAD;
+    menu.pending = PENDING_NONE;
+    if (load && result == ESP_OK)
+    {
+        resume();
+        return;
+    }
+    if (result == ESP_OK)
+        snprintf(text, sizeof(text), "Saved slot %u", menu.request_slot);
+    else
+        snprintf(text, sizeof(text), "%s slot %u failed", load ? "Load" : "Save",
+                menu.request_slot);
+    if (menu.request_slot == menu.slot)
+        read_slot();
+    show(text);
+}
+
+static bool open_menu(uint16_t buttons)
+{
+    /* Opening stops the game, which would interrupt the range. The menu
+       reads the card (game list, slot sizes) and saves states on it. */
+    if (pcsx_profile_quiet() || !p4_nano_sd_ready())
+        return false;
+    if (!menu.picture)
+    {
+        menu.picture = heap_caps_malloc(MENU_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        menu.saved = heap_caps_malloc(MENU_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        menu.games = heap_caps_malloc(MENU_GAMES * sizeof(*menu.games),
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!menu.picture || !menu.saved || !menu.games)
+        {
+            heap_caps_free(menu.picture);
+            heap_caps_free(menu.saved);
+            heap_caps_free(menu.games);
+            menu.picture = menu.saved = NULL;
+            menu.games = NULL;
+            ESP_LOGW(TAG, "Menu unavailable: no memory");
+            return false;
+        }
+    }
+    menu.was_running = pcsx_control_running();
+    pcsx_control_set_running(false);
+    /* The screen as it is, under the dimmed panel; black if not at hand */
+    if (p4_nano_lcd_menu_open(menu.saved) != ESP_OK)
+        memset(menu.saved, 0, MENU_BYTES);
+    menu.open = true;
+    menu.page = PAGE_MAIN;
+    menu.depth = menu.cursor = menu.top = 0;
+    menu.pending = PENDING_NONE;
+    menu.message[0] = '\0';
+    menu.held = buttons;
+    menu.repeat = 0;
+    menu.input_us = esp_timer_get_time();
+    menu.game_count = p4_nano_game_folders(menu.games, MENU_GAMES);
+    menu.game_current = current_game();
+    game_name();
+    build_rows();
+    read_slot();
+    reset_marquee();
+    redraw();
+    return true;
 }
 
 bool p4_nano_menu_toggle(uint16_t buttons)
 {
-    struct menu next = {0};
-
     if (menu.open)
     {
         close_menu(true);
         return true;
     }
-    /* Opening stops the game, which would interrupt the range. */
-    if (pcsx_profile_quiet())
-        return false;
-    next.open = true;
-    next.was_running = pcsx_control_running();
-    next.slot = menu.slot;
-    held = buttons;
-    pcsx_control_set_running(false);
-    update(&next);
-    return true;
+    return open_menu(buttons);
 }
 
 bool p4_nano_menu_input(uint16_t buttons)
 {
-    struct menu next = menu;
-    uint16_t pressed = buttons & ~held;
-
     if (!menu.open)
-        return false;
-    held = buttons;
+    {
+        bool open = (buttons & MENU_OPEN_KEYS) == MENU_OPEN_KEYS
+                && (closed_held & MENU_OPEN_KEYS) != MENU_OPEN_KEYS && pcsx_control_running();
+        closed_held = buttons;
+        return open && open_menu(buttons);
+    }
+    uint16_t pressed = buttons & ~menu.held;
+    int64_t now = esp_timer_get_time();
+
+    menu.held = buttons;
+    menu.input_us = now;
+    closed_held = buttons;
+    if (pressed & PCSX_SERIAL_B)
+    {
+        if (!close_page())
+            close_menu(true);
+        return true;
+    }
     if (pressed & PCSX_SERIAL_A)
     {
-        close_menu(true);
+        activate();
         return true;
     }
-    if ((pressed & (PCSX_SERIAL_B | PCSX_SERIAL_START)) && next.pending == PENDING_NONE)
+    menu.repeat &= buttons;
+    if (pressed & MENU_DIRECTIONS)
     {
-        activate(&next);
-        return true;
+        menu.repeat = pressed & MENU_DIRECTIONS;
+        menu.repeat_us = now + MENU_REPEAT_DELAY_US;
+        direction(menu.repeat);
     }
-    if (pressed & PCSX_SERIAL_LEFT)
-        next.item = (next.item + ITEMS - 1) % ITEMS;
-    if (pressed & PCSX_SERIAL_RIGHT)
-        next.item = (next.item + 1) % ITEMS;
-    if (pressed & PCSX_SERIAL_UP)
-        next.slot = (next.slot + 1) % 10;
-    if (pressed & PCSX_SERIAL_DOWN)
-        next.slot = (next.slot + 9) % 10;
-    if (pressed && next.pending == PENDING_NONE)
-        next.message[0] = '\0';
-    if (memcmp(&next, &menu, sizeof(next)))
-        update(&next);
     return true;
 }
 
@@ -189,93 +729,165 @@ void p4_nano_menu_close(void)
         close_menu(false);
 }
 
-bool p4_nano_menu_pending(void)
+bool p4_nano_menu_active(void)
 {
-    return menu.open && menu.pending != PENDING_NONE;
+    return menu.open;
 }
 
-void p4_nano_menu_poll(void)
+void p4_nano_menu_tick(void)
 {
-    struct menu next = menu;
-    esp_err_t result;
+    int64_t now = esp_timer_get_time();
 
-    /* Accept only this menu request's result. */
-    if (!p4_nano_menu_pending() || !pcsx_control_result(menu.ticket, &result))
+    if (!menu.open)
         return;
-    if (menu.pending == PENDING_LOAD && result == ESP_OK)
+    poll_state();
+    if (!menu.open)
+        return;
+    /* Buttons count as released once the host stops sending. */
+    if (now - menu.input_us > PCSX_SERIAL_HOLD_US)
+        menu.held = menu.repeat = 0;
+    if (menu.repeat && now >= menu.repeat_us)
     {
-        close_menu(false);
-        pcsx_control_set_running(true);
+        menu.repeat_us = now + MENU_REPEAT_US;
+        direction(menu.repeat);
         return;
     }
-    next.pending = PENDING_NONE;
-    if (result == ESP_OK)
-        show(&next, false, "Saved slot %u", next.request_slot);
-    else
-        show(&next, true, "%s slot %u failed", menu.pending == PENDING_LOAD ? "Load" : "Save",
-                next.request_slot);
-    update(&next);
+    const char *name = menu.page == PAGE_MAIN ? menu.name
+            : menu.page == PAGE_GAMES && menu.rows ? menu.games[menu.cursor] : NULL;
+    int box = menu.page == PAGE_MAIN ? P4_NANO_UI_PANEL_W - 20
+            : MENU_LIST_RIGHT - MENU_TEXT_X - (menu.cursor == menu.game_current
+                    ? 2 * P4_NANO_FONT_WIDTH : 0);
+    if (name && p4_nano_ui_marquee_step(&menu.marquee, p4_nano_ui_text_width(name), box, now))
+        redraw();
 }
 
 void p4_nano_menu_status(void)
 {
     if (menu.open)
-        ESP_LOGI(TAG, "Menu open, item=%s slot=%u", names[menu.item], menu.slot);
+        ESP_LOGI(TAG, "Menu open, page=%s item=%s slot=%u", page_names[menu.page],
+                menu.page == PAGE_GAMES ? (menu.rows ? menu.games[menu.cursor] : "none")
+                : menu.rows ? item_names[menu.items[menu.cursor]] : "none", menu.slot);
 }
 
-void p4_nano_menu_set_redraw(void (*function)(void))
+void p4_nano_menu_init(void)
 {
-    redraw = function;
-}
+    char text[8], *end;
 
-uint32_t p4_nano_menu_version(void)
-{
-    return __atomic_load_n(&version, __ATOMIC_RELAXED);
-}
-
-static void append(char *text, enum p4_nano_menu_style *style, int *length, const char *add,
-        enum p4_nano_menu_style kind)
-{
-    for (; *add && *length < P4_NANO_MENU_CHARS; add++, (*length)++)
+    frames_saved = 0;
+    if (p4_nano_setting_get("frameskip", text, sizeof(text)))
     {
-        text[*length] = *add;
-        style[*length] = kind;
+        long n = strtol(text, &end, 10);
+        if (!strcmp(text, "auto"))
+            frames_saved = PCSX_BOARD_FRAMESKIP_AUTO;
+        else if (end != text && !*end && n >= 1 && n <= FRAMESKIP_MAX)
+            frames_saved = (int)n;
     }
+    threshold_saved = THRESHOLD_DEFAULT;
+    if (p4_nano_setting_get("frameskip_threshold", text, sizeof(text)))
+    {
+        long n = strtol(text, &end, 10);
+        if (end != text && !*end && n >= THRESHOLD_MIN && n <= THRESHOLD_MAX)
+            threshold_saved = (unsigned)n / THRESHOLD_STEP * THRESHOLD_STEP;
+    }
+    set_frameskip(frames_saved, threshold_saved);
 }
 
-int p4_nano_menu_line(char text[P4_NANO_MENU_CHARS],
-        enum p4_nano_menu_style style[P4_NANO_MENU_CHARS])
+static void save(const char *key, const char *value)
 {
-    struct menu shown;
-    int length = 0;
+    int64_t start = esp_timer_get_time();
 
-    portENTER_CRITICAL(&lock);
-    shown = menu;
-    portEXIT_CRITICAL(&lock);
-    if (!shown.open)
-        return 0;
-    /* MENU [Resume]  Slot 3   Save   Load   Reset */
-    append(text, style, &length, "MENU ", P4_NANO_MENU_LABEL);
-    if (shown.message[0])
-    {
-        append(text, style, &length, " ", P4_NANO_MENU_LABEL);
-        append(text, style, &length, shown.message,
-                shown.failed ? P4_NANO_MENU_FAILED : P4_NANO_MENU_MESSAGE);
-        return length;
-    }
-    for (int i = 0; i < ITEMS; i++)
-    {
-        char name[8];
-        bool selected = i == (int)shown.item;
-        enum p4_nano_menu_style kind = selected ? P4_NANO_MENU_SELECTED : P4_NANO_MENU_ITEM;
+    if (p4_nano_setting_set(key, value))
+        ESP_LOGI(TAG, "Setting %s=%s saved in %u ms", key, value,
+                (unsigned)((esp_timer_get_time() - start + 500) / 1000));
+}
 
-        if (i == ITEM_SLOT)
-            snprintf(name, sizeof(name), "Slot %u", shown.slot);
+void p4_nano_menu_upkeep(void)
+{
+    int frames = atomic_load(&frameskip_frames);
+    unsigned threshold = atomic_load(&frameskip_threshold);
+    char text[12];
+
+    if ((frames == frames_saved && threshold == threshold_saved) || pcsx_profile_quiet())
+        return;
+    pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
+    if (frames != frames_saved)
+    {
+        if (frames == PCSX_BOARD_FRAMESKIP_AUTO)
+            snprintf(text, sizeof(text), "auto");
+        else if (frames)
+            snprintf(text, sizeof(text), "%d", frames);
         else
-            snprintf(name, sizeof(name), "%s", names[i]);
-        append(text, style, &length, selected ? "[" : " ", kind);
-        append(text, style, &length, name, kind);
-        append(text, style, &length, selected ? "] " : "  ", kind);
+            snprintf(text, sizeof(text), "off");
+        save("frameskip", text);
+        frames_saved = frames;
     }
-    return length;
+    if (threshold != threshold_saved)
+    {
+        snprintf(text, sizeof(text), "%u", threshold);
+        save("frameskip_threshold", text);
+        threshold_saved = threshold;
+    }
 }
+
+int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
+{
+    int frames = atomic_load(&frameskip_frames);
+    bool on;
+    const char *stretch;
+    /* Auto reads the speaker queue, so it runs only while the speaker plays;
+       turning the speaker on or off counts as a change. */
+    bool automatic = frames == PCSX_BOARD_FRAMESKIP_AUTO;
+    bool playing = automatic && p4_nano_audio_state(&on, &stretch) && on;
+
+    *threshold = atomic_load(&frameskip_threshold);
+    if (changes)
+        *changes = atomic_load(&frameskip_changes) * 2 + playing;
+    return automatic && !playing ? 0 : frames;
+}
+
+#else
+
+bool p4_nano_menu_toggle(uint16_t buttons)
+{
+    return false;
+}
+
+bool p4_nano_menu_input(uint16_t buttons)
+{
+    return false;
+}
+
+void p4_nano_menu_close(void)
+{
+}
+
+bool p4_nano_menu_active(void)
+{
+    return false;
+}
+
+void p4_nano_menu_tick(void)
+{
+}
+
+void p4_nano_menu_status(void)
+{
+}
+
+void p4_nano_menu_init(void)
+{
+}
+
+void p4_nano_menu_upkeep(void)
+{
+}
+
+int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
+{
+    *threshold = 0;
+    if (changes)
+        *changes = 0;
+    return 0;
+}
+
+#endif

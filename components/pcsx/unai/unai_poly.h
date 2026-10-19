@@ -52,6 +52,12 @@ int unai_poly_gouraud_d(uint16_t *dst, uint32_t count, const struct unai_poly_in
 int unai_poly_4bpp_gd(uint16_t *dst, uint32_t count, const struct unai_poly_inn *inn,
 	const int16_t (*dither)[4], int y, uint32_t mask);
 
+/* Compares the vector pass of unai_poly_4bpp_gd() with its C loop on test
+   spans and logs the result, the time and cycles per pixel. The first span
+   runs it on the drawing task. The pass works only after it passed; a
+   mismatch keeps it off. Returns 1 when it is in use, else 0. */
+int unai_poly_check(void);
+
 /* Draws count > 0 pixels of color, as a flat untextured polygon span
    without blending or mask check. */
 void unai_poly_fill(uint16_t *dst, uint32_t count, uint32_t color);

@@ -14,7 +14,17 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
 - For faster flashing, add `-b 2000000` after `-p PORT`.
 - The P4 Nano uses a 4 MiB app partition in `partitions_p4_nano.csv`.
 
-- SD card: FAT, SDMMC slot 0, powered by on-chip LDO channel 4.
+- SD card: FAT, SDMMC slot 0, powered by on-chip LDO channel 4 through a
+  switch on GPIO45 (high: off).
+  - A card init failure (timeout, bad response or CRC) turns the card off
+    for 500 ms with its pins low, then tries again; three attempts in all.
+  - Without a mounted card the LCD shows `SD card unavailable`. The console
+    command `sd retry` tries again and then starts the game. Settings are
+    read and saved only on a mounted card, so after a later mount the
+    speaker keeps its defaults until the next boot.
+  - `sd retry` works after a card init failure or a failed FAT mount. After
+    other failures, such as no memory, the card may stay registered, so the
+    LCD and the console ask for a restart instead.
   - Place each CUE and its BIN files in `/sdcard/roms/` or one folder below,
     such as `/sdcard/roms/Game Name/Game Name.cue`.
   - The first CUE by path name starts. Names starting with `.` are skipped.
@@ -41,12 +51,62 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
     finish before reusing the buffer.
   - Three panel buffers rotate. A task on CPU1 sends the newest frame,
     so emulation does not wait for the SPI.
+- Speaker: ES8311 DAC and NS4150B amplifier (`CONFIG_PCSX_P4_AUDIO`, default
+  on).
+  - I2C0 SDA 7, SCL 8 (address 0x18); I2S0 MCLK 13, BCLK 12, WS 10, DOUT 9;
+    amplifier enable GPIO 53.
+  - 44100 Hz, the SPU's rate, with MCLK from the APLL. The boot log prints
+    `Speaker: ES8311 44100 Hz, MCLK N Hz, volume N dB`.
+  - The left and right channels are mixed for the one speaker.
+  - The core mix is 6 dB lower to avoid clipping; the DAC volume makes up for
+    it.
+  - Sound goes to a 371 ms queue in PSRAM. A task on CPU1 (priority 6, above
+    the GPU thread and the LCD task) plays it in 10 ms blocks. Play starts
+    when 100 ms are queued.
+  - Frame pacing (`CONFIG_PCSX_FRAME_PACING`, default on with the speaker):
+    frames start at the game's frame rate, to the nearest 1 ms tick; the
+    deadlines add whole periods, so the mean rate is exact. The rate moves
+    by up to 0.5% to keep the queue near 100 ms. Late frames run back to
+    back for up to 12 frames; a queue clearly above 100 ms, or at 200 ms,
+    ends this at once.
+  - When the game cannot keep up (`CONFIG_PCSX_P4_AUDIO_STRETCH` sets the
+    boot choice):
+    - `wsola` (default): sound plays up to 2.5 times longer with its pitch
+      kept. Each 10 ms block starts where the sound best matches the last
+      one, within 3.6 ms, with a 5.8 ms crossfade. The stretch is real time
+      against the game's sound time (averaged over about 80 ms), corrected
+      toward 60 ms queued; it moves by at most 0.1 per block. At full speed
+      it stays 1 and samples play unchanged. A start fades in; a shortage
+      fades out.
+    - `rate`: below 90 ms queued, play is up to 6% slower, so pitch falls.
+    - `off`: sound plays unchanged.
+    - After a shortage, silence plays until 100 ms are queued again. Scenes
+      slower than the stretch play in short bursts.
+  - Stop, save, load, reset and resume drop queued sound. The DAC is muted
+    until 100 ms are queued again.
+  - Volume: 3 dB steps from -60 to 0 dB; -6 dB at first
+    (`CONFIG_PCSX_P4_AUDIO_VOLUME_DB`). Changed with the console or serial
+    commands.
+  - `/sdcard/settings.txt` keeps `volume=<dB>`, `audio=on|off` and
+    `audio_stretch=wsola|rate|off`. They are read at boot and saved 2 s
+    after the last change, between frames while the game runs and outside
+    measured ranges.
+  - With the speaker turned off (`audio off`), sound is dropped, nothing
+    stays queued, the DAC is muted, the amplifier is off and frames run at
+    the nominal rate.
+  - The codec's I2C interrupt runs from PSRAM
+    (`CONFIG_I2C_MASTER_ISR_HANDLER_IN_IRAM` off in the P4 defaults). It is
+    not registered IRAM-safe, and the app writes no flash while it runs, so
+    the cache stays on.
+  - Without the speaker, sound is dropped and frames run as fast as they can.
 - L1 data cache autoload: misses and hits in PSRAM outside VRAM load the next
   cache lines (`CONFIG_PCSX_P4_DCACHE_AUTOLOAD`, default PSRAM except VRAM).
   - Other choices: off, PS1 RAM, PS1 RAM with VRAM, and all PSRAM.
   - `CONFIG_PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY` loads them on misses only.
   - DMA writes into a covered area: PPA VRAM fills pause autoload; SD reads
     and screen captures drop the lines loaded during the DMA.
+- `CONFIG_PCSX_P4_PANIC_RECORDS` prints the memory, bus, cache and MSPI error
+  records before a panic report (default off).
 - `CONFIG_PCSX_GPU_THREAD` runs the GPU renderer on CPU1 (default off).
   - The emulator queues drawing commands. It waits where it needs results,
     such as VRAM reads and display updates.
@@ -101,6 +161,14 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
     and the folders. The boot log prints `Game source:`.
   - `info`: print the build version, the ELF SHA256 prefix, the app
     partition, and the `Game:` and `Game source:` lines of this boot.
+  - `sd`: print the SD card state. `sd retry`: mount the card again while
+    the board waits for one. Until a card is mounted, `file`, `game`,
+    `save` and `load` print `SD card unavailable`.
+  - `volume`, `volume +`, `volume -`: print the speaker volume, or change it
+    by 3 dB, as `Volume: N dB`. `status` also prints it.
+  - `audio`, `audio on`, `audio off`, `audio stretch wsola|rate|off`: print
+    or change the speaker state and the stretch, as `Audio: on, stretch
+    wsola`. A change drops queued sound.
   - `save [0-9]`, `load [0-9]`: save or load a state slot; the default is 0.
     Requests run between frames, including while stopped. Loading while
     stopped keeps the game stopped; the picture updates after `resume`.
@@ -113,8 +181,10 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
     Each message replaces the held buttons (RetroPad bits) and may carry one
     command. Buttons are released 500 ms after the last message.
   - Commands: save and load with a slot, status, home, screenshot, stop,
-    resume and reset. Each prints `SERIAL seq=N command=NAME slot=N
-    result=R`; save, load and reset also report completion.
+    resume, reset, and volume down and up. Each prints `SERIAL seq=N
+    command=NAME slot=N result=R`; save, load and reset also report
+    completion. Without a speaker, volume commands are `unsupported`.
+    Without a mounted SD card, save, load and home are `busy`.
   - A reset runs in the next frame, after `resume` while stopped;
     `Game reset at frame N` follows that frame. Until then, save, load and
     reset requests are busy. `p4-input.py cmd reset` checks the state first
@@ -137,18 +207,64 @@ python3 tools/p4-input.py PORT cmd save 1
     stopped). `tap`, `hold` and `seq` check the state first, and a sequence
     again after each command; they fail with exit status 3, or resume the
     game with `--resume`. With the menu open, buttons go to the menu.
-- Menu: serial `home` opens a line in the bottom status bar and stops the
-  game; `home` again closes it. Result `busy` inside a measured range.
-  - `MENU [Resume]  Slot 3   Save   Load   Reset`: LEFT and RIGHT select,
-    UP and DOWN change the slot (0-9), CROSS or START run the item, CIRCLE
-    closes. The game gets no buttons while the menu is open.
-  - Resume resumes the game. Save keeps the menu open and shows the result.
-    Load closes the menu and resumes after a successful load; a failure
-    stays shown. Reset closes the menu and resumes, so the reset runs.
-  - Closing with CIRCLE or `home` restores the state from before opening;
-    `resume` and `measure` close the menu first.
-  - `status` adds `Menu open, item=NAME slot=N` while it is open. The game
-    rows of the picture stay as they were.
+- Keyboard: `tools/serial-pad` sends keyboard and game controller input
+  over the console port (CMake and SDL2; macOS and Linux). The LCD shows the
+  game; the window takes the keys. Close other serial monitors first.
+
+```sh
+cmake -S tools/serial-pad -B build/serial-pad
+cmake --build build/serial-pad
+build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
+```
+
+  - Keys: arrows D-pad, Return Start, Backspace Select, Z Cross, X Circle,
+    C Square, V Triangle, A/S L1/R1, D/F L2/R2. Controllers: buttons by
+    position, triggers L2/R2, Guide home.
+  - F5 save and F8 load the slot (F6/F7 change it), Q home, F2 status, F10
+    stop or resume, Escape quits. `-` and `=` (also on the keypad) and the
+    first two buttons change the volume.
+  - The title shows the link (waiting, connected, stalled, closed), the
+    input bits, the slot, the volume (or `no speaker`) and the last save or
+    load result; the terminal shows the device log. `--reset` resets the
+    board first.
+  - Input starts after the board answers a status request. Buttons are sent
+    again every 100 ms and are 0 while the window has no focus.
+  - A full port does not block the window or quitting. The exit status is 1
+    after a port error.
+- Menu (`CONFIG_PCSX_P4_MENU`, on by default): serial `home`, or Select and
+  Start pressed together while the game runs, stops the game and opens a
+  full-screen menu over the dimmed picture; `home` again closes it. Result
+  `busy` inside a measured range or without a mounted SD card.
+  - UP and DOWN select (repeating after 300 ms, then every 80 ms); CIRCLE
+    (A) runs an item or opens its page; CROSS (B) goes back a page, or
+    closes the menu on the main page; LEFT and RIGHT change a value. The
+    game gets no buttons while the menu is open.
+  - Main page: Resume, Slot (0-9; LEFT and RIGHT also on Save State and
+    Load State), Save State, Load State, Reset Game, Game List, Settings. A
+    box shows whether the slot holds a state, and its size.
+  - Save keeps the menu open and shows the result in the bottom line. Load
+    closes the menu and resumes after a successful load; an empty slot or a
+    failure is shown. Reset closes the menu and resumes, so the reset runs.
+  - Game List: the folders in `/sdcard/roms/` that hold a CUE; `*` marks
+    this boot's game; long names scroll. CIRCLE saves the folder for every
+    boot, as `game keep FOLDER`, and restarts. LEFT and RIGHT turn a page.
+  - Settings: Frameskip Off, Auto (with a speaker) or 1-9 frames skipped
+    after each drawn one; Threshold (with Auto, 10-90% in 10% steps, 50% at
+    first): Auto skips a frame while the effective speaker queue is below
+    the threshold, at most 3 in a row. The queue level is measured against
+    100 ms and reduced by 5% of its original value for each 1% of stretch,
+    down to zero. A lower threshold allows more stretch before skipping.
+    Auto and fixed frameskip follow the game's display-address updates,
+    so some games display only half their frames. Skipping reduces drawing
+    work; emulation work still runs. Auto is off while the speaker is off.
+    Volume in 3 dB steps (with a speaker). Changes apply at once.
+    `/sdcard/settings.txt` keeps `frameskip=off|auto|1-9` and
+    `frameskip_threshold=N`, saved between frames after the menu closes.
+    Measured ranges run without frameskip; `measure` says so when it is on.
+  - Closing with CROSS or `home` restores the state from before opening;
+    `resume` and `measure` close the menu first. The status bars stay.
+  - `status` adds `Menu open, page=NAME item=NAME slot=N` while it is open.
+    Screenshots and `screencrc` show the menu.
 - Save states on SD:
   - `/sdcard/roms/Game/Game.cue` uses
     `/sdcard/states/ps1/Game/Game.state` for slot 0, `.state1` to `.state9`
@@ -157,8 +273,8 @@ python3 tools/p4-input.py PORT cmd save 1
     the same CUE path, matching state size and an intact checksum.
   - Writes use a temporary file. The previous slot remains in `.bak`
     during replacement and can be loaded if replacement was interrupted.
-  - Saving needs a temporary 4.25 MiB PSRAM buffer; loading needs two.
-    Failed loads restore the preceding core state.
+  - Saving and loading each need one temporary 4.25 MiB PSRAM buffer.
+    Rejected states leave the running game unchanged.
   - `CONFIG_PCSX_STATE_LOAD_SLOT` selects a slot to load at boot; `-1`
     disables it. Missing or invalid files are logged and normal boot continues.
   - Boot loads precede profiling. Range frame numbers then count frames

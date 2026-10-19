@@ -5,13 +5,14 @@
 - Boards (ESP32-P4 with 32 MiB PSRAM):
   - ESP-EMU (default build target): disc images from a host mount, video in a
     browser viewer.
-  - P4 Nano: 320x240 SPI LCD, SD card.
+  - P4 Nano: 320x240 SPI LCD, speaker, SD card.
 - Features on the P4 boards:
   - Optional RV32 dynamic recompiler.
   - Optional GPU thread on CPU1.
   - HLE BIOS; no BIOS file is needed.
   - Games and save states on the SD card.
-  - Serial input and a menu in the status bar.
+  - Speaker sound with frame pacing.
+  - Full-screen menu with a game list and settings.
   - Status overlay: CPU use, FPS, speed and memory, with code cache use
     when the dynamic recompiler is on.
 
@@ -76,9 +77,14 @@ tools/run-espemu.sh
 
 | Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano |
 | --- | --- | --- | --- |
+| `FRAME_PACING` | Pace frames to the game's rate | off | on |
 | `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 |
+| `P4_MENU` | Full-screen menu | - | on |
 | `P4_OSD` | Status overlay | - | on |
 | `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty |
+| `P4_AUDIO` | Speaker sound | - | on |
+| `P4_AUDIO_VOLUME_DB` | Volume at first boot (dB) | - | -6 |
+| `P4_AUDIO_STRETCH` | Sound when the game cannot keep up | - | wsola |
 | `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 |
 | `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 |
 | `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on |
@@ -88,14 +94,20 @@ tools/run-espemu.sh
 
 - SD card (FAT):
   - Games: `/sdcard/roms/Game Name/Game Name.cue` with its BIN files.
-    By default, the first CUE starts.
+    By default, the first CUE starts; the Game List changes it.
   - Save states: `/sdcard/states/ps1/Game Name/`.
-- Menu: `python3 tools/p4-input.py PORT cmd home`.
+  - Settings: `/sdcard/settings.txt`.
+- Menu: Select and Start together, or
+  `python3 tools/p4-input.py PORT cmd home`.
+  - Main page: Resume, Slot, Save State, Load State, Reset Game, Game List,
+    Settings.
+  - Frameskip: Off, Auto or a fixed skip from 1 to 9.
 - Console: a serial port at 2000000 baud. Common commands:
   - `status`, `stop`, `resume`, `screenshot`.
   - `save [0-9]`, `load [0-9]`, `game FOLDER`, `measure WARMUP FRAMES`.
-- Host tools in `tools/`: `p4-input.py`, `p4-state.py`, `p4-file.py`,
-  `p4-screenshot.py`, `p4-measure.py`.
+  - `volume +|-`.
+- Host tools in `tools/`: `p4-input.py`, `serial-pad`, `p4-state.py`,
+  `p4-file.py`, `p4-screenshot.py`, `p4-measure.py`.
   See [P4 boards](docs/p4-boards.md).
 
 ## License

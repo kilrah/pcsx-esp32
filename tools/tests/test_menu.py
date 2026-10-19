@@ -11,23 +11,27 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 
 HEADERS = {
-    "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n",
+    "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_FAIL -1\n"
+        "#define ESP_ERR_NO_MEM 0x101\n#define ESP_ERR_NOT_FOUND 0x105\n"
+        "static inline const char *esp_err_to_name(esp_err_t e) { (void)e; return \"\"; }\n",
     "esp_log.h": "void mock_log(const char *format, ...);\n"
-        "#define ESP_LOGI(tag, ...) mock_log(__VA_ARGS__)\n",
-    "freertos/FreeRTOS.h": "typedef int portMUX_TYPE;\n"
-        "#define portMUX_INITIALIZER_UNLOCKED 0\n"
-        "#define portENTER_CRITICAL(m) "
-        "while (__atomic_exchange_n(m, 1, __ATOMIC_ACQUIRE)) {}\n"
-        "#define portEXIT_CRITICAL(m) __atomic_store_n(m, 0, __ATOMIC_RELEASE)\n",
+        "#define ESP_LOGI(tag, ...) ((void)(tag), mock_log(__VA_ARGS__))\n"
+        "#define ESP_LOGW(tag, ...) ((void)(tag), mock_log(__VA_ARGS__))\n",
+    "esp_timer.h": "#include <stdint.h>\nint64_t esp_timer_get_time(void);\n",
+    "esp_heap_caps.h": "#include <stddef.h>\n#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\n"
+        "void *heap_caps_malloc(size_t size, unsigned caps);\nvoid heap_caps_free(void *p);\n",
+    "sdkconfig.h": "#define CONFIG_PCSX_P4_MENU 1\n",
 }
 
 # For menu_control_test.c: the real request queue and console parser.
 CONTROL_HEADERS = {
     **HEADERS,
-    "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_ERR_NO_MEM 0x101\n",
-    "esp_timer.h": "#include <stdint.h>\nint64_t esp_timer_get_time(void);\n",
-    "freertos/FreeRTOS.h": HEADERS["freertos/FreeRTOS.h"]
-        + "#define pdFALSE 0\n#define pdTRUE 1\n#define portMAX_DELAY 0xffffffffu\n"
+    "freertos/FreeRTOS.h": "typedef int portMUX_TYPE;\n"
+        "#define portMUX_INITIALIZER_UNLOCKED 0\n"
+        "#define portENTER_CRITICAL(m) "
+        "while (__atomic_exchange_n(m, 1, __ATOMIC_ACQUIRE)) {}\n"
+        "#define portEXIT_CRITICAL(m) __atomic_store_n(m, 0, __ATOMIC_RELEASE)\n"
+        "#define pdFALSE 0\n#define pdTRUE 1\n#define portMAX_DELAY 0xffffffffu\n"
         "#define pdMS_TO_TICKS(ms) (ms)\n",
     "freertos/event_groups.h": "#include <stdint.h>\n"
         "typedef uint32_t EventBits_t;\n"
@@ -40,9 +44,12 @@ CONTROL_HEADERS = {
         "int clear, int all, unsigned ticks);\n",
 }
 
+# The menu draws with these.
+UI_SOURCES = ["boards/p4_nano/p4_nano_ui.c", "boards/p4_nano/p4_nano_font.c"]
+
 
 class MenuTest(unittest.TestCase):
-    def build(self, root, headers, source, extra=()):
+    def build(self, root, headers, source, extra=(), sources=UI_SOURCES):
         for name, text in headers.items():
             (root / name).parent.mkdir(exist_ok=True)
             (root / name).write_text("#pragma once\n" + text)
@@ -54,10 +61,58 @@ class MenuTest(unittest.TestCase):
             "-I" + str(REPO / "boards/p4_nano"),
             "-I" + str(REPO / "boards/p4_nano/include"),
             "-I" + str(REPO / "components/pcsx_platform/include"),
-            str(REPO / "tools/tests" / source), "-o", str(binary),
+            str(REPO / "tools/tests" / source), *[str(REPO / path) for path in sources],
+            "-o", str(binary),
         ], capture_output=True, text=True)
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         return binary
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_ui(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = self.build(Path(directory), {}, "ui_test.c")
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS", result.stdout)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_frameskip_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = self.build(Path(directory), {}, "frameskip_test.c",
+                                ["-I" + str(REPO / "main")], ["main/pcsx_frameskip.c"])
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS", result.stdout)
+
+    def test_frontend_frameskip(self):
+        """The frontend answers the frameskip options from the board, reports
+        changes, and gives the core the speaker queue before each frame only
+        with a speaker (frameskip_test checks the answers)."""
+        frontend = (REPO / "main/pcsx_frontend.c").read_text()
+        get = frontend[frontend.index("case RETRO_ENVIRONMENT_GET_VARIABLE:"):]
+        self.assertLess(get.index("pcsx_frameskip_option(&frameskip, variable->key"),
+                        get.index('"pcsx_rearmed_bios"'))
+        update = frontend[frontend.index("case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:"):]
+        update = update[:update.index("return true;")]
+        self.assertIn("pcsx_frameskip_update(&frameskip, changes, pcsx_profile_quiet())", update)
+        status = frontend[frontend.index("case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:"):]
+        self.assertIn("callback && pcsx_board_audio() ? callback->callback : NULL",
+                      status[:status.index("}")])
+        loop = frontend[frontend.index("while (output_result == ESP_OK)"):]
+        self.assertLess(loop.index("audio_status(true, occupancy, occupancy < threshold);"),
+                        loop.index("retro_run();"))
+        # The stretch is read only for the report, which only Auto asks for:
+        # the core registers no callback for off and fixed frameskip.
+        self.assertEqual(frontend.count("pcsx_board_audio_stretch()"), 1)
+        report = loop[loop.index("if (audio_status)"):]
+        report = report[:report.index("audio_status(true, occupancy")]
+        self.assertIn("pcsx_frameskip_occupancy(pcsx_board_audio_fill(),\n"
+                      "                            pcsx_board_audio_stretch());", report)
+        core = (REPO / "components/pcsx/core/frontend/libretro.c").read_text()
+        register = core[core.index("static void retro_set_audio_buff_status_cb(void)"):]
+        register = register[:register.index("buf_status_cb.callback")]
+        self.assertEqual(register.count(
+            "environ_cb(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, NULL);"), 2)
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_menu(self):

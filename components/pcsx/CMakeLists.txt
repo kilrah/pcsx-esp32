@@ -160,7 +160,9 @@ if(CONFIG_IDF_TARGET_ESP32P4)
     if(NOT "$ENV{PCSX_BOARD}" STREQUAL "espemu")
         string(APPEND pcsx_isa "_xesploop_xespv")
         target_sources(${COMPONENT_LIB} PRIVATE "cspace/cspace_rgb565_esp_pie.S"
-            "mdec/mdec_rgb24.c" "mdec/mdec_rgb24_esp_pie.S")
+            "mdec/mdec_rgb24.c" "mdec/mdec_rgb24_esp_pie.S" "unai/unai_poly_esp_pie.S")
+        set_source_files_properties("unai/unai_poly.c"
+            PROPERTIES COMPILE_DEFINITIONS "PCSX_UNAI_PIE")
         set_source_files_properties("cspace/cspace_rgb565.c"
             PROPERTIES COMPILE_DEFINITIONS "PCSX_CSPACE_ESP_PIE")
         list(APPEND pcsx_mdec_defs "PCSX_MDEC_RGB24")

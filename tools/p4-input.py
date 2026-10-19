@@ -36,7 +36,7 @@ BUTTONS = {"B": 0, "Y": 1, "SELECT": 2, "START": 3, "UP": 4, "DOWN": 5, "LEFT": 
 # PlayStation names
 ALIASES = {"CROSS": "B", "CIRCLE": "A", "SQUARE": "Y", "TRIANGLE": "X", "L1": "L", "R1": "R"}
 COMMANDS = {"save": 1, "load": 2, "status": 3, "home": 7, "screenshot": 8, "stop": 9,
-            "resume": 10, "reset": 11}
+            "resume": 10, "reset": 11, "volume_down": 12, "volume_up": 13}
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 RESPONSE = re.compile(r"SERIAL seq=(\d+) command=(\S+) slot=(\d+) result=(\w+)")

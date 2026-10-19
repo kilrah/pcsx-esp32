@@ -218,21 +218,10 @@ esp_err_t pcsx_state_load(unsigned slot)
     }
     if (fclose(file) != 0)
         result = ESP_FAIL;
-    if (result == ESP_OK)
-    {
-        uint8_t *current = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!current)
-            result = ESP_ERR_NO_MEM;
-        else if (!retro_serialize(current, size))
-            result = ESP_FAIL;
-        else if (!retro_unserialize(data, size))
-        {
-            result = ESP_FAIL;
-            /* Do not resume a partially restored core. */
-            ESP_ERROR_CHECK(retro_unserialize(current, size) ? ESP_OK : ESP_FAIL);
-        }
-        heap_caps_free(current);
-    }
+    /* LoadState() returns failure before restoring the core
+       (tools/tests/test_state_core.py). */
+    if (result == ESP_OK && !retro_unserialize(data, size))
+        result = ESP_FAIL;
     heap_caps_free(data);
     if (result == ESP_OK)
         ESP_LOGI(TAG, "State loaded: %s", source);

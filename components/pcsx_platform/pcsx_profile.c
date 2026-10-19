@@ -47,9 +47,15 @@ struct window
     uint32_t read_calls, read_bytes, seek_calls, disc_errors;
     struct wait_site sites[WAIT_SITES];
     uint32_t other_site_us;
+    /* Speaker queue and stretch ratio after each frame; shortages, I2S send
+       queue overflows, stretched blocks and their time in the window */
+    uint32_t speaker_frames, speaker_ms_total, speaker_ms_min, underruns, overflows;
+    uint32_t stretch_blocks, stretch_us, stretch_max_us, ratio_total;
 };
 
 static struct window window;
+/* Speaker totals at the last frame */
+static struct pcsx_board_audio_stats speaker;
 static uint32_t code_used, code_size, code_flushes, code_compiles;
 static uint32_t total_frames, sequence, width, height, fps_millihz, sample_rate, region;
 static int64_t start_us;
@@ -244,6 +250,21 @@ void pcsx_profile_audio(unsigned frames)
     window.audio_frames += frames;
 }
 
+void pcsx_profile_speaker(const struct pcsx_board_audio_stats *stats)
+{
+    if (!window.speaker_frames++ || stats->queued_ms < window.speaker_ms_min)
+        window.speaker_ms_min = stats->queued_ms;
+    window.speaker_ms_total += stats->queued_ms;
+    window.ratio_total += stats->ratio_milli;
+    window.underruns += stats->underruns - speaker.underruns;
+    window.overflows += stats->overflows - speaker.overflows;
+    window.stretch_blocks += stats->stretch_blocks - speaker.stretch_blocks;
+    window.stretch_us += stats->stretch_us - speaker.stretch_us;
+    if (stats->stretch_max_us > window.stretch_max_us)
+        window.stretch_max_us = stats->stretch_max_us;
+    speaker = *stats;
+}
+
 void pcsx_profile_av(double fps, double rate, unsigned video_region)
 {
     fps_millihz = fps * 1000.0 + 0.5;
@@ -327,6 +348,14 @@ static void log_window(const char *tag, const struct window *w, uint32_t elapsed
         ESP_LOGI("pcsx_profile", "%sGPU_WAIT%s other=%.2f ms/frame/count", tag, text,
                 w->other_site_us / 1000.0 / w->frames);
     }
+    if (w->speaker_frames)
+        ESP_LOGI("pcsx_profile", "%sAUDIO queued_ms=%.1f min_ms=%"PRIu32" underruns=%"PRIu32
+                " i2s_ovf=%"PRIu32" ratio=%.3f wsola=%"PRIu32" wsola_us=%.1f/%"PRIu32
+                " wsola_ms_s=%.2f", tag, (double)w->speaker_ms_total / w->speaker_frames,
+                w->speaker_ms_min, w->underruns, w->overflows,
+                w->ratio_total / 1000.0 / w->speaker_frames, w->stretch_blocks,
+                w->stretch_blocks ? (double)w->stretch_us / w->stretch_blocks : 0.0,
+                w->stretch_max_us, elapsed ? w->stretch_us * 1000.0 / elapsed : 0.0);
 }
 
 #if !CONFIG_PCSX_PROFILE_NO_JSON

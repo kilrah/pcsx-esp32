@@ -14,6 +14,8 @@
 #include "pcsx_board.h"
 #include "pcsx_control.h"
 #include "pcsx_core_time.h"
+#include "pcsx_frameskip.h"
+#include "pcsx_pacing.h"
 #include "pcsx_vout.h"
 #include "unai_fill.h"
 #include "pcsx_profile.h"
@@ -28,6 +30,7 @@
 #include "spu_mix.h"
 #endif
 #include "mdec_run.h"
+#include "../plugins/dfsound/spu_config.h"
 #if CONFIG_PCSX_MDEC_RUN_SPLIT
 #include "mdec_split.h"
 #endif
@@ -59,9 +62,12 @@
 #endif
 
 /* Each yield waits for the next tick. */
-#define YIELD_INTERVAL_US 100000
+#define YIELD_INTERVAL_US 1000000
 
 static const struct retro_core_option_v2_definition *core_options;
+static struct pcsx_frameskip frameskip;
+/* The core's auto frameskip reads the speaker queue through this. */
+static retro_audio_buffer_status_callback_t audio_status;
 
 /* Runs in the task watchdog interrupt. */
 void esp_task_wdt_isr_user_handler(void)
@@ -117,7 +123,14 @@ static bool environment(unsigned command, void *data)
     case RETRO_ENVIRONMENT_GET_VARIABLE:
     {
         struct retro_variable *variable = data;
-        variable->value = NULL;
+        unsigned threshold;
+        uint32_t changes;
+        int frames = pcsx_board_frameskip(&threshold, &changes);
+
+        variable->value = pcsx_frameskip_option(&frameskip, variable->key, frames, threshold,
+                changes, pcsx_profile_quiet());
+        if (variable->value)
+            return true;
         if (strcmp(variable->key, "pcsx_rearmed_bios") == 0)
         {
             variable->value = "HLE";
@@ -153,8 +166,20 @@ static bool environment(unsigned command, void *data)
         return false;
     }
     case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
-        *(bool *)data = false;
+    {
+        unsigned threshold;
+        uint32_t changes;
+
+        pcsx_board_frameskip(&threshold, &changes);
+        *(bool *)data = pcsx_frameskip_update(&frameskip, changes, pcsx_profile_quiet());
         return true;
+    }
+    case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
+    {
+        const struct retro_audio_buffer_status_callback *callback = data;
+        audio_status = callback && pcsx_board_audio() ? callback->callback : NULL;
+        return !callback || audio_status;
+    }
     case RETRO_ENVIRONMENT_GET_CAN_DUPE:
         *(bool *)data = true;
         return true;
@@ -232,6 +257,7 @@ static void audio_sample(int16_t left, int16_t right)
 static size_t audio_batch(const int16_t *data, size_t frames)
 {
     pcsx_profile_audio(frames);
+    pcsx_board_audio_write(data, frames);
     return frames;
 }
 
@@ -271,6 +297,8 @@ static void drain_work(void)
 static esp_err_t state_action(bool load, unsigned slot)
 {
     pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
+    /* Sound from before the save or load is not played after it. */
+    pcsx_board_audio_flush();
     drain_work();
     esp_err_t result = load ? pcsx_state_load(slot) : pcsx_state_save(slot);
     if (load && result == ESP_OK)
@@ -306,6 +334,7 @@ static void range_check(struct pcsx_profile_state *state)
 static void reset_action(void)
 {
     pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
+    pcsx_board_audio_flush();
     drain_work();
     retro_reset();
     yield_us = esp_timer_get_time();
@@ -314,6 +343,8 @@ static void reset_action(void)
 
 static void quiesce(void)
 {
+    /* Stopped games are silent. */
+    pcsx_board_audio_flush();
     drain_work();
 #ifdef PCSX_MDEC_RGB24
     uint32_t fast, fallback;
@@ -357,6 +388,7 @@ esp_err_t pcsx_frontend_run(const char *path)
         return ESP_ERR_NOT_SUPPORTED;
 
     core_options = NULL;
+    audio_status = NULL;
     buttons = 0;
     output_result = ESP_OK;
     video_frames = 0;
@@ -371,6 +403,10 @@ esp_err_t pcsx_frontend_run(const char *path)
             info.library_name, info.library_version);
 
     retro_init();
+    /* Loud mixes clip at full scale; the speaker's DAC volume makes up the
+       6 dB. Without a speaker the mix stays as the core sets it. */
+    if (pcsx_board_audio())
+        spu_config.iVolume = 512;
     mdec_run_init();
 #ifdef PCSX_MDEC_RGB24
     /* Where MDEC decoding runs, before any MDEC output; the vector code
@@ -443,11 +479,31 @@ esp_err_t pcsx_frontend_run(const char *path)
             pcsx_profile_av(av.timing.fps, av.timing.sample_rate, retro_get_region());
             pcsx_core_time_hook();
             pcsx_profile_set_check(range_check);
+#if CONFIG_PCSX_FRAME_PACING
+            struct pcsx_pacing pacing;
+            pcsx_pacing_init(&pacing, av.timing.fps, esp_timer_get_time());
+#endif
             output_result = pcsx_profile_start(pcsx_board_profile, pcsx_board_drain_output);
             while (output_result == ESP_OK)
             {
                 if (pcsx_control_wait(quiesce, state_action, reset_action))
+                {
                     pcsx_profile_reset_window();
+                    /* Sound restarts muted once enough is queued. */
+                    pcsx_board_audio_flush();
+#if CONFIG_PCSX_FRAME_PACING
+                    pcsx_pacing_restart(&pacing, esp_timer_get_time());
+#endif
+                }
+                if (audio_status)
+                {
+                    unsigned threshold;
+                    unsigned occupancy = pcsx_frameskip_occupancy(pcsx_board_audio_fill(),
+                            pcsx_board_audio_stretch());
+
+                    pcsx_board_frameskip(&threshold, NULL);
+                    audio_status(true, occupancy, occupancy < threshold);
+                }
                 uint64_t io_start = pcsx_profile_io_time();
                 int64_t start = esp_timer_get_time();
                 retro_run();
@@ -457,16 +513,32 @@ esp_err_t pcsx_frontend_run(const char *path)
                 uint32_t core_us = io_us < run_us ? run_us - io_us : 0;
                 pcsx_profile_record(PCSX_PROFILE_CORE, core_us);
                 pcsx_core_time_frame(core_us);
-                /* The task watchdog needs the idle task to run. */
+                struct pcsx_board_audio_stats speaker;
+                if (pcsx_board_audio_stats(&speaker))
+                    pcsx_profile_speaker(&speaker);
+                pcsx_board_frame_end();
                 start = esp_timer_get_time();
+#if CONFIG_PCSX_FRAME_PACING
+                /* Waits for the frame's start time to the nearest tick; the
+                   deadlines add whole periods, so the mean rate stays exact.
+                   The idle task runs meanwhile. */
+                int64_t wait_us = pcsx_pacing_next(&pacing, start, pcsx_board_audio_balance(),
+                        pcsx_board_audio_fill());
+                TickType_t ticks = (wait_us + portTICK_PERIOD_MS * 500)
+                        / (portTICK_PERIOD_MS * 1000);
+                if (ticks)
+                {
+                    vTaskDelay(ticks);
+                    yield_us = esp_timer_get_time();
+                }
+#endif
+                /* The task watchdog needs the idle task to run. */
                 if (start - yield_us >= YIELD_INTERVAL_US)
                 {
                     vTaskDelay(1);
                     yield_us = esp_timer_get_time();
-                    pcsx_profile_record(PCSX_PROFILE_WAIT, yield_us - start);
                 }
-                else
-                    pcsx_profile_record(PCSX_PROFILE_WAIT, 0);
+                pcsx_profile_record(PCSX_PROFILE_WAIT, yield_us > start ? yield_us - start : 0);
 #if CONFIG_PCSX_RV32REC
                 uint32_t code_used, code_size, code_flushes, code_compiles;
                 rv32rec_code_usage(&code_used, &code_size, &code_flushes, &code_compiles);
@@ -482,6 +554,7 @@ esp_err_t pcsx_frontend_run(const char *path)
 
     retro_deinit();
     core_options = NULL;
+    audio_status = NULL;
     ESP_LOGI("pcsx", "Core shutdown complete");
     return result;
 }

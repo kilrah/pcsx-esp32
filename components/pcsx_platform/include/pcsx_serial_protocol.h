@@ -62,6 +62,9 @@ enum pcsx_serial_command
     PCSX_SERIAL_COMMAND_STOP = 9,
     PCSX_SERIAL_COMMAND_RESUME = 10,
     PCSX_SERIAL_COMMAND_RESET = 11,
+    /* Speaker volume by 3 dB */
+    PCSX_SERIAL_COMMAND_VOLUME_DOWN = 12,
+    PCSX_SERIAL_COMMAND_VOLUME_UP = 13,
 };
 
 #define PCSX_SERIAL_COMMAND_ID(command) ((command) & 0xffu)

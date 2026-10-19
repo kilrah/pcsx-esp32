@@ -92,7 +92,7 @@ class StateTest(unittest.TestCase):
                 (root / name).write_text("#pragma once\n" + text)
             source = (REPO / "boards/p4_nano/p4_nano_board.c").read_text()
             start = source.index("esp_err_t pcsx_board_state_path(")
-            end = source.index("/* Slot 0 has fixed pins", start)
+            end = source.index("\n}\n", start) + 3
             defines = "\n".join(line for line in source.splitlines()
                                 if line.startswith(("#define SD_MOUNT_PATH", "#define SD_GAME_DIR",
                                                     "#define SD_STATE_DIR")))

@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "pcsx_board.h"
 
 enum pcsx_profile_phase
 {
@@ -54,7 +55,7 @@ enum pcsx_profile_output
 {
     PCSX_PROFILE_OUT_CONVERT,
     PCSX_PROFILE_OUT_CONVERT_AGE,
-    /* Parts of a conversion; BLIT_RUN subtracts CPU1 idle and LCD task time. */
+    /* Parts of a conversion; BLIT_RUN subtracts CPU1 idle, LCD and speaker task time. */
     PCSX_PROFILE_OUT_WAIT,
     PCSX_PROFILE_OUT_CLEAR,
     PCSX_PROFILE_OUT_BLIT,
@@ -99,6 +100,8 @@ uint64_t pcsx_profile_io_time(void);
 void pcsx_profile_disc(enum pcsx_profile_disc_op op, int result);
 void pcsx_profile_video(bool duplicate, unsigned width, unsigned height);
 void pcsx_profile_audio(unsigned frames);
+/* Speaker stats after a frame; logged as AUDIO with each window. */
+void pcsx_profile_speaker(const struct pcsx_board_audio_stats *stats);
 void pcsx_profile_av(double fps, double sample_rate, unsigned region);
 esp_err_t pcsx_profile_start(pcsx_profile_sink sink, pcsx_profile_drain drain);
 /* Discards the current interval after a stop without resetting frame totals.

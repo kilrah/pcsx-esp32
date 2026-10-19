@@ -310,6 +310,58 @@ void pcsx_board_prefetch(const void *ram, size_t ram_size, const void *vram, siz
 {
 }
 
+/* No speaker: sound is dropped. */
+bool pcsx_board_audio(void)
+{
+    return false;
+}
+
+size_t pcsx_board_audio_write(const int16_t *stereo, size_t frames)
+{
+    return 0;
+}
+
+float pcsx_board_audio_balance(void)
+{
+    return 0.0f;
+}
+
+float pcsx_board_audio_fill(void)
+{
+    return 0.0f;
+}
+
+float pcsx_board_audio_stretch(void)
+{
+    return 1.0f;
+}
+
+void pcsx_board_audio_flush(void)
+{
+}
+
+bool pcsx_board_audio_stats(struct pcsx_board_audio_stats *stats)
+{
+    return false;
+}
+
+void *pcsx_board_audio_task(void)
+{
+    return NULL;
+}
+
+void pcsx_board_frame_end(void)
+{
+}
+
+int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
+{
+    *threshold = 0;
+    if (changes)
+        *changes = 0;
+    return 0;
+}
+
 void pcsx_board_drain_output(void)
 {
     fflush(stdout);

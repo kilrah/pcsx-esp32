@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-#include "p4_nano_menu.h"
 #include "p4_nano_osd.h"
 #include "pcsx_profile.h"
 
@@ -60,7 +59,6 @@ static const char *TAG = "p4_nano_osd";
 static temperature_sensor_handle_t sensor;
 static struct box boxes[BOXES];
 static int64_t start_us;
-static uint32_t menu_version;
 static uint32_t start_sent, start_frames;
 static configRUN_TIME_COUNTER_TYPE idle[portNUM_PROCESSORS];
 
@@ -128,32 +126,12 @@ static void draw_box(uint16_t *bar, const struct box *box, enum box_place place)
     draw_text(bar, x0, box->text, box->color, box->length);
 }
 
-/* An open menu takes the bottom bar. */
 void p4_nano_osd_draw(uint16_t *top, uint16_t *bottom)
 {
-    static const uint16_t colors[] = {
-        [P4_NANO_MENU_LABEL] = COLOR_LABEL,
-        [P4_NANO_MENU_ITEM] = COLOR_GOOD,
-        [P4_NANO_MENU_SELECTED] = COLOR_WARN,
-        [P4_NANO_MENU_MESSAGE] = COLOR_GOOD,
-        [P4_NANO_MENU_FAILED] = COLOR_BAD,
-    };
-    /* Only the LCD task draws. */
-    static char text[P4_NANO_MENU_CHARS];
-    static enum p4_nano_menu_style style[P4_NANO_MENU_CHARS];
-    static uint16_t color[P4_NANO_MENU_CHARS];
-    int length = p4_nano_menu_line(text, style);
-
     memset(top, 0, P4_NANO_OSD_ROWS * OSD_WIDTH * 2);
     memset(bottom, 0, P4_NANO_OSD_ROWS * OSD_WIDTH * 2);
     for (int i = 0; i < BOXES; i++)
-        if (i == BOX_TOP_LEFT || i == BOX_TOP_RIGHT)
-            draw_box(top, &boxes[i], i);
-        else if (!length)
-            draw_box(bottom, &boxes[i], i);
-    for (int c = 0; c < length; c++)
-        color[c] = colors[style[c]];
-    draw_text(bottom, 0, text, color, length);
+        draw_box(i == BOX_TOP_LEFT || i == BOX_TOP_RIGHT ? top : bottom, &boxes[i], i);
 }
 
 bool p4_nano_osd_update(uint32_t sent)
@@ -163,12 +141,8 @@ bool p4_nano_osd_update(uint32_t sent)
     unsigned cpu[2] = {0, 0};
     float celsius = 0;
 
-    uint32_t version = p4_nano_menu_version();
-    bool menu = version != menu_version;
-
-    menu_version = version;
     if (start_us && elapsed < OSD_PERIOD_US)
-        return menu;
+        return false;
 
     uint32_t frames = pcsx_profile_frame_count();
     uint32_t rate = pcsx_profile_rate_millihz();
@@ -244,7 +218,7 @@ bool p4_nano_osd_update(uint32_t sent)
 
     bool changed = memcmp(next, boxes, sizeof(boxes)) != 0;
     memcpy(boxes, next, sizeof(boxes));
-    return changed || menu;
+    return changed;
 }
 
 void p4_nano_osd_init(void)
