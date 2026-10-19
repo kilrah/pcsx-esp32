@@ -20,8 +20,8 @@
 - `components/pcsx/core/`: upstream PCSX ReARMed (subtree); `deps/` holds
   its submodules.
 - `components/pcsx/rv32rec/`: RV32 dynamic recompiler.
-- `components/pcsx/unai/`, `vram/`, `cspace/`, `mdec/`: P4 fast
-  paths for polygons, VRAM writes, color conversion and MDEC output.
+- `components/pcsx/unai/`, `spu/`, `vram/`, `cspace/`, `mdec/`: P4 fast
+  paths for polygons, sound mixing, VRAM writes, color conversion and MDEC output.
 - `main/`: application and libretro frontend.
 - `components/pcsx_platform/`: board interface and profiling.
 - `boards/`: `espemu`, `p4_nano`.

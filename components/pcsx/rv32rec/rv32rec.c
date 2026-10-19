@@ -67,6 +67,7 @@ struct step {
 	u32 pc;
 	u8 *body;	/* NULL: pc needs the interpreter */
 	u8 valid;
+	u8 recent;	/* used after the other entry of its set */
 };
 
 static struct {
@@ -76,7 +77,7 @@ static struct {
 	/* RAM word -> block body address, 0 if none; read by generated code */
 	u32 *blocks;
 	u32 *code_bits;		/* RAM words read by translated blocks */
-	u8 page_code[PAGES];
+	u8 page_code[PAGES];	/* RV32REC_PAGE_* */
 	struct link *links;
 	u32 link_head[PAGES];
 	u32 link_free, link_used;
@@ -296,7 +297,8 @@ static void flush_all(void)
 	rec.code_ptr = rec.code_start;
 	memset(rec.blocks, 0, RAM_WORDS * sizeof(*rec.blocks));
 	memset(rec.code_bits, 0, RAM_WORDS / 8);
-	memset(rec.page_code, 0, sizeof(rec.page_code));
+	for (unsigned p = 0; p < PAGES; p++)
+		rec.page_code[p] &= ~RV32REC_PAGE_CODE;
 	memset(rec.link_head, 0xff, sizeof(rec.link_head));
 	rec.link_free = NO_LINK;
 	rec.link_used = 0;
@@ -308,11 +310,38 @@ static void flush_all(void)
 	STAT(flushes, 1);
 }
 
+_Static_assert(PSXM_SHIFT >= 12, "a LUT entry spans whole pages");
+
+/* Sets RV32REC_PAGE_NOWRITE from the write LUT: on the pages that some
+   alias in KUSEG, KSEG0 or KSEG1 does not write as RAM. */
+static void page_write(void)
+{
+	static const u32 segs[] = { 0, 0x80000000, 0xa0000000 };
+	const uintptr_t *lut = psxRegs.ptrs.memWLUT;
+	uintptr_t ram = (uintptr_t)psxRegs.ptrs.psxM;
+	u32 step = 1u << PSXM_SHIFT, n = step / (PAGE_WORDS * 4);
+
+	for (u32 off = 0; off < 0x200000; off += step) {
+		u8 *page = &rec.page_code[off / (PAGE_WORDS * 4)];
+		u8 bit = 0;
+
+		for (u32 m = 0; m < 0x800000; m += 0x200000)
+			for (unsigned s = 0; s < 3; s++) {
+				u32 a = segs[s] + m + off;
+
+				if (!lut || lut[a >> PSXM_SHIFT] != ram + off - a)
+					bit = RV32REC_PAGE_NOWRITE;
+			}
+		for (u32 p = 0; p < n; p++)
+			page[p] = (page[p] & RV32REC_PAGE_CODE) | bit;
+	}
+}
+
 static void invalidate_page(u32 page)
 {
 	memset(&rec.blocks[page * PAGE_WORDS], 0, PAGE_WORDS * sizeof(*rec.blocks));
 	memset(&rec.code_bits[page * PAGE_WORDS / 32], 0, PAGE_WORDS / 8);
-	rec.page_code[page] = 0;
+	rec.page_code[page] &= ~RV32REC_PAGE_CODE;
 	for (unsigned s = 0; s < STEPS; s++) {
 		u32 w;
 
@@ -338,23 +367,23 @@ static void irq_check(psxRegisters *regs)
 		regs->next_interupt = regs->cycle;
 }
 
-/* Instructions until an event is due, at least 0. */
+/* Cap the lookahead to keep the division 32-bit. */
+#define BUDGET_CYCLES 0x7fff
+
+/* Instructions to the next event or lookahead limit; at least 0. */
 static s32 budget(const psxRegisters *regs)
 {
 	s32 d = regs->next_interupt - regs->cycle;
 	u32 step = regs->subCycleStep;
-	u64 need;
 
 	if (rec_callback)
 		return 0;
 	if (d <= 0)
 		return 0;
+	if (d > BUDGET_CYCLES)
+		d = BUDGET_CYCLES;
 	/* The smallest n with subCycle + n * step >= d << 16 */
-	need = ((u64)d << 16) - regs->subCycle;
-	if (need < 0x80000000u)
-		return ((u32)need + step - 1) / step;
-	need = (need + step - 1) / step;
-	return need < 0x7fffffff ? (s32)need : 0x7fffffff;
+	return (((u32)d << 16) - regs->subCycle + step - 1) / step;
 }
 
 /* Set by memory helpers for generated code. */
@@ -677,9 +706,10 @@ COP2_HELPER(cop2_cfc2, regs->CP2C.r[rd])
 COP2_HELPER(cop2_mtc2, (MTC2(&regs->CP2, value, rd), 0))
 COP2_HELPER(cop2_ctc2, (CTC2(&regs->CP2, value, rd), 0))
 
-/* A GTE command as psxCOP2_stall() runs it; regs is psxRegs, which
+/* A GTE command as psxCOP2_stall() runs it, with the handler that
+   gteDispatch() selects (gte_select()); regs is psxRegs, which
    gteCheckStall() uses. The stall stays in the cycle count. */
-static void cop2_cmd(psxRegisters *regs, u32 code, u32 n)
+static void cop2_cmd(psxRegisters *regs, u32 code, u32 n, gte_handler *h)
 {
 	u32 cycle = regs->cycle, next = regs->next_interupt;
 
@@ -687,7 +717,7 @@ static void cop2_cmd(psxRegisters *regs, u32 code, u32 n)
 	add_insns(regs, n);
 	if (!Config.DisableStalls)
 		gteCheckStall(code & 0x3f);
-	gteDispatch(&regs->CP2, code);
+	h(&regs->CP2, code);
 	add_insns(regs, -(s32)n);
 	if (regs->cycle != cycle || regs->next_interupt != next)
 		rec_budget = budget(regs);
@@ -735,6 +765,20 @@ static u32 hilo_stall(psxRegisters *regs, int lo, u32 n)
 	if (regs->cycle != cycle || regs->next_interupt != next)
 		rec_budget = budget(regs);
 	return v;
+}
+
+/* The handler gteDispatch() runs for a command; itself for commands
+   without one */
+static gte_handler *gte_select(u32 code)
+{
+	gte_handler *h = gteGetHandler(code);
+
+	return h ? h : gteDispatch;
+}
+
+static u32 gte_handler_addr(u32 code)
+{
+	return (uintptr_t)gte_select(code);
 }
 
 static u32 md_mfhi(psxRegisters *regs, u32 unused, u32 n)
@@ -828,6 +872,33 @@ static void run_block(psxRegisters *regs, u8 *body)
 
 static u8 *compile_step(u32 pc, u32 word, int *keep);
 
+/* Step blocks are kept in sets of two, indexed by a hash of the pc: they
+   are mostly at page-end words, whose low pc bits are equal. */
+static struct step *step_set(u32 pc)
+{
+	return &rec.steps[2 * ((pc >> 2 ^ pc >> 10) & (STEPS / 2 - 1))];
+}
+
+/* The step entry of pc, or NULL */
+static struct step *step_find(u32 pc)
+{
+	struct step *set = step_set(pc);
+
+	for (int k = 0; k < 2; k++)
+		if (set[k].valid && set[k].pc == pc)
+			return &set[k];
+	return NULL;
+}
+
+/* Marks s as used after the other entry of its set. */
+static void step_use(struct step *s)
+{
+	struct step *set = step_set(s->pc);
+
+	set[0].recent = s == &set[0];
+	set[1].recent = s == &set[1];
+}
+
 /* Runs the instruction at pc, entered with pending loads, and a branch's
    slot: its step block, or one interpreter instruction. Returns the exit
    as run_code() does, or -1 after the interpreter. */
@@ -837,19 +908,23 @@ static int run_step(psxRegisters *regs)
 	u8 *body = NULL;
 
 	if (!(pc & 3) && ram_word(pc, &word) && !rec.failed) {
-		struct step *s = &rec.steps[pc >> 2 & (STEPS - 1)];
+		struct step *s = step_find(pc);
 
-		if (!s->valid || s->pc != pc) {
+		if (!s) {
 			int keep;
 
 			body = compile_step(pc, word, &keep);
-			s = &rec.steps[pc >> 2 & (STEPS - 1)];
+			/* An empty entry, else the one used least recently */
+			s = step_set(pc);
+			if (s[0].valid && (!s[1].valid || s[0].recent))
+				s++;
 			s->pc = pc;
 			s->body = body;
 			/* A failed publication tries again next time. */
 			s->valid = keep && !rec.failed;
 		} else
 			body = s->body;
+		step_use(s);
 	}
 	if (!body || rec.failed) {
 		STAT(step_int, 1);
@@ -949,7 +1024,7 @@ static u8 *compile(u32 pc, u32 word)
 		for (w = word + (s32)(rv32rec_ff_lo - pc) / 4;
 		     w < word + (s32)(rv32rec_ff_hi - pc) / 4; w++)
 			rec.code_bits[w / 32] |= 1u << (w % 32);
-	rec.page_code[word / PAGE_WORDS] = 1;
+	rec.page_code[word / PAGE_WORDS] |= RV32REC_PAGE_CODE;
 	/* A mirror address of the same code */
 	if (rec.blocks[word])
 		unlink_block(word / PAGE_WORDS,
@@ -1000,7 +1075,7 @@ static u8 *compile_step(u32 pc, u32 word, int *keep)
 		covered = count;
 	for (w = word; w < word + covered; w++)
 		rec.code_bits[w / 32] |= 1u << (w % 32);
-	rec.page_code[word / PAGE_WORDS] = 1;
+	rec.page_code[word / PAGE_WORDS] |= RV32REC_PAGE_CODE;
 	if (!n)
 		return NULL;
 	rec.code_ptr = out + ((n + 3) & ~(size_t)3);
@@ -1025,12 +1100,18 @@ static attr_unused int code_setup(u8 *code, u32 addr, size_t size)
 {
 	size_t n;
 
-	rec.blocks = calloc(RAM_WORDS, sizeof(*rec.blocks));
-	rec.code_bits = calloc(RAM_WORDS / 32, sizeof(*rec.code_bits));
-	rec.links = malloc(LINKS * sizeof(*rec.links));
-	if (!rec.blocks || !rec.code_bits || !rec.links) {
-		tables_free();
-		return 0;
+	if (rec.blocks) {
+		/* Kept by jit_clear() */
+		memset(rec.blocks, 0, RAM_WORDS * sizeof(*rec.blocks));
+		memset(rec.code_bits, 0, RAM_WORDS / 8);
+	} else {
+		rec.blocks = calloc(RAM_WORDS, sizeof(*rec.blocks));
+		rec.code_bits = calloc(RAM_WORDS / 32, sizeof(*rec.code_bits));
+		rec.links = malloc(LINKS * sizeof(*rec.links));
+		if (!rec.blocks || !rec.code_bits || !rec.links) {
+			tables_free();
+			return 0;
+		}
 	}
 	rec.code = code;
 	rec.code_addr = addr;
@@ -1039,6 +1120,7 @@ static attr_unused int code_setup(u8 *code, u32 addr, size_t size)
 	rec.code_start = rec.code_ptr = code + ((n + 3) & ~(size_t)3);
 	rec.env.bios_check = psxRegs.biosBranchCheck;
 	rec.env.page_code = (uintptr_t)rec.page_code;
+	page_write();
 	rec.env.blocks = (uintptr_t)rec.blocks;
 	return rv32rec_exec_publish(code, n);
 }
@@ -1064,6 +1146,16 @@ static attr_unused void resident_setup(void)
 	rec.code_start = rec.code_ptr = rec.code_start + ((n + 3) & ~(size_t)3);
 }
 
+/* The stall routines for subCycleStep: 32-bit up to RV32REC_STEP32 */
+static void stall_pick(void)
+{
+	int wide = psxRegs.subCycleStep > RV32REC_STEP32;
+
+	rec.env.stall = rec.env.stall_at[wide];
+	rec.env.stall_cmd = rec.env.stall_cmd_at[wide];
+	rec.env.step1 = psxRegs.subCycleStep >= 0x10000;
+}
+
 /* Publishes shared routines after the resident code, outside the flushed
    region. Returns 0 on failure. */
 static attr_unused int shared_setup(void)
@@ -1074,7 +1166,23 @@ static attr_unused int shared_setup(void)
 	if (!n || !rv32rec_exec_publish(rec.code_start, n))
 		return 0;
 	rec.code_start = rec.code_ptr = rec.code_start + ((n + 3) & ~(size_t)3);
+	stall_pick();
 	return 1;
+}
+
+/* Keeps the code buffer and tables across Init/Shutdown to avoid
+   fragmenting PSRAM. They remain allocated while using the interpreter. */
+static void jit_clear(void)
+{
+	u8 *code = rec.code;
+	u32 *blocks = rec.blocks, *code_bits = rec.code_bits;
+	struct link *links = rec.links;
+
+	memset(&rec, 0, sizeof(rec));
+	rec.code = code;
+	rec.blocks = blocks;
+	rec.code_bits = code_bits;
+	rec.links = links;
 }
 
 #if HAVE_JIT
@@ -1245,7 +1353,8 @@ static void jit_free(void)
 
 static void jit_init(void)
 {
-	rec.code = rv32rec_exec_alloc(CODE_SIZE);
+	if (!rec.code)
+		rec.code = rv32rec_exec_alloc(CODE_SIZE);
 	if (!rec.code) {
 		SysPrintf("RV32 recompiler: out of memory, using the interpreter\n");
 		return;
@@ -1284,7 +1393,8 @@ static void jit_init(void)
 	SysPrintf("RV32 recompiler: not an RV32 host, using the interpreter\n");
 }
 
-static void jit_free(void)
+/* Host tests free the tables. */
+static attr_unused void jit_free(void)
 {
 	tables_free();
 	memset(&rec, 0, sizeof(rec));
@@ -1518,7 +1628,7 @@ static u32 ff_run(psxRegisters *regs, u32 pass, u32 s3, u32 s4)
 		u32 a = r[d->reg] + d->off, w;
 		u8 *rp;
 
-		/* The store's fast path: mapped, aligned, no code in the page */
+		/* The store's fast path: mapped, aligned, no page_code bit */
 		if ((a & 3) || !ram_word(a, &w) || rec.page_code[w / PAGE_WORDS]
 		    || !psxm_(&cp, regs, a, 1) || !psxm_(&rp, regs, a, 0) || rp != cp)
 			return ff_off(d, s3);
@@ -1614,6 +1724,11 @@ static void env_setup(void)
 	rec.env.cop2[2] = (uintptr_t)cop2_mtc2;
 	rec.env.cop2[3] = (uintptr_t)cop2_ctc2;
 	rec.env.gte = (uintptr_t)cop2_cmd;
+	rec.env.gte_handler = gte_handler_addr;
+	rec.env.gte_cycles = gte_cycletab;
+#ifndef RV32REC_NO_RVC
+	rec.env.rvc = 1;
+#endif
 	rec.env.store_partial[0] = (uintptr_t)store_swl;
 	rec.env.store_partial[1] = (uintptr_t)store_swr;
 	rec.env.cop2_mem[0] = (uintptr_t)cop2_lwc2;
@@ -1624,8 +1739,7 @@ static void env_setup(void)
 	rec.env.budget = (uintptr_t)&rec_budget;
 	rec.env.fault = (uintptr_t)&rec_fault;
 	rec.env.pend = (uintptr_t)rec_pend;
-	/* psxMemInit() runs before rec_init(); psxShutdown() frees the code
-	   before the memory. */
+	/* Guest RAM may move between Shutdown() and Init(). */
 	rec.env.ram = (uintptr_t)psxRegs.ptrs.psxM;
 	rec.env.hw = (uintptr_t)psxRegs.ptrs.psxH;
 	rec.env.precise = Config.PreciseExceptions;
@@ -1636,7 +1750,7 @@ static int rec_init(void)
 {
 	int ret = psxInt.Init();
 
-	jit_free();
+	jit_clear();
 	env_setup();
 	if (ret == 0)
 		jit_init();
@@ -1646,6 +1760,7 @@ static int rec_init(void)
 static void rec_reset(void)
 {
 	flush_all();
+	page_write();
 	psxInt.Reset();
 }
 
@@ -1848,7 +1963,7 @@ static void rec_clear(u32 addr, u32 size)
 		left = PAGE_WORDS - word % PAGE_WORDS;
 		if (left > n)
 			left = n;
-		if (rec.page_code[page]) {
+		if (rec.page_code[page] & RV32REC_PAGE_CODE) {
 			for (w = word; w < word + left; w++) {
 				if (rec.code_bits[w / 32] & (1u << (w % 32))) {
 					invalidate_page(page);
@@ -1866,6 +1981,11 @@ static void rec_notify(enum R3000Anote note, void *data)
 	/* The interpreter may run an instruction before a save. */
 	assert(note != R3000ACPU_NOTIFY_BEFORE_SAVE || !rec_depth);
 	switch (note) {
+	case R3000ACPU_NOTIFY_CACHE_ISOLATED:
+	case R3000ACPU_NOTIFY_CACHE_UNISOLATED:
+		/* psxMemOnIsolate() changes the write LUT before this. */
+		page_write();
+		break;
 	case R3000ACPU_NOTIFY_AFTER_LOAD:
 		/* HLE calls pass data around their nested execution. */
 		if (data == NULL)
@@ -1875,6 +1995,7 @@ static void rec_notify(enum R3000Anote note, void *data)
 		break;
 	case R3000ACPU_NOTIFY_AFTER_LOAD_STATE:
 		flush_all();
+		page_write();
 		psxRegs.next_interupt = psxRegs.cycle;
 		break;
 	default:
@@ -1884,6 +2005,18 @@ static void rec_notify(enum R3000Anote note, void *data)
 	/* Instructions that ran there may have unmasked a pending IRQ. */
 	if (note == R3000ACPU_NOTIFY_BEFORE_SAVE && rec.enabled)
 		irq_check(&psxRegs);
+}
+
+/* After a subCycleStep change: generated code holds the stall routines'
+   addresses and relies on step1, so another choice drops blocks. */
+static void stall_select(void)
+{
+	uintptr_t stall = rec.env.stall;
+	uint8_t step1 = rec.env.step1;
+
+	stall_pick();
+	if (rec.env.stall != stall || rec.env.step1 != step1)
+		flush_all();
 }
 
 static void rec_apply_config(void)
@@ -1903,11 +2036,12 @@ static void rec_apply_config(void)
 		rec.env.hle = !!Config.HLE;
 	}
 	psxInt.ApplyConfig();
+	stall_select();
 }
 
 static void rec_shutdown(void)
 {
-	jit_free();
+	jit_clear();
 	psxInt.Shutdown();
 }
 

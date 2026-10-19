@@ -78,6 +78,25 @@ struct rv32_leave {
 enum { RV32_SITE_SLOW, RV32_SITE_TRAP, RV32_SITE_EXEC };
 
 #ifdef RV32REC_TEST
+/* Plan facts of the last translation, per guest word: the register written
+   and its version, the access class (0 none, 1 constant address, 2 sp
+   offset from the block entry, 3 other), width, store flag, and the
+   address or sp offset. */
+struct rv32_fact {
+	uint8_t def, ver, mem, width, store;
+	uint32_t addr;
+};
+unsigned rv32rec_plan_facts(struct rv32_fact *out, unsigned max);
+/* Loads pending at the boundary before word b of the last translation:
+   ready (applied by word b) and delay (by the word after), 0 for none.
+   With branch, by the interpreter's rules alone (the state at a branch's
+   exits); else after the emitter's choices (early writes), 255 where only
+   a path that left the block leads. */
+void rv32rec_plan_pending(unsigned b, int branch, int *ready, int *delay);
+/* Nonzero when the branch at word i wrote its delay slot load at once on
+   the taken path (an exit through a later link then has no pending load). */
+int rv32rec_plan_taken_early(unsigned i);
+
 /* Sites and exits of the last translation */
 struct rv32_meta {
 	unsigned nsite, nleave;

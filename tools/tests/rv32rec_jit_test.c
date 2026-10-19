@@ -6,6 +6,8 @@
 
 /* Includes the dispatcher and private block metadata. */
 #include "../../components/pcsx/rv32rec/rv32rec.c"
+#include "../../components/pcsx/rv32rec/rv32rec_contract.h"
+#include "../../components/pcsx/rv32rec/rv32rec_rvc.h"
 #include "psxevents.h"
 #include "psxhw.h"
 
@@ -18,6 +20,8 @@ static u8 code_buf[3 << 20];
 static u32 stop_cycle;
 static u8 hw_regs[0x10000];
 static int dma_irq_test, stop_after_dma_write, irq_continue, syscall_test;
+/* Stores to DMA6 CHCR and BCR go to the core (check_gte_refresh()) */
+static int dma6_test;
 static int sw_irq_test, any_exc_test;
 static u32 initial_sr;
 static int disable_stalls;
@@ -220,6 +224,14 @@ void psxMemWrite32(psxRegisters *regs, u32 addr, u32 value)
 {
     u8 *p;
 
+    if (dma6_test && addr == 0x1f8010e8) {
+        psxHwWriteChcr6(value);
+        return;
+    }
+    if (dma6_test && addr == 0x1f8010e4) {
+        HW_DMA6_BCR = SWAP32(value);
+        return;
+    }
     io_note(regs, addr, value, 4);
     if (psxm_(&p, regs, addr, 1)) {
         memcpy(p, &value, 4);
@@ -328,7 +340,10 @@ static unsigned ff_calls[RV32REC_FF_MAX + 1];
 /* Instructions the fast-forward skipped, by pass length */
 static u64 ff_skipped[RV32REC_FF_MAX + 1];
 static unsigned helper_calls, cop2_calls, gte_calls, cop2_mem_calls, partial_calls;
-static unsigned gpr_loads, lut_reads;
+/* GTE commands: gte_calls counts both; through the helper, handlers called
+   by generated code */
+static unsigned gte_helper_calls, gte_direct_calls;
+static unsigned gpr_loads, lut_reads, wlut_reads;
 /* Requests that the dispatcher runs */
 #define exec_calls	rec_execs
 #define syscall_calls	rec_syscalls
@@ -428,15 +443,213 @@ static u32 rv32_muldiv(unsigned f3, u32 a, u32 b)
     abort();
 }
 
-/* Runs the shared entry with the RV32IM subset that the generator emits;
+/* Contracts (rv32rec_contract.h): each call is checked against its
+   entry. Host registers the callee may change are dead after the call
+   until written, unless they hold its result; reading a dead register
+   fails. */
+static const u8 helper_call[20] = {
+    RV32_CALL_LOAD, RV32_CALL_LOAD, RV32_CALL_LOAD, RV32_CALL_LOAD, RV32_CALL_LOAD,
+    RV32_CALL_STORE, RV32_CALL_STORE, RV32_CALL_STORE,
+    RV32_CALL_MFC2, RV32_CALL_MFC2, RV32_CALL_MTC2, RV32_CALL_MTC2,
+    RV32_CALL_HILO, RV32_CALL_HILO, RV32_CALL_GTE, RV32_CALL_LWC2, RV32_CALL_SWC2,
+    RV32_CALL_PARTIAL, RV32_CALL_PARTIAL, RV32_CALL_FF,
+};
+/* Fixed guest registers and their host registers */
+static const u8 home_guest[] = { 2, 3, 4, 16, 1, 31, 29 };
+static const u8 home_host[] = { 21, 22, 23, 24, 25, 26, 27 };
+#define HOME_REGS 0x0fe00000u
+static psxRegisters contract_regs;
+static unsigned contract_calls[RV32_CALL_COUNT];
+
+/* Host registers an instruction reads and writes */
+static u32 insn_reads(u32 w)
+{
+    u32 rs1 = 1u << (w >> 15 & 31), rs2 = 1u << (w >> 20 & 31);
+
+    switch (w & 127) {
+    case 0x13: case 0x03: case 0x67: return rs1;
+    case 0x33: case 0x23: case 0x63: return rs1 | rs2;
+    }
+    return 0;
+}
+
+static u32 insn_writes(u32 w)
+{
+    switch (w & 127) {
+    case 0x13: case 0x33: case 0x37: case 0x17: case 0x03: case 0x6f: case 0x67:
+        return 1u << (w >> 7 & 31) & ~1u;
+    }
+    return 0;
+}
+
+static void contract_enter(int call, const u32 *x)
+{
+    const struct rv32_contract *c = &rv32_contract[call];
+
+    contract_calls[call]++;
+    /* The budget word is current, and s4 is it. */
+    assert(rec_budget == budget(&psxRegs));
+    assert((s32)x[20] == rec_budget);
+    if (c->n == RV32_N_TOTAL)
+        assert(x[c->count] - x[19] - 1 < 2 * RV32REC_BLOCK_INSNS);
+    else if (c->n == RV32_N_PENDING)
+        assert(x[c->count] - 1 < 2 * RV32REC_BLOCK_INSNS);
+    if (c->flags & RV32_CF_REGS)
+        assert(x[10] == REGS_ADDR);
+    if (c->flags & RV32_CF_HOMES)
+        for (unsigned k = 0; k < sizeof(home_guest); k++)
+            assert(psxRegs.GPR.r[home_guest[k]] == x[home_host[k]]);
+    contract_regs = psxRegs;
+    /* Values the callee does not read are poisoned; the fixed ones are
+       stale in psxRegs anyway. */
+    if (!(c->reads & RV32_ST_GPR))
+        for (unsigned r = 1; r < 32; r++)
+            psxRegs.GPR.r[r] = 0xbad00000 | r;
+    if (!(c->reads & RV32_ST_HILO))
+        psxRegs.GPR.r[32] = psxRegs.GPR.r[33] = 0xbad000ff;
+}
+
+static void contract_leave(int call)
+{
+    const struct rv32_contract *c = &rv32_contract[call];
+    const psxRegisters *b = &contract_regs;
+    u32 cause = c->writes & RV32_ST_IO ? 0x400 : 0;
+
+    for (unsigned r = 1; r < 34; r++) {
+        int hilo = r >= 32, rd = c->reads & (hilo ? RV32_ST_HILO : RV32_ST_GPR);
+
+        if (!(c->writes & (hilo ? RV32_ST_HILO : RV32_ST_GPR)))
+            assert(psxRegs.GPR.r[r] == (rd ? b->GPR.r[r] : hilo ? 0xbad000ff : 0xbad00000 | r));
+        if (!rd)
+            psxRegs.GPR.r[r] = b->GPR.r[r];
+    }
+    if (!(c->writes & RV32_ST_CP0)) {
+        for (unsigned r = 0; r < 32; r++)
+            assert(r == 13 ? !((psxRegs.CP0.r[r] ^ b->CP0.r[r]) & ~cause)
+                : psxRegs.CP0.r[r] == b->CP0.r[r]);
+    }
+    if (!(c->writes & RV32_ST_CP2))
+        assert(!memcmp(&psxRegs.CP2D, &b->CP2D, sizeof(b->CP2D))
+            && !memcmp(&psxRegs.CP2C, &b->CP2C, sizeof(b->CP2C)));
+    if (!(c->writes & RV32_ST_CPU))
+        assert(psxRegs.pc == b->pc && psxRegs.code == b->code
+            && psxRegs.branching == b->branching && psxRegs.dloadSel == b->dloadSel
+            && !memcmp(psxRegs.dloadReg, b->dloadReg, sizeof(b->dloadReg))
+            && !memcmp(psxRegs.dloadVal, b->dloadVal, sizeof(b->dloadVal)));
+    if (!(c->writes & RV32_ST_CYCLE))
+        assert(psxRegs.cycle == b->cycle && psxRegs.subCycle == b->subCycle);
+    if (!(c->writes & RV32_ST_EVENT))
+        assert(psxRegs.next_interupt == b->next_interupt);
+    if (!(c->writes & RV32_ST_BUSY))
+        assert(psxRegs.gteBusyCycle == b->gteBusyCycle
+            && psxRegs.muldivBusyCycle == b->muldivBusyCycle);
+    /* The budget word follows a moved cycle or event. */
+    assert(rec_budget == budget(&psxRegs));
+}
+
+/* Registers dead after the call: the clobbered ones not holding the
+   result, s4 until reloaded and the fixed ones until loaded. C helpers
+   clobber what the C calling convention allows, whatever the table
+   says. */
+static u32 contract_dead(int call, u32 clobber, int hit)
+{
+    const struct rv32_contract *c = &rv32_contract[call];
+    u32 d = clobber;
+
+    switch (c->result) {
+    case RV32_RES_VALUE: case RV32_RES_EXIT: case RV32_RES_COUNT: case RV32_RES_DONE:
+        d &= ~(1u << 10);
+        break;
+    case RV32_RES_HIT:
+        if (hit)
+            d &= ~(1u << 10);
+        break;
+    case RV32_RES_STALL:
+        d &= ~(1u << 6);
+        break;
+    }
+    if (call == RV32_CALL_RESIDENT)
+        d &= ~(1u << 19 | 1u << 20 | 1u << 21);
+    if (c->flags & RV32_CF_BUDGET)
+        d |= 1u << 20;
+    if (c->flags & RV32_CF_HOMES)
+        d |= HOME_REGS;
+    return d;
+}
+
+static int budget_ok(void)
+{
+    return rec_budget == budget(&psxRegs);
+}
+
+/* GTE handlers as generated code sees them: GTE_H_ADDR + 4 * index */
+enum { GTE_H_ADDR = 0x40001000 };
+static gte_handler *gte_h[512];
+static unsigned gte_nh;
+
+/* The handler gteDispatch() runs, for checks */
+static gte_handler *gte_expect(u32 code)
+{
+    gte_handler *h = gteGetHandler(code);
+
+    return h ? h : gteDispatch;
+}
+
+/* gte_handler_addr() with addresses generated code can hold */
+static u32 test_gte_handler(u32 code)
+{
+    gte_handler *h = gte_select(code);
+    unsigned i = 0;
+
+    while (i < gte_nh && gte_h[i] != h)
+        i++;
+    if (i == gte_nh) {
+        assert(gte_nh < sizeof(gte_h) / sizeof(*gte_h));
+        gte_h[gte_nh++] = h;
+    }
+    return GTE_H_ADDR + 4 * i;
+}
+
+static gte_handler *gte_h_at(u32 addr)
+{
+    assert(!(addr & 3) && addr - GTE_H_ADDR < 4 * gte_nh);
+    return gte_h[(addr - GTE_H_ADDR) / 4];
+}
+
+/* The generated routine at pc, or -1 */
+static int routine_at(u32 pc)
+{
+    for (unsigned k = 0; k < 5; k++)
+        if (pc == rec.env.spad_load[k])
+            return RV32_CALL_SPAD_LOAD;
+    for (unsigned k = 0; k < 3; k++)
+        if (pc == rec.env.spad_store[k])
+            return RV32_CALL_SPAD_STORE;
+    if (pc == rec.env.stall)
+        return RV32_CALL_STALL;
+    if (pc == rec.env.stall_cmd)
+        return RV32_CALL_STALL_CMD;
+    if (rec.env.resident && pc == rec.env.resident)
+        return RV32_CALL_RESIDENT;
+    return -1;
+}
+
+/* Runs the shared entry with the RV32 subset that the generator emits;
    fallback calls the real wrapper. Instructions are fetched as halfwords.
    Returns a0 and a1 as a 64-bit value. */
 static u32 fix_watch[4], fix_seen[4];
+/* Compressed instructions in blocks (env.rvc), and how many ran */
+static int rvc_on = 1;
+static u64 rvc_steps;
 
 static u64 sim_enter(psxRegisters *regs, void *body, s32 budget)
 {
     u32 x[32] = {0}, stack[16] = {0}, pc = CODE_ADDR;
     unsigned steps = 0;
+    /* Dead registers; the generated routine running, its return address
+       and the registers at its call */
+    u32 dead = 0, called = 0, rt_ra = 0, rt_x[32];
+    int rt = -1;
 
     assert(regs == &psxRegs);
     /* No generated code runs after a failed link publication. */
@@ -453,6 +666,7 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget)
         x[r] = 0x5a5a0000 + r;
     while (pc) {
         u32 w, op, rd, f3, rs1, rs2, next, addr, value;
+        unsigned len;
         s32 imm;
 
         assert(++steps < 1000000);
@@ -462,19 +676,42 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget)
             /* The loop fast-forward */
             assert(x[10] == REGS_ADDR && !(x[2] & 15));
             next = x[1];
+            contract_enter(RV32_CALL_FF, x);
             value = ff_run(&psxRegs, x[11], x[12], x[13]);
+            contract_leave(RV32_CALL_FF);
             {
                 unsigned n = ((const struct rv32rec_ff *)(code_buf + (x[11] - CODE_ADDR)))->n;
 
                 ff_calls[n]++;
                 ff_skipped[n] += value - x[12];
             }
-            x[1] = 0xdeadbeef;
-            for (unsigned r = 5; r <= 7; r++) x[r] = 0xdeadbeef;
-            for (unsigned r = 11; r <= 17; r++) x[r] = 0xdeadbeef;
-            for (unsigned r = 28; r <= 31; r++) x[r] = 0xdeadbeef;
+            for (unsigned r = 1; r < 32; r++)
+                if (RV32_CLOBBER_C >> r & 1)
+                    x[r] = 0xdeadbeef;
+            dead |= contract_dead(RV32_CALL_FF, RV32_CLOBBER_C, 0);
             x[10] = value;
             pc = next;
+            called = 0;
+            continue;
+        }
+        if (pc - GTE_H_ADDR < 4 * gte_nh) {
+            /* A GTE handler that generated code calls */
+            gte_handler *h = gte_h_at(pc);
+
+            assert(x[10] == REGS_ADDR + offsetof(psxRegisters, CP2) && !(x[2] & 15));
+            assert(h == gte_expect(x[11]));
+            next = x[1];
+            contract_enter(RV32_CALL_GTE_H, x);
+            h(&psxRegs.CP2, x[11]);
+            contract_leave(RV32_CALL_GTE_H);
+            gte_calls++;
+            gte_direct_calls++;
+            for (unsigned r = 1; r < 32; r++)
+                if (RV32_CLOBBER_C >> r & 1)
+                    x[r] = 0xdeadbeef;
+            dead |= contract_dead(RV32_CALL_GTE_H, RV32_CLOBBER_C, 0);
+            pc = next;
+            called = 0;
             continue;
         }
         if (pc >= HELPER_ADDR && pc < HELPER_ADDR + 19 * 16) {
@@ -486,40 +723,88 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget)
                 cop2_calls++;
             else if (k < 14)
                 muldiv_calls++;
-            else if (k < 15)
+            else if (k < 15) {
                 gte_calls++;
+                gte_helper_calls++;
+            }
             else if (k < 17)
                 cop2_mem_calls++;
             else
                 partial_calls++;
             assert(x[10] == REGS_ADDR && !(x[2] & 15));
             next = x[1];
+            contract_enter(helper_call[k], x);
+            /* The handler chosen at translation is the one for the command. */
+            if (k == 14)
+                assert(gte_h_at(x[13]) == gte_expect(x[11]));
             value = k < 5 ? load_fns[k](&psxRegs, x[11], x[12])
                 : k < 8 ? (u32)store_fns[k - 5](&psxRegs, x[11], x[12], x[13])
                 : k < 12 ? cop2_fns[k - 8](&psxRegs, x[11], x[12], x[13])
                 : k < 14 ? hilo_fns[k - 12](&psxRegs, x[11], x[12])
-                : k < 15 ? (cop2_cmd(&psxRegs, x[11], x[12]), 0xdeadbeef)
+                : k < 15 ? (cop2_cmd(&psxRegs, x[11], x[12], gte_h_at(x[13])), 0xdeadbeef)
                 : k < 17 ? (u32)(k < 16 ? cop2_lwc2 : cop2_swc2)(&psxRegs, x[11], x[12], x[13])
                 : (u32)(k < 18 ? store_swl : store_swr)(&psxRegs, x[11], x[12], x[13]);
-            x[1] = 0xdeadbeef;
-            for (unsigned r = 5; r <= 7; r++) x[r] = 0xdeadbeef;
-            for (unsigned r = 11; r <= 17; r++) x[r] = 0xdeadbeef;
-            for (unsigned r = 28; r <= 31; r++) x[r] = 0xdeadbeef;
+            contract_leave(helper_call[k]);
+            for (unsigned r = 1; r < 32; r++)
+                if (RV32_CLOBBER_C >> r & 1)
+                    x[r] = 0xdeadbeef;
+            dead |= contract_dead(helper_call[k], RV32_CLOBBER_C, 0);
             x[10] = value;
             pc = next;
+            called = 0;
             continue;
+        }
+        if (rt >= 0 && (pc == rt_ra
+            || (rv32_contract[rt].result == RV32_RES_HIT && pc == rt_ra + 4))) {
+            /* A generated routine returns. */
+            int hit = pc == rt_ra;
+
+            for (unsigned r = 1; r < 32; r++)
+                assert(x[r] == rt_x[r] || rv32_contract[rt].clobber >> r & 1);
+            if (rt == RV32_CALL_RESIDENT && !x[10])
+                assert(!memcmp(&psxRegs, &contract_regs, sizeof(psxRegs)));
+            else if (rt == RV32_CALL_RESIDENT)
+                assert(budget_ok() && !x[20]);
+            dead |= contract_dead(rt, rv32_contract[rt].clobber, hit);
+            rt = -1;
+        }
+        if (called) {
+            int r = routine_at(pc);
+
+            called = 0;
+            if (r >= 0) {
+                assert(rt < 0);
+                rt = r;
+                rt_ra = x[1];
+                memcpy(rt_x, x, sizeof(rt_x));
+                contract_calls[r]++;
+                contract_regs = psxRegs;
+            }
         }
         assert(!(pc & 1) && pc >= CODE_ADDR);
         assert(pc - CODE_ADDR + 4 <= sizeof(code_buf));
         w = rd32(code_buf + (pc - CODE_ADDR));
-        assert((w & 3) == 3);
+        len = 4;
+        if ((w & 3) != 3) {
+            /* RVC: run the 32-bit form it stands for */
+            w = rv32rec_rvc_expand(w);
+            assert(w);
+            len = 2;
+            rvc_steps++;
+        }
+        if (insn_reads(w) & dead & ~1u) {
+            fprintf(stderr, "dead register read at %08x: %08x (dead %08x)\n", pc, w, dead);
+            abort();
+        }
+        dead &= ~insn_writes(w);
+        called = (w & 127) == 0x67 && (w >> 7 & 31) == 1;
         op = w & 127;
         rd = w >> 7 & 31;
         f3 = w >> 12 & 7;
         rs1 = w >> 15 & 31;
         rs2 = w >> 20 & 31;
         imm = sext(w >> 20, 12);
-        next = pc + 4;
+        next = pc + len;
         switch (op) {
         case 0x13:
             switch (f3) {
@@ -595,6 +880,8 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget)
             }
             if (addr - RLUT_ADDR < sizeof(rlut32))
                 lut_reads++;
+            if (addr - WLUT_ADDR < sizeof(wlut32))
+                wlut_reads++;
             if (f3 == 0)
                 value = (s8)value;
             else if (f3 == 1)
@@ -631,13 +918,13 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget)
         case 0x6f:
             imm = sext((w >> 31 << 20) | (w >> 12 & 0xff) << 12
                 | (w >> 20 & 1) << 11 | (w >> 21 & 0x3ff) << 1, 21);
-            x[rd] = pc + 4;
+            x[rd] = pc + len;
             next = pc + imm;
             break;
         case 0x67:
             assert(f3 == 0);
             next = (x[rs1] + imm) & ~1u;
-            x[rd] = pc + 4;
+            x[rd] = pc + len;
             break;
         default:
             fprintf(stderr, "unsupported RV32 instruction: %08x\n", w);
@@ -656,10 +943,16 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget)
 
 /* Nonzero: jit_setup() builds the resident SYSCALL routine. */
 static int resident_test;
+/* Nonzero: jit_setup() keeps the code buffer and the tables, as rec_init()
+   does. */
+static int jit_keep;
 
 static void jit_setup(void)
 {
-    jit_free();
+    if (jit_keep)
+        jit_clear();
+    else
+        jit_free();
     request_syscall = exec_syscall;
     request_hle = exec_hle;
     rec.env.dirty = DIRTY_ADDR;
@@ -674,6 +967,9 @@ static void jit_setup(void)
             rec.env.hilo[k - 12] = HELPER_ADDR + 16 * k;
     }
     rec.env.gte = HELPER_ADDR + 16 * 14;
+    rec.env.gte_handler = test_gte_handler;
+    rec.env.gte_cycles = gte_cycletab;
+    rec.env.rvc = rvc_on;
     rec.env.cop2_mem[0] = HELPER_ADDR + 16 * 15;
     rec.env.cop2_mem[1] = HELPER_ADDR + 16 * 16;
     rec.env.store_partial[0] = HELPER_ADDR + 16 * 17;
@@ -764,6 +1060,18 @@ static void setup_program(void)
         prepare();
 }
 
+/* gteBusyCycle values that give the same GTE stalls in these tests:
+   equal, or both at most the cycle. The interpreter and generated code
+   refresh an old busy cycle at different times. Generated code may also
+   skip a transfer's check, which would set a past busy cycle to the cycle. */
+static int busy_same(u32 a, u32 b, u32 cycle)
+{
+    return a == b || ((s32)(a - cycle) <= 0 && (s32)(b - cycle) <= 0);
+}
+
+/* The interpreter's state after the last run_check() */
+static psxRegisters run_expected;
+
 /* Runs the loaded program with the interpreter, then with translated
    code through the dispatcher, and compares. before runs between setup
    and the translated run. */
@@ -780,7 +1088,7 @@ static void run_check(u32 pc, unsigned exceptions, void (*before)(void))
     program_pc = pc;
     setup_program();
     psxInt.Execute(&psxRegs);
-    expected = psxRegs;
+    expected = run_expected = psxRegs;
     memcpy(final, ram, sizeof(ram));
     memcpy(spad, hw_regs, sizeof(spad));
     calls = branch_calls;
@@ -808,7 +1116,7 @@ static void run_check(u32 pc, unsigned exceptions, void (*before)(void))
     assert(!memcmp(&psxRegs.GPR, &expected.GPR, sizeof(expected.GPR)));
     assert(!memcmp(&psxRegs.CP0, &expected.CP0, sizeof(expected.CP0)));
     assert(!memcmp(&psxRegs.CP2, &expected.CP2, sizeof(expected.CP2)));
-    assert(psxRegs.gteBusyCycle == expected.gteBusyCycle);
+    assert(busy_same(psxRegs.gteBusyCycle, expected.gteBusyCycle, expected.cycle));
     assert(psxRegs.muldivBusyCycle == expected.muldivBusyCycle);
     assert(!memcmp(ram, final, sizeof(ram)));
     assert(!memcmp(hw_regs, spad, sizeof(spad)));
@@ -852,6 +1160,26 @@ static void check_load_extend(void)
     assert(psxRegs.GPR.r[5] == 0xffffff80 && psxRegs.GPR.r[6] == 0x80);
     assert(psxRegs.GPR.r[7] == 0xffff80ff && psxRegs.GPR.r[8] == 0x80ff);
     assert(psxRegs.GPR.r[9] == 0x80ff0080);
+    /* The same at KUSEG and KSEG1 addresses: constants, then through the
+       LUT in a new block */
+    for (unsigned k = 0; k < 4; k++) {
+        u32 lut[12];
+        unsigned n = 0;
+
+        stop_cycle = 100;
+        lut[n++] = 0x3c040000 | (k & 1 ? 0xa002 : 0x0002);	/* lui a0 */
+        if (k & 2) {
+            lut[n++] = 0x10000001;	/* b +1: a new block */
+            lut[n++] = 0;
+        }
+        memcpy(lut + n, src, sizeof(src));
+        lut_reads = 0;
+        check_program(lut, n + 9, 0x80010000, 0);
+        assert(lut_reads == (k & 2 ? 5 : 0));
+        assert(psxRegs.GPR.r[5] == 0xffffff80 && psxRegs.GPR.r[6] == 0x80);
+        assert(psxRegs.GPR.r[7] == 0xffff80ff && psxRegs.GPR.r[8] == 0x80ff);
+        assert(psxRegs.GPR.r[9] == 0x80ff0080);
+    }
 }
 
 static u32 unaligned_load_base;
@@ -1006,7 +1334,9 @@ static void check_cache_isolation(void)
                 if (jit) {
                     assert(find_block(program_pc) == body);
                     run_block(&psxRegs, body);
-                    assert(helper_calls == (blocked ? 3 : 0));
+                    /* While isolated, the page_code bytes send KSEG1 to
+                       the helper too; it still writes. */
+                    assert(helper_calls == (phase == 1 ? 3 : 0));
                 } else {
                     do execI(&psxRegs);
                     while (psxRegs.pc != program_pc + sizeof(src));
@@ -1053,10 +1383,18 @@ static void emit_word(u32 w)
     cop2_src[cop2_n++] = w;
 }
 
+/* Set: b +1 follows each emit_li() and ends the block, so the register
+   holds no constant in the code after it */
+static int li_end;
+
 static void emit_li(unsigned r, u32 v)
 {
     emit_word(LUI(r, v >> 16));
     emit_word(ORI(r, r, v));
+    if (li_end) {
+        emit_word(BEQ(0, 0, 1));
+        emit_word(0);
+    }
 }
 
 /* The interpreter picks its COP2 handler from SR. */
@@ -1252,6 +1590,15 @@ static void check_cop2_unusable(void)
     cop2_calls = 0;
     check_program(off, 4, 0x80010000, 1);
     assert(psxRegs.pc == 0x80000080 && cop2_calls == 0);
+    /* The same in a branch slot and a JR slot (jr t1): the exception has BD set. */
+    cop2_calls = 0;
+    check_program((const u32[]){BEQ(0, 0, 1), MFC2(2, 7), 0, 0x1000ffff, 0}, 5,
+        0x80010000, 1);
+    assert(psxRegs.pc == 0x80000080 && cop2_calls == 0 && (s32)psxRegs.CP0.n.Cause < 0);
+    cop2_calls = 0;
+    check_program((const u32[]){LUI(9, 0x8001), ORI(9, 9, 0x10), 0x01200008, MFC2(2, 7),
+        0x1000ffff, 0}, 6, 0x80010000, 1);
+    assert(psxRegs.pc == 0x80000080 && cop2_calls == 0 && (s32)psxRegs.CP0.n.Cause < 0);
 
     initial_sr = 0x40000000;
     prepare = prepare_cop2;
@@ -1354,10 +1701,69 @@ static void run_prog(void)
     check_program(cop2_src, cop2_n, 0x80010000, 0);
 }
 
+/* LWL and LWR in delay slots, as the interpreter runs them: taken and not
+   taken branches, a JR slot, the merge with a load pending before the branch,
+   the load delay after the slot, rt == rs, and I/O through the helper */
+static void check_partial_slot(void)
+{
+    memcpy(ram + 0x20100, "\x11\x22\x33\x44\x55\x66\x77\x88", 8);
+    for (unsigned grp = 0; grp < 5; grp++) {
+        cop2_n = 0;
+        for (unsigned r = 8; r < 16; r++)
+            emit_li(r, 0xa5b6c7d8u + r * 0x01010101u);
+        emit_li(4, 0x80020101);
+        switch (grp) {
+        case 0:	/* taken: the target reads the old value, the next the new one */
+            emit_word(BEQ(0, 0, 1));
+            emit_word(LWL(8, 2, 4));
+            emit_word(ADDU(2, 8, 0));
+            emit_word(ADDU(3, 8, 0));
+            break;
+        case 1:	/* not taken, rt == rs */
+            emit_li(9, 0x80020102);
+            emit_word(0x14000000 | 3);	/* bne zero, zero */
+            emit_word(LWR(9, 0, 9));
+            emit_word(ADDU(2, 9, 0));
+            emit_word(ADDU(3, 9, 0));
+            break;
+        case 2:	/* LWL before the branch, LWR to the same rt in its slot */
+            emit_word(LWL(10, 3, 4));
+            emit_word(BEQ(0, 0, 1));
+            emit_word(LWR(10, 0, 4));
+            emit_word(0);
+            emit_word(ADDU(2, 10, 0));
+            emit_word(ADDU(3, 10, 0));
+            break;
+        case 3:	/* a JR slot */
+            emit_li(25, 0x80010000 + 4 * (cop2_n + 5));
+            emit_word((25 << 21) | 8);	/* jr t9 */
+            emit_word(LWL(11, 1, 4));
+            emit_word(0);
+            emit_word(ADDU(2, 11, 0));
+            emit_word(ADDU(3, 11, 0));
+            break;
+        case 4:	/* I/O through the helper in the slot */
+            emit_li(24, IO_TIMER);
+            emit_word(BEQ(0, 0, 1));
+            emit_word(LWR(12, 1, 24));
+            emit_word(0);
+            emit_word(ADDU(2, 12, 0));
+            emit_word(ADDU(3, 12, 0));
+            break;
+        }
+        run_prog();
+        assert(exec_calls == 0);
+        assert(grp == 4 ? helper_calls == 1 : helper_calls == 0);
+        /* LWL at 80020103 merges the whole word. */
+        assert(grp || (psxRegs.GPR.r[2] == 0xa5b6c7d8u + 8 * 0x01010101u
+            && psxRegs.GPR.r[3] == 0x44332211));
+    }
+}
+
 /* LWL and LWR whose next instruction ignores rt are translated; pairs, a
    load to the same rt just before, and a next instruction that uses rt run
    in the interpreter. Results match the interpreter in every case. */
-static void check_partial(void)
+static void check_partial_bases(void)
 {
     memcpy(ram + 0x20100, "\x11\x22\x33\x44\x55\x66\x77\x88", 8);
     memcpy(ram + 0x1ffffc, "\x99\xaa\xbb\xcc", 4);
@@ -1434,7 +1840,7 @@ static void check_partial(void)
     }
 
     /* The next instruction reads rt, or writes it and cancels the load;
-       a partial load in a branch delay slot runs in the interpreter */
+       a partial load in a branch delay slot (partial_slot has more) */
     for (int grp = 0; grp < 3; grp++) {
         cop2_n = 0;
         emit_li(4, 0x80020101);
@@ -1452,8 +1858,12 @@ static void check_partial(void)
         }
         emit_word(ADDIU(2, 2, 1));
         run_prog();
-        assert(exec_calls == (grp == 2));
+        assert(exec_calls == 0);
     }
+
+    /* The rest runs with constant bases only (block layout). */
+    if (li_end)
+        return;
 
     /* Precise mode keeps every partial load in the interpreter. */
     cop2_n = 0;
@@ -1477,6 +1887,15 @@ static void check_partial(void)
     emit_word(ADDIU(5, 5, 1));
     run_prog();
     assert(exec_calls == 1);
+}
+
+/* check_partial_bases() with constant bases, then with each base set in
+   an earlier block */
+static void check_partial(void)
+{
+    for (li_end = 0; li_end < 2; li_end++)
+        check_partial_bases();
+    li_end = 0;
 }
 #undef LW
 
@@ -1505,6 +1924,14 @@ static u32 spad_op(u32 op, u32 rt, u32 off, u32 base)
     return op << 26 | base << 21 | rt << 16 | (off & 0xffff);
 }
 
+/* Split tails read the KUSEG scratchpad in the block tail; without them
+   the shared routine reads it. */
+#ifdef RV32REC_NO_SPLIT
+#define SPLIT_TAILS 0
+#else
+#define SPLIT_TAILS 1
+#endif
+
 static void check_spad(void)
 {
     static const u32 bases[] = { 0x1f800000, 0x9f800000, 0xbf800000 };
@@ -1516,6 +1943,7 @@ static void check_spad(void)
     };
 
     prepare = prepare_spad;
+    for (li_end = 0; li_end < 2; li_end++)
     for (unsigned b = 0; b < 3 * 3; b++) {
         u32 t0 = 8, t1 = 9;
 
@@ -1559,13 +1987,20 @@ static void check_spad(void)
         load_words(0x80010000, cop2_src, cop2_n);
         stop_cycle = 300;
         helper_calls = 0;
+        memset(contract_calls, 0, sizeof(contract_calls));
         run_check(0x80010000, 0, NULL);
         /* Only the RAM store while isolated takes the helper. The slot
            stores ask for no exit. */
         assert(helper_calls == (unsigned)spad_isolate);
         assert(!rec.stats.reason[RV32REC_X_DIRTY]);
+        /* Loads with an unknown base call the scratchpad routine, but
+           KUSEG ones with split tails: all 13 with li_end, else the one
+           in the block after the first slot store. */
+        assert(contract_calls[RV32_CALL_SPAD_LOAD]
+            == (b % 3 || !SPLIT_TAILS ? (li_end ? 13 : 1) : 0));
     }
     spad_isolate = spad_irq = 0;
+    for (li_end = 0; li_end < 2; li_end++)
     for (unsigned w = 0; w < 3; w++) {
         static const u32 loads[] = { 0x20, 0x21, 0x23 }, stores[] = { 0x28, 0x29, 0x2b };
 
@@ -1584,63 +2019,342 @@ static void check_spad(void)
         load_words(0x80010000, cop2_src, cop2_n);
         stop_cycle = 300;
         helper_calls = 0;
+        memset(contract_calls, 0, sizeof(contract_calls));
         run_check(0x80010000, 0, NULL);
         /* All but the last scratchpad word go through the helper. */
         assert(helper_calls == 2 * (sizeof(near) / sizeof(near[0]) - 1));
+        /* With unknown bases, the loads call the scratchpad routine
+           first, but the KUSEG one with split tails; with constants, the
+           I/O page goes to the helper at once and only 1f7ffffc calls
+           it. */
+        assert(contract_calls[RV32_CALL_SPAD_LOAD] == (li_end ? 7 - SPLIT_TAILS : 1));
     }
+    li_end = 0;
     prepare = NULL;
 }
 
+/* Runs the count words of src, then b . With end set, b +1 after the
+   first n words starts a new block. */
+static void check_ended(const u32 *src, unsigned n, unsigned count, u32 pc, int end)
+{
+    u32 words[16];
+    unsigned k = 0;
+
+    for (unsigned i = 0; i < count; i++) {
+        if (end && i == n) {
+            words[k++] = 0x10000001;	/* b +1 */
+            words[k++] = 0;
+        }
+        words[k++] = src[i];
+    }
+    words[k++] = 0x1000ffff;	/* b . */
+    words[k++] = 0;
+    check_program(words, k, pc, 0);
+}
+
 /* Loads from the first 2 MiB of KSEG0 skip the read LUT; KUSEG, KSEG1
-   and the RAM mirrors use it. */
+   and the RAM mirrors use it. Constant addresses in RAM skip it in every
+   segment; in a new block the bases are unknown. */
 static void check_ram_direct(void)
 {
     const u32 kseg0[] = {
         0x3c048002,		/* lui a0, 0x8002 */
         0x8c820000, 0x80830004, 0x90850004, 0x84860006, 0x94870006,
-        0x1000ffff, 0,
     };
     const u32 others[] = {
         0x3c040002,		/* lui a0, 0x0002 */
-        0x8c820000,
         0x3c05a002,		/* lui a1, 0xa002 */
-        0x8ca30000,
         0x3c068022,		/* lui a2, 0x8022: mirror */
-        0x8cc70000,
-        0x1000ffff, 0,
+        0x8c820000, 0x8ca30000, 0x8cc70000,
+    };
+    /* The ends of the range, and the addresses just outside it */
+    const u32 ends[] = {
+        0x3c048000,		/* lui a0, 0x8000 */
+        0x3c058020,		/* lui a1, 0x8020 */
+        0x8c820000,		/* lw v0, 0(a0): 0x80000000 */
+        0x8ca3fffc,		/* lw v1, -4(a1): 0x801ffffc */
+        0x80a8ffff,		/* lb t0, -1(a1): 0x801fffff */
+        0x90a9ffff,		/* lbu t1, -1(a1) */
+        0x8caa0000,		/* lw t2, 0(a1): 0x80200000, LUT */
+        0x808bffff,		/* lb t3, -1(a0): 0x7fffffff, LUT */
     };
 
     stop_cycle = 100;
-    lut_reads = 0;
-    check_program(kseg0, 8, 0x80010000, 0);
-    assert(lut_reads == 0 && psxRegs.GPR.r[2] == 0x1234);
-    lut_reads = 0;
-    check_program(others, 8, 0x80010100, 0);
-    assert(lut_reads == 3 && psxRegs.GPR.r[2] == 0x1234 && psxRegs.GPR.r[7] == 0x1234);
-
-    /* The ends of the range, and the addresses just outside it */
-    {
-        const u32 ends[] = {
-            0x3c048000,		/* lui a0, 0x8000 */
-            0x8c820000,		/* lw v0, 0(a0): 0x80000000 */
-            0x3c058020,		/* lui a1, 0x8020 */
-            0x8ca3fffc,		/* lw v1, -4(a1): 0x801ffffc */
-            0x80a8ffff,		/* lb t0, -1(a1): 0x801fffff */
-            0x90a9ffff,		/* lbu t1, -1(a1) */
-            0x8caa0000,		/* lw t2, 0(a1): 0x80200000, LUT */
-            0x808bffff,		/* lb t3, -1(a0): 0x7fffffff, LUT */
-            0x1000ffff, 0,
-        };
+    for (int end = 0; end < 2; end++) {
+        lut_reads = 0;
+        check_ended(kseg0, 1, 6, 0x80010000, end);
+        assert(lut_reads == 0 && psxRegs.GPR.r[2] == 0x1234);
+        lut_reads = 0;
+        check_ended(others, 3, 6, 0x80010100, end);
+        assert(lut_reads == (end ? 3 : 0));
+        assert(psxRegs.GPR.r[2] == 0x1234 && psxRegs.GPR.r[7] == 0x1234);
 
         memcpy(ram, "\x78\x56\x34\x12", 4);
         memcpy(ram + 0x1ffffc, "\x01\x02\x03\x84", 4);
         lut_reads = 0;
-        check_program(ends, 10, 0x80010200, 0);
-        assert(lut_reads == 2);
+        check_ended(ends, 2, 8, 0x80010200, end);
+        /* A constant 7fffffff still reads the LUT. */
+        assert(lut_reads == (end ? 2 : 1));
         assert(psxRegs.GPR.r[2] == 0x12345678 && psxRegs.GPR.r[3] == 0x84030201);
         assert(psxRegs.GPR.r[8] == 0xffffff84 && psxRegs.GPR.r[9] == 0x84);
         assert(psxRegs.GPR.r[10] == 0x12345678);
     }
+}
+
+/* Loads from constant addresses: RAM in its mirrors and the scratchpad in
+   KUSEG, KSEG0 and KSEG1 are read without the LUT; the I/O page calls the
+   helper at once; other addresses take the usual path. Each also runs in
+   a delay slot. */
+static void check_const_loads(void)
+{
+    static const struct {
+        u32 addr;
+        u8 op, lut, helper, spad;
+    } loads[] = {
+        { 0x00020000, 0x23, 0, 0, 0 },	/* lw: KUSEG */
+        { 0x007ffffc, 0x23, 0, 0, 0 },	/* the last mirror word */
+        { 0x80600006, 0x21, 0, 0, 0 },	/* lh: a KSEG0 mirror */
+        { 0xa01fffff, 0x20, 0, 0, 0 },	/* lb: KSEG1 */
+        { 0xa0020005, 0x25, 0, 0, 0 },	/* lhu at a0020004 */
+        { 0x80020003, 0x23, 0, 0, 0 },	/* lw at 80020000 */
+        { 0x80020102, 0x22, 0, 0, 0 },	/* lwl */
+        { 0x1f800000, 0x23, 0, 0, 0 },	/* the scratchpad */
+        { 0x9f8003ff, 0x24, 0, 0, 0 },	/* lbu: its last byte, KSEG0 */
+        { 0xbf8003fe, 0x21, 0, 0, 0 },	/* lh: KSEG1 */
+        { 0x1f800005, 0x26, 0, 0, 0 },	/* lwr */
+        { 0x1f800400, 0x23, 0, 1, 0 },	/* I/O: the helper */
+        { 0x1f801100, 0x23, 0, 1, 0 },	/* the timer */
+        { 0xbf801102, 0x25, 0, 1, 0 },	/* lhu: KSEG1 */
+        { 0x3f800010, 0x23, 0, 1, 0 },	/* the scratchpad page at 3f80 */
+        { 0x00800000, 0x23, 1, 1, 1 },	/* past the mirrors */
+        { 0x1f7ffffc, 0x23, 1, 1, 1 },	/* below the scratchpad */
+        { 0xbfc00100, 0x23, 1, 0, 0 },	/* the BIOS */
+    };
+    static const s16 offs[] = { 0, -0x8000, 0x7fff };
+
+    prepare = prepare_spad;
+    for (unsigned i = 0; i < sizeof(loads) / sizeof(*loads); i++)
+        for (int slot = 0; slot < 2; slot++) {
+            s16 off = offs[i % 3];
+
+            cop2_n = 0;
+            emit_li(8, loads[i].addr - off);
+            if (slot)
+                emit_word(BEQ(0, 0, 1));
+            emit_word(spad_op(loads[i].op, 9, off, 8));
+            emit_word(ADDIU(2, 2, 1));
+            lut_reads = 0;
+            memset(contract_calls, 0, sizeof(contract_calls));
+            run_prog();
+            assert(exec_calls == 0 && helper_calls == loads[i].helper);
+            assert(lut_reads == loads[i].lut);
+            assert(contract_calls[RV32_CALL_SPAD_LOAD] == loads[i].spad);
+        }
+
+    /* A join drops the constant: a0 differs on its two paths. */
+    for (unsigned taken = 0; taken < 2; taken++) {
+        cop2_n = 0;
+        emit_li(4, 0x80020000);
+        emit_li(5, taken);
+        emit_word(0x14a00003);	/* bne a1, zero, +3: to the load */
+        emit_word(0);
+        emit_li(4, 0x1f800010);
+        emit_word(spad_op(0x23, 2, 0, 4));
+        emit_word(ADDIU(3, 3, 1));
+        run_prog();
+        assert(psxRegs.GPR.r[2] == (taken ? 0x1234 : 0x867f7871));
+    }
+
+    /* A load into the base drops its constant. */
+    memcpy(ram + 0x20100, "\x10\x00\x80\x1f", 4);
+    cop2_n = 0;
+    emit_li(4, 0x80020100);
+    emit_word(spad_op(0x23, 4, 0, 4));
+    emit_word(0);
+    emit_word(spad_op(0x23, 2, 0, 4));
+    emit_word(ADDIU(3, 3, 1));
+    run_prog();
+    assert(psxRegs.GPR.r[2] == 0x867f7871);
+    prepare = NULL;
+}
+
+/* Stores by region with the base set in an earlier block and as a
+   constant, in and out of a delay slot, with a fixed, a pool and the zero
+   register as the value: write LUT reads, helper calls and calls of the
+   shared store routine (the other scratchpad windows, then RAM through
+   the write LUT). */
+static void check_stores(void)
+{
+    static const struct {
+        u32 addr;
+        u8 op, wlut, helper, spad;	/* base from an earlier block */
+        u8 kwlut, khelper, kspad;	/* constant base */
+    } stores[] = {
+        { 0x80020000, 0x2b, 0, 0, 0, 0, 0, 0 },	/* sw: KSEG0 */
+        { 0x80020003, 0x28, 0, 0, 0, 0, 0, 0 },	/* sb */
+        { 0x801ffffe, 0x29, 0, 0, 0, 0, 0, 0 },	/* sh: the last halfword */
+        { 0x80200000, 0x2b, 1, 0, 1, 0, 0, 0 },	/* a KSEG0 mirror */
+        { 0x00020004, 0x2b, 1, 0, 1, 0, 0, 0 },	/* KUSEG */
+        { 0x007ffffc, 0x2b, 1, 0, 1, 0, 0, 0 },	/* the last mirror word */
+        { 0xa0020006, 0x29, 1, 0, 1, 0, 0, 0 },	/* sh: KSEG1 */
+        { 0x80020002, 0x2b, 1, 1, 1, 1, 1, 1 },	/* misaligned */
+        { 0x00020001, 0x29, 1, 1, 1, 1, 1, 1 },	/* misaligned in KUSEG */
+        { 0x1f800000, 0x2b, 0, 0, 0, 0, 0, 0 },	/* the scratchpad */
+        { 0x1f8003ff, 0x28, 0, 0, 0, 0, 0, 0 },	/* sb: its last byte */
+        { 0x1f800002, 0x2b, 0, 0, 0, 0, 0, 0 },	/* low bits masked */
+        { 0x9f800010, 0x2b, 0, 0, 1, 0, 0, 0 },	/* through KSEG0 */
+        { 0xbf8003fc, 0x29, 0, 0, 1, 0, 0, 0 },	/* sh: through KSEG1 */
+        { 0x1f800400, 0x2b, 1, 1, 1, 0, 1, 0 },	/* I/O: the helper */
+        { 0x1f801100, 0x29, 1, 1, 1, 0, 1, 0 },	/* the timer */
+        { 0x3f800010, 0x2b, 1, 1, 1, 0, 1, 0 },	/* the scratchpad page at 3f80 */
+        { 0x00800000, 0x2b, 1, 1, 1, 1, 1, 1 },	/* past the mirrors */
+        { 0xbfc00100, 0x2b, 1, 1, 1, 1, 1, 1 },	/* the BIOS */
+    };
+    /* While isolated, RAM stores take the helper: KUSEG and KSEG0 lose
+       their first 2 MiB, KSEG1 and mirrors write. The scratchpad stays. */
+    static const struct { u32 addr; u8 helper; } isolated[] = {
+        { 0x80020000, 1 }, { 0x00020000, 1 }, { 0xa0020000, 1 },
+        { 0x80220000, 1 }, { 0x1f800010, 0 },
+    };
+    static const u8 rts[] = { 2, 9, 0 };	/* fixed, pool, zero */
+    static const s16 offs[] = { 0, -0x8000, 0x7fff };
+
+    prepare = prepare_spad;
+    for (unsigned i = 0; i < sizeof(stores) / sizeof(*stores); i++)
+        for (int known = 0; known < 2; known++)
+        for (int slot = 0; slot < 2; slot++) {
+            u32 a = stores[i].addr;
+            s16 off = offs[(i + slot) % 3];
+            int sp = (a >> 29 == 0 || a >> 29 == 4 || a >> 29 == 5)
+                && (a & 0x1fffffff) >> 10 == 0x1f800000 >> 10;
+            unsigned wlut = known ? stores[i].kwlut : stores[i].wlut;
+            unsigned helper = known ? stores[i].khelper : stores[i].helper;
+            unsigned spad = known ? stores[i].kspad : stores[i].spad;
+
+            /* Without split tails, the routine writes the KUSEG
+               scratchpad too. */
+            if (!SPLIT_TAILS && !known && sp && !(a >> 29))
+                spad = 1;
+            cop2_n = 0;
+            emit_li(2, 0x12345678);
+            emit_li(9, 0x9abcdef0);
+            li_end = !known;
+            emit_li(8, a - off);
+            li_end = 0;
+            if (slot)
+                emit_word(BEQ(0, 0, 1));
+            emit_word(spad_op(stores[i].op, rts[(i + known) % 3], off, 8));
+            emit_word(ADDIU(3, 3, 1));
+            wlut_reads = 0;
+            memset(contract_calls, 0, sizeof(contract_calls));
+            run_prog();
+            assert(exec_calls == 0 && helper_calls == helper);
+            assert(wlut_reads == wlut);
+            assert(contract_calls[RV32_CALL_SPAD_STORE] == spad);
+        }
+
+    spad_isolate = 1;
+    for (unsigned i = 0; i < sizeof(isolated) / sizeof(*isolated); i++)
+        for (int known = 0; known < 2; known++) {
+            cop2_n = 0;
+            emit_li(2, 0x12345678);
+            li_end = !known;
+            emit_li(8, isolated[i].addr);
+            li_end = 0;
+            emit_word(spad_op(0x2b, 2, 0, 8));
+            emit_word(ADDIU(3, 3, 1));
+            run_prog();
+            assert(helper_calls == isolated[i].helper);
+        }
+    spad_isolate = 0;
+
+    /* A data word on a code page, then the first code word through KSEG1:
+       both take the helper, which invalidates the block. */
+    for (int known = 0; known < 2; known++) {
+        cop2_n = 0;
+        emit_li(2, 0x12345678);
+        li_end = !known;
+        emit_li(8, 0x80010ff0);
+        emit_li(9, 0xa0010000);
+        li_end = 0;
+        emit_word(spad_op(0x2b, 2, 0, 8));
+        emit_word(spad_op(0x2b, 0, 0, 9));
+        emit_word(ADDIU(3, 3, 1));
+        run_prog();
+        assert(helper_calls == 2 && rec.stats.pages >= 1);
+        assert(psxMemRead32(&psxRegs, 0x80010ff0) == 0x12345678);
+    }
+
+    /* A load into the base: the store in its delay slot uses the old
+       value, the next one the loaded address. */
+    memcpy(ram + 0x20100, "\x00\x02\x02\x80", 4);
+    cop2_n = 0;
+    emit_li(2, 0x12345678);
+    emit_li(4, 0x80020100);
+    emit_li(8, 0x80020300);
+    emit_word(spad_op(0x23, 8, 0, 4));
+    emit_word(spad_op(0x2b, 2, 0, 8));
+    emit_word(spad_op(0x2b, 2, 4, 8));
+    emit_word(ADDIU(3, 3, 1));
+    run_prog();
+    assert(psxMemRead32(&psxRegs, 0x80020300) == 0x12345678);
+    assert(psxMemRead32(&psxRegs, 0x80020204) == 0x12345678);
+    prepare = NULL;
+}
+
+/* page_code bits: CODE from translations (blocks and step blocks) until
+   invalidation or a flush; NOWRITE from the write LUT at setup, isolation,
+   reset and state loads. Each stays when the other changes. */
+static void check_store_tags(void)
+{
+    const u32 src[] = {0x24420001, 0x1000ffff, 0};	/* addiu v0, 1; b . */
+    const u32 chunk0 = 0xa0600000 >> PSXM_SHIFT, chunk1 = 0x80080000 >> PSXM_SHIFT;
+    u32 word;
+    int keep;
+
+    program_pc = 0x80010000;
+    load_words(program_pc, src, 3);
+    load_words(0x80011000, src, 3);
+    setup_program();
+    jit_setup();
+    for (unsigned p = 0; p < PAGES; p++)
+        assert(!rec.page_code[p]);
+    assert(ram_word(program_pc, &word) && compile(program_pc, word));
+    assert(rec.page_code[16] == RV32REC_PAGE_CODE);
+    map_test_ram(1);
+    for (unsigned p = 0; p < PAGES; p++)
+        assert(rec.page_code[p] == (p == 16 ? 3 : RV32REC_PAGE_NOWRITE));
+    flush_all();
+    for (unsigned p = 0; p < PAGES; p++)
+        assert(rec.page_code[p] == RV32REC_PAGE_NOWRITE);
+    assert(compile(program_pc, word) && rec.page_code[16] == 3);
+    /* Through KSEG1 */
+    psxCpu->Clear(0xa0010000, 1);
+    assert(rec.page_code[16] == RV32REC_PAGE_NOWRITE && !find_block(program_pc));
+    map_test_ram(0);
+    for (unsigned p = 0; p < PAGES; p++)
+        assert(!rec.page_code[p]);
+    assert(ram_word(0x80011000, &word));
+    compile_step(0x80011000, word, &keep);
+    assert(keep && rec.page_code[17] == RV32REC_PAGE_CODE);
+
+    /* Without a notification: a KSEG1 mirror unmapped (pages 0-127) and a
+       KSEG0 chunk mapped elsewhere (128-255) */
+    for (unsigned how = 0; how < 3; how++)
+        for (int changed = 1; changed >= 0; changed--) {
+            write_lut[chunk0] = changed ? (uintptr_t)-1 : read_lut[chunk0];
+            write_lut[chunk1] = read_lut[chunk1] + (changed ? 4096 : 0);
+            switch (how) {
+            case 0: psxRec.Reset(); break;
+            case 1: psxCpu->Notify(R3000ACPU_NOTIFY_AFTER_LOAD_STATE, NULL); break;
+            case 2: jit_setup(); break;
+            }
+            for (unsigned p = 0; p < PAGES; p++)
+                assert(rec.page_code[p]
+                    == (changed && p < 256 ? RV32REC_PAGE_NOWRITE : 0));
+        }
+    jit_free();
+    psxInt.Shutdown();
 }
 
 /* Cached registers are not loaded again before the next join. */
@@ -1879,6 +2593,8 @@ static void check_far_slow(void)
     src[n++] = 0x3c041f80; /* lui a0, 0x1f80 */
     src[n++] = 0x34841100; /* ori a0, a0, 0x1100 */
     src[n++] = 0x3c058002; /* lui a1, 0x8002 */
+    src[n++] = 0x10000001; /* b +1: a new block, where a0 and a1 are unknown */
+    src[n++] = 0;
     src[n++] = 0x8c880000; /* lw t0, 0(a0) */
     for (unsigned i = 0; i < 120; i++)
         /* lw t1, 0(a1) or lw t2, 4(a1) */
@@ -1944,6 +2660,35 @@ static void check_exec_budget(void)
 
     for (stop_cycle = 30; stop_cycle < 90; stop_cycle += 7)
         check_program(src, 10, 0x80010000, 0);
+}
+
+/* Capped budgets with fractional steps; distant events match the interpreter. */
+static void check_budget_limit(void)
+{
+    static const u32 steps[] = {0x10000, 0x18000, 0x22000, 0x38000};
+    static const s32 dists[] = {1, 2, 32766, 32767, 32768, 100000, 0x7fffffff};
+    const u32 loop[] = {0x24630001, 0x1000fffe, 0};
+    u32 saved = psxRegs.subCycleStep;
+
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); i++)
+        for (unsigned k = 0; k < sizeof(dists) / sizeof(*dists); k++)
+            for (u32 sub = 0; sub < 0x10000; sub += 0x7fff) {
+                s32 d = dists[k] < BUDGET_CYCLES ? dists[k] : BUDGET_CYCLES;
+                s32 n;
+
+                psxRegs.subCycleStep = steps[i];
+                psxRegs.subCycle = sub;
+                psxRegs.cycle = 0xfffff000;
+                psxRegs.next_interupt = psxRegs.cycle + dists[k];
+                n = budget(&psxRegs);
+                assert(n > 0);
+                assert(sub + (u64)n * steps[i] >= (u64)d << 16);
+                assert(sub + (u64)(n - 1) * steps[i] < (u64)d << 16);
+            }
+    psxRegs.subCycleStep = saved;
+    psxRegs.subCycle = 0;
+    stop_cycle = 200000;
+    check_program(loop, 3, 0x80010100, 0);
 }
 
 /* The same programs with integer and fractional cycle steps. */
@@ -2824,10 +3569,13 @@ static void check_fix_exit(void)
         l = find_link(target, 1);
         assert(a && l && !l->linked);
 
-        /* Locate the deferred jump, not a direct exit_slot branch. */
-        for (u8 *p = a; p + 4 <= l->slot; p += 2) {
+        /* Locate the deferred jump (jal or c.j), not a direct exit_slot
+           branch. */
+        for (u8 *p = a; p + 2 <= l->slot; p += 2) {
             u32 w = rd32(p), dest;
 
+            if ((w & 3) != 3)
+                w = rv32rec_rvc_expand(w & 0xffff);
             if ((w & 0xfff) != 0x06f)
                 continue;
             dest = code_addr(p) + sext((w >> 31 << 20) | (w >> 12 & 0xff) << 12
@@ -3184,6 +3932,50 @@ static void check_clear(void)
         for (u32 page = 0; page < PAGES; page++)
             assert(!rec.blocks[page * PAGE_WORDS]);
     }
+    jit_free();
+}
+
+/* Shutdown() and Init() keep the code buffer and the tables; code_setup()
+   clears the block records it reuses, as jit_init() calls it on RV32 hosts,
+   and blocks then translate and link on the kept tables. */
+static void check_reinit(void)
+{
+    /* addiu v0, 1; j 0x80010010; nop; nop; addiu v1, 1; b .; nop: two
+       blocks and a link */
+    const u32 src[] = {0x24420001, 0x08004004, 0, 0, 0x24630001, 0x1000ffff, 0};
+    u32 *blocks, *code_bits;
+    struct link *links;
+    u8 *code;
+
+    stop_cycle = 100;
+    check_program(src, 7, 0x80010000, 0);
+    assert(rec.compiles >= 2 && rec.blocks[0x10000 / 4] && rec.link_used);
+    blocks = rec.blocks;
+    code_bits = rec.code_bits;
+    links = rec.links;
+    code = rec.code;
+    psxRec.Shutdown();
+    assert(rec.blocks == blocks && rec.code_bits == code_bits && rec.links == links);
+    assert(rec.code == code && !rec.enabled && !rec.compiles);
+    assert(psxRec.Init() == 0);
+    assert(rec.blocks == blocks && rec.code_bits == code_bits && rec.links == links);
+    assert(rec.code == code);
+    assert(code_setup(code_buf, CODE_ADDR, sizeof(code_buf)));
+    assert(rec.blocks == blocks && rec.code_bits == code_bits && rec.links == links);
+    for (u32 w = 0; w < RAM_WORDS; w++)
+        assert(!rec.blocks[w]);
+    for (u32 w = 0; w < RAM_WORDS / 32; w++)
+        assert(!rec.code_bits[w]);
+    psxRec.Shutdown();
+    /* The same program on the kept tables matches the interpreter; old
+       records are gone, so it translates and links again. Under ASan a
+       freed table would come back at a new address. */
+    jit_keep = 1;
+    check_program(src, 7, 0x80010000, 0);
+    jit_keep = 0;
+    assert(rec.blocks == blocks && rec.code_bits == code_bits && rec.links == links);
+    assert(rec.code == code && rec.compiles >= 2 && rec.link_used);
+    assert(psxRegs.GPR.r[2] > 0 && psxRegs.GPR.r[3] > 0);
     jit_free();
 }
 
@@ -4543,10 +5335,10 @@ static void check_callbacks(void)
     b[n++] = LWC2(2, 4, 10);
     b[n++] = 0;
     b[n++] = JR(31);
-    b[n++] = SWC2(2, 0x44, 10);
+    b[n++] = SWC2(15, 0x44, 10);	/* the SXY FIFO: the helper */
     cop2_mem_calls = 0;
     cb_check((const u32[]){0x80030000, 0x80030000}, 2, b, n);
-    assert(cop2_mem_calls >= 8 && rec.stats.cb_req == 0 && rec.stats.cb_code >= 2);
+    assert(cop2_mem_calls == 2 && rec.stats.cb_req == 0 && rec.stats.cb_code >= 2);
     /* SWL and SWR, in the body and in delay slots */
     n = 0;
     b[n++] = LUI(10, 0x8002);
@@ -5166,6 +5958,17 @@ static void en_prepare(void)
     }
 }
 
+/* Enters pc with a pending load, as run_step() is entered. */
+static void step_at(u32 pc)
+{
+    psxRegs.pc = pc;
+    psxRegs.dloadSel = 0;
+    psxRegs.dloadReg[1] = 9;
+    psxRegs.dloadVal[1] = 0x99;
+    run_exit(&psxRegs, run_step(&psxRegs));
+    psxRegs.dloadReg[0] = psxRegs.dloadReg[1] = 0;
+}
+
 static void check_entry(void)
 {
     static const u32 firsts[][2] = {
@@ -5262,8 +6065,8 @@ static void check_entry(void)
     }
 
     /* A failed publication is tried again; an unsupported slot that
-       changes makes a step block; a colliding pc and a mirror get their
-       own entries. */
+       changes makes a step block; another pc and a mirror get their own
+       entries. */
     {
         u32 word;
 
@@ -5295,14 +6098,80 @@ static void check_entry(void)
                 rec_clear(0x80010404, 1);
             }
         }
-        assert(psxRegs.GPR.r[3] == 4 && rec.steps[0x80010000 >> 2 & (STEPS - 1)].pc == 0x80010400);
+        assert(psxRegs.GPR.r[3] == 4 && step_find(0x80010000) && step_find(0x80010400)
+            && step_find(0xa0010000));
+        jit_free();
+        psxInt.Shutdown();
+    }
+
+    /* Step blocks at the last word of three pages, entered in turn, are
+       each translated once. */
+    {
+        static const u32 pcs[] = {0x80010ffc, 0x80011ffc, 0x80012ffc};
+        u32 compiles;
+
+        for (int k = 0; k < 3; k++)
+            load_words(pcs[k], (const u32[]){ADDIU(3, 3, 1)}, 1);
+        program_pc = pcs[0];
+        setup_program();
+        jit_setup();
+        psxRegs.GPR.r[3] = 0;
+        compiles = rec.compiles;
+        rec.stats.steps = 0;
+        for (int k = 0; k < 9; k++) {
+            psxRegs.pc = pcs[k % 3];
+            psxRegs.dloadSel = 0;
+            psxRegs.dloadReg[1] = 9;
+            psxRegs.dloadVal[1] = 0x99;
+            run_exit(&psxRegs, run_step(&psxRegs));
+            psxRegs.dloadReg[0] = psxRegs.dloadReg[1] = 0;
+        }
+        assert(rec.stats.steps == 9 && rec.compiles - compiles == 3 && psxRegs.GPR.r[3] == 9);
+        jit_free();
+        psxInt.Shutdown();
+    }
+
+    /* Three pcs of one set: the entry used least recently is replaced, a
+       hit counts as use, an entry dropped by a store is used first, and a
+       miss that flushes the code cache leaves only the new entry. */
+    {
+        static const u32 pcs[] = {0x80010ffc, 0x80030ffc, 0x80050ffc};
+        static const int order[] = {0, 1, 0, 2};
+        u32 compiles, word, flushes;
+
+        for (int k = 0; k < 3; k++)
+            load_words(pcs[k], (const u32[]){ADDIU(3, 3, 1)}, 1);
+        program_pc = pcs[0];
+        setup_program();
+        jit_setup();
+        assert(step_set(pcs[0]) == step_set(pcs[1]) && step_set(pcs[0]) == step_set(pcs[2]));
+        compiles = rec.compiles;
+        for (int k = 0; k < 4; k++)
+            step_at(pcs[order[k]]);
+        assert(rec.compiles - compiles == 3);
+        assert(step_find(pcs[0]) && !step_find(pcs[1]) && step_find(pcs[2]));
+        step_at(pcs[0]);
+        step_at(pcs[1]);
+        assert(rec.compiles - compiles == 4);
+        assert(step_find(pcs[0]) && step_find(pcs[1]) && !step_find(pcs[2]));
+        assert(ram_word(pcs[0], &word));
+        ((u32 *)ram)[word] = ADDIU(3, 3, 7);
+        rec_clear(pcs[0] & 0x1fffffff, 1);
+        assert(!step_find(pcs[0]) && step_find(pcs[1]));
+        step_at(pcs[2]);
+        assert(step_find(pcs[1]) && step_find(pcs[2]));
+        rec.code_ptr = rec.code_end - 1;
+        flushes = rec.full_flushes;
+        step_at(pcs[0]);
+        assert(rec.full_flushes == flushes + 1);
+        assert(step_find(pcs[0]) && !step_find(pcs[1]) && !step_find(pcs[2]));
         jit_free();
         psxInt.Shutdown();
     }
 
     /* Precise mode: a native first instruction gets a step block, a load
-       the interpreter; a pc outside RAM the interpreter. A colliding
-       mirror pc replaces the entry; a store to the page drops it. */
+       the interpreter; a pc outside RAM the interpreter. A mirror pc
+       gets its own entry; a store to the page drops both. */
     {
         u32 word;
 
@@ -5340,8 +6209,7 @@ static void check_entry(void)
             run_exit(&psxRegs, run_step(&psxRegs));
             psxRegs.dloadReg[0] = psxRegs.dloadReg[1] = 0;
         }
-        assert(rec.steps[0x80010000 >> 2 & (STEPS - 1)].valid
-            || rec.steps[0x00010000 >> 2 & (STEPS - 1)].valid);
+        assert(step_find(0x80010000) && step_find(0x00010000));
         assert(ram_word(0x80010000, &word));
         ((u32 *)ram)[word] = ADDIU(3, 3, 7);
         rec_clear(0x00010000, 1);
@@ -5460,6 +6328,14 @@ static void check_entry(void)
 /* gteBusyCycle - cycle after the setup, or 0 to keep it */
 static u32 gte_busy;
 
+/* check_gte_wrap(): busy for the interpreter and generated code */
+static u32 wrap_int, wrap_busy;
+
+static void wrap_int_busy(void)
+{
+    psxRegs.gteBusyCycle = wrap_int;
+}
+
 /* Called at the end of prepare_gte() */
 static void (*gte_setup)(void);
 
@@ -5502,6 +6378,491 @@ static void gte_regs(unsigned seed)
         emit_li(8, 0x9e3779b9u * (r + seed + 3) ^ 0x00ff8001u);
         emit_word(CTC2(8, r));
     }
+}
+
+static u32 gte_rand(u32 *s)
+{
+    *s ^= *s << 13;
+    *s ^= *s >> 17;
+    *s ^= *s << 5;
+    return *s;
+}
+
+/* cop2_cmd() before the handler was chosen at translation */
+static void cop2_cmd_dispatch(psxRegisters *regs, u32 code, u32 n)
+{
+    u32 cycle = regs->cycle, next = regs->next_interupt;
+
+    add_insns(regs, n);
+    if (!Config.DisableStalls)
+        gteCheckStall(code & 0x3f);
+    gteDispatch(&regs->CP2, code);
+    add_insns(regs, -(s32)n);
+    if (regs->cycle != cycle || regs->next_interupt != next)
+        rec_budget = budget(regs);
+}
+
+/* Command words: funct f with lm, cv, v, mx and sf from v (8 bits) and
+   one of the unused bits 20-24 from bit 8 */
+static u32 gte_code(u32 f, u32 v)
+{
+    return 0x4a000000 | f | (v & 1) << 10 | (v >> 1 & 0x7f) << 13
+        | (v >> 8 & 1) << (20 + f % 5);
+}
+
+/* Every funct and field combination: the handler chosen at translation
+   against gteDispatch(), on random registers, with and without stalls;
+   then in translated code against the interpreter. */
+static void check_gte_handlers(void)
+{
+    u32 s = 7;
+    unsigned none = 0;
+
+    for (int stalls = 0; stalls < 2; stalls++)
+    for (u32 f = 0; f < 64; f++)
+    for (u32 v = 0; v < 512; v++) {
+        u32 code = gte_code(f, v), n = 1 + gte_rand(&s) % 200;
+        psxRegisters before, expected;
+        s32 budget_expected;
+
+        Config.DisableStalls = stalls;
+        /* Values as MTC2 and CTC2 store them */
+        for (unsigned r = 0; r < 32; r++) {
+            (MTC2)(&psxRegs.CP2, gte_rand(&s) >> (gte_rand(&s) & 24), r);
+            (CTC2)(&psxRegs.CP2, gte_rand(&s) >> (gte_rand(&s) & 24), r);
+        }
+        psxRegs.cycle = gte_rand(&s);
+        psxRegs.subCycle = gte_rand(&s) & 0xffff;
+        psxRegs.subCycleStep = 0x10000 + (gte_rand(&s) & 0x7fff);
+        psxRegs.gteBusyCycle = psxRegs.cycle + 60 - gte_rand(&s) % 80;
+        psxRegs.next_interupt = psxRegs.cycle + gte_rand(&s) % 400;
+        rec_budget = 0x12345;
+        before = psxRegs;
+        cop2_cmd_dispatch(&psxRegs, code, n);
+        expected = psxRegs;
+        budget_expected = rec_budget;
+        psxRegs = before;
+        rec_budget = 0x12345;
+        none += !gteGetHandler(code);
+        cop2_cmd(&psxRegs, code, n, gte_select(code));
+        assert(!memcmp(&psxRegs.CP2, &expected.CP2, sizeof(expected.CP2)));
+        assert(psxRegs.cycle == expected.cycle && psxRegs.subCycle == expected.subCycle);
+        assert(psxRegs.gteBusyCycle == expected.gteBusyCycle);
+        assert(rec_budget == budget_expected);
+    }
+    /* Functs without a command go to gteDispatch(). */
+    assert(none > 0 && none < 2 * 64 * 512);
+    Config.DisableStalls = 0;
+
+    /* In translated code: 8 field values of every funct per run */
+    for (int stalls = 0; stalls < 2; stalls++)
+    for (u32 v0 = 0; v0 < 512; v0 += 8) {
+        disable_stalls = stalls;
+        cop2_n = 0;
+        gte_regs(v0 + stalls);
+        for (u32 v = v0; v < v0 + 8; v++)
+            for (u32 f = 0; f < 64; f++)
+                emit_word(gte_code(f, v));
+        stop_cycle = 40000;
+        assert(run_gte(NULL, 0) == 512 && exec_calls == 0);
+    }
+    disable_stalls = 0;
+}
+
+/* psxDma6() from the core (test_rv32rec.py) */
+#include "psxdma.h"
+#include "real-dma6.inc"
+
+/* The core's branch test at cycle c with GTE busy cycle b; returns the
+   busy cycle after it */
+static u32 busy_branch(u32 c, u32 b)
+{
+    psxRegs.cycle = psxRegs.psxNextsCounter = c;
+    psxRegs.gteBusyCycle = b;
+    psxBranchTest(&psxRegs);
+    return psxRegs.gteBusyCycle;
+}
+
+/* In the interpreter with CU2 at 100%: DMA6 starts without a branch, each
+   adding up to bcr cycles, until the cycle is target, then MFC2. Returns
+   the cycle after MFC2. */
+static u32 dma6_mfc2(u32 target, u32 bcr)
+{
+    static u32 code[0x30000];
+    u32 total = target - psxRegs.cycle, pairs = (total - 3) / (bcr + 2);
+    u32 last = total - pairs * (bcr + 2) - 3, n = pairs * 2 + 4;
+
+    assert(last > 0 && last <= bcr && n <= sizeof(code) / sizeof(*code));
+    for (u32 k = 0; k < pairs; k++) {
+        code[k * 2] = SW(9, 0xe8, 12);	/* CHCR: stop */
+        code[k * 2 + 1] = SW(10, 0xe8, 12);	/* CHCR: start, BCR cycles */
+    }
+    code[pairs * 2] = SW(11, 0xe4, 12);	/* BCR = last */
+    code[pairs * 2 + 1] = SW(9, 0xe8, 12);
+    code[pairs * 2 + 2] = SW(10, 0xe8, 12);
+    code[pairs * 2 + 3] = MFC2(15, 0);
+    load_words(0x80040000, code, n);
+    /* No load still pending from earlier code */
+    psxRegs.dloadReg[0] = psxRegs.dloadReg[1] = 0;
+    psxRegs.GPR.r[9] = 2;
+    psxRegs.GPR.r[10] = 0x11000002;
+    psxRegs.GPR.r[11] = last;
+    psxRegs.GPR.r[12] = 0x1f801000;
+    psxRegs.pc = 0x80040000;
+    psxRegs.stop = 0;
+    HW_DMA6_MADR = SWAP32(4);	/* the table stops at the RAM start */
+    HW_DMA6_BCR = SWAP32(bcr);
+    HW_DMA6_CHCR = 0;
+    HW_DMA_PCR = SWAP32(8u << 24);
+    dma6_test = 1;
+    for (u32 i = 0; i + 1 < n; i++)
+        execIOne(&psxRegs);
+    assert(psxRegs.cycle == target);
+    execIOne(&psxRegs);
+    dma6_test = 0;
+    return psxRegs.cycle;
+}
+
+/* The core moves a GTE busy cycle more than 2^30 cycles old up to the
+   cycle in the branch test and before adding many cycles. In the
+   interpreter, MFC2 2^32 - 20 cycles after a transfer then does not
+   stall, after branch tests 2^29 cycles apart or 2^30 + 1 and 2^31 - 21
+   cycles apart, or after DMA6 starts with no branch (65535, 2^31 or
+   2^32 - 323 cycles each); the old busy cycle would be 20 cycles ahead
+   there. */
+static void check_gte_refresh(void)
+{
+    const u32 code = MFC2(10, 0);
+    u32 b = 100;
+
+    cycle_mult = 100;
+    initial_sr = 0x40000000;	/* CU2 */
+    load_words(0x80010000, &code, 1);
+    program_pc = 0x80010000;
+    setup_program();
+    psxInt.ApplyConfig();
+    psxRegs.psxNextCounter = 0x40000000;
+    /* Bounds: 44 ahead and 2^30 back stay; 2^30 + 1 and 2^31 + 1 back
+       move; a busy cycle ahead stays across the 2^32 wrap. */
+    assert(busy_branch(0x12345678, 0x12345678 + 44) == 0x12345678 + 44);
+    assert(busy_branch(0x12345678, 0x12345678 - (1u << 30)) == 0x12345678 - (1u << 30));
+    assert(busy_branch(0x12345678, 0x12345678 - (1u << 30) - 1) == 0x12345678);
+    assert(busy_branch(0x12345678, 0x12345678 - (1u << 31) - 1) == 0x12345678);
+    assert(busy_branch(0xfffffff0, 0xfffffff0 + 30) == 0xfffffff0 + 30);
+    psxRegs.gteBusyCycle = psxRegs.cycle + 30;
+    psxGteBusyRefresh(&psxRegs, 10);
+    assert(psxRegs.gteBusyCycle == 0xfffffff0 + 30);
+    /* Gaps of 2^30 + 1 and 2^31 - 21 cycles between branch tests, from a
+       busy cycle 2^30 old: MFC2 at the end does not stall. */
+    b = busy_branch(100 + (1u << 30), 100);
+    assert(b == 100);
+    b = busy_branch(100 + (1u << 31) + 1, b);
+    assert(b == 100 + (1u << 31) + 1);
+    psxRegs.cycle = 100 - 20;
+    psxRegs.pc = 0x80010000;
+    psxRegs.stop = 0;
+    execIOne(&psxRegs);
+    assert(psxRegs.cycle == 100 - 19);
+    b = 100;
+    for (u32 k = 1; k < 8; k++)
+        b = busy_branch(100 + k * (1u << 29), b);
+    assert(b == 100 + 6 * (1u << 29));
+    psxRegs.cycle = 100 - 20;
+    psxRegs.pc = 0x80010000;
+    psxRegs.stop = 0;
+    execIOne(&psxRegs);
+    assert(psxRegs.cycle == 100 - 19);
+
+    for (int k = 0; k < 3; k++) {
+        psxRegs.cycle = 400;
+        psxRegs.gteBusyCycle = 100;
+        assert(dma6_mfc2(100 - 20, k ? k > 1 ? 0xfffffff0 : 1u << 31 : 65535) == 100 - 19);
+    }
+    /* The refresh puts the busy cycle at the cycle after the addition. */
+    psxRegs.cycle = 1000;
+    psxRegs.gteBusyCycle = 900;
+    psxGteBusyRefresh(&psxRegs, 0xffffffe0);
+    assert(psxRegs.gteBusyCycle == 1000 + 0xffffffe0);
+    psxInt.Shutdown();
+    initial_sr = 0;
+    cycle_mult = CYCLE_MULT_DEFAULT;
+}
+
+/* A GTE command calls its handler from generated code when it does not
+   stall, and takes the helper when it does. Busy time around the stall
+   limit, with and without stalls. */
+static void check_gte_direct(void)
+{
+    unsigned outcomes[2] = {0};
+
+    for (int stalls = 0; stalls < 2; stalls++)
+        for (u32 busy = 1; busy <= 60; busy++) {
+            disable_stalls = !stalls;
+            gte_busy = busy;
+            stop_cycle = 400;
+            cop2_n = 0;
+            emit_word(NCLIP);
+            gte_helper_calls = gte_direct_calls = 0;
+            assert(run_gte(NULL, 0) == 1 && exec_calls == 0);
+            assert(gte_helper_calls + gte_direct_calls == 1);
+            if (!stalls)
+                assert(gte_direct_calls == 1);
+            else
+                outcomes[gte_helper_calls]++;
+        }
+    /* Both paths ran with stalls. */
+    assert(outcomes[0] && outcomes[1]);
+    disable_stalls = 0;
+    gte_busy = 0;
+}
+
+/* The stall routines at the budget cap with a long block after it: a
+   block of 105 adds links to one of 120 adds, MTC2 and NCLIP, which links
+   back, until the frame ends. With the cap, a transfer's count stays
+   below about s4 + 230; without it, it grows past 2^32 / step. Up to
+   RV32REC_STEP32, the 32-bit routines run; above it, the 64-bit ones. */
+static void check_gte_timing(void)
+{
+    static const int mults[] = {100, 175, 6400, 6500, 30000};
+
+    for (unsigned m = 0; m < sizeof(mults) / sizeof(*mults); m++) {
+        u32 step = 0x10000u * (u32)mults[m] / 100;
+
+        cycle_mult = mults[m];
+        cop2_n = 0;
+        for (unsigned k = 0; k < 105; k++)
+            emit_word(ADDIU(9, 9, 1));
+        emit_word(BEQ(0, 0, 1));
+        emit_word(0);
+        for (unsigned k = 0; k < 120; k++)
+            emit_word(ADDIU(9, 9, 1));
+        emit_word(MTC2(9, 9));
+        emit_word(NCLIP);
+        emit_word(BEQ(0, 0, -230));
+        emit_word(0);
+        stop_cycle = 600000;
+        gte_helper_calls = gte_direct_calls = 0;
+        assert(run_gte(NULL, 0) > 4 && exec_calls == 0);
+        /* Each transfer here is checked: busy is equal bit for bit. */
+        assert(psxRegs.gteBusyCycle == run_expected.gteBusyCycle);
+        assert(rec.env.stall == rec.env.stall_at[step > RV32REC_STEP32]);
+        assert(rec.env.stall_cmd == rec.env.stall_cmd_at[step > RV32REC_STEP32]);
+
+        /* A step across RV32REC_STEP32 through ApplyConfig picks the other
+           routines and drops the blocks. */
+        setup_program();
+        jit_setup();
+        {
+            u32 flushes = rec.stats.flushes;
+            int wide = step > RV32REC_STEP32;
+
+            Config.cycle_multiplier = wide ? 100 : 30000;
+            psxRec.ApplyConfig();
+            assert(rec.env.stall == rec.env.stall_at[!wide]);
+            assert(rec.env.stall_cmd == rec.env.stall_cmd_at[!wide]);
+            assert(rec.stats.flushes == flushes + 1);
+        }
+        jit_free();
+        psxInt.Shutdown();
+    }
+    cycle_mult = CYCLE_MULT_DEFAULT;
+}
+
+/* Stall routine calls of COP2 transfers in the last translated run */
+static unsigned transfer_checks(void)
+{
+    return contract_calls[RV32_CALL_STALL];
+}
+
+static unsigned run_gte_checks(void (*before)(void))
+{
+    memset(contract_calls, 0, sizeof(contract_calls));
+    run_gte(before, 0);
+    return transfer_checks();
+}
+
+static void step1_off(void)
+{
+    rec.env.step1 = 0;
+}
+
+/* Starts a program: the first entry has no budget, so it leaves at the
+   first branch; the code after this one runs as one block. */
+static void gte_start(void)
+{
+    stop_cycle = 400;
+    cop2_n = 0;
+    emit_word(BEQ(0, 0, 1));
+    emit_word(0);
+}
+
+/* COP2 transfers skip the stall check where translation shows no stall:
+   after another transfer, and gte_cycletab cycles or more words after a
+   command. Joins and steps under a cycle per instruction keep it. */
+static void check_gte_static(void)
+{
+    static const u32 busy[] = {1, 20, 44, 45, 60, (u32)-100};
+
+    ff_on = 0;
+    for (int m = 0; m < 2; m++) {
+        cycle_mult = m ? 175 : 100;
+        /* Transfers after a transfer, also in a delay slot and after the
+           branch (a load in the slot would end the block). busy is ahead
+           or past at the first one. */
+        for (unsigned b = 0; b < sizeof(busy) / sizeof(*busy); b++) {
+            gte_busy = busy[b];
+            gte_start();
+            emit_word(MTC2(9, 0));
+            emit_word(MTC2(9, 1));
+            emit_word(MFC2(10, 0));
+            emit_word(LWC2(2, 0, 4));
+            emit_word(SWC2(0, 8, 4));
+            emit_word(BNE(9, 0, 3));
+            emit_word(CTC2(9, 0));
+            emit_word(MFC2(12, 1));
+            emit_word(ADDIU(9, 9, 1));
+            assert(run_gte_checks(NULL) == 1);
+        }
+        gte_busy = 0;
+        /* MTC2, NCLIP (8 cycles), d - 1 adds, MFC2: MFC2 is checked
+           when d < 8 */
+        for (unsigned d = 1; d <= 10; d++) {
+            gte_start();
+            emit_word(MTC2(9, 0));
+            emit_word(NCLIP);
+            for (unsigned k = 1; k < d; k++)
+                emit_word(ADDIU(9, 9, 1));
+            emit_word(MFC2(10, 24));
+            assert(gte_cycletab[NCLIP & 0x3f] == 8);
+            assert(run_gte_checks(NULL) == 1 + (d < 8));
+            /* Without a cycle per instruction, the check stays. */
+            assert(run_gte_checks(step1_off) == 2);
+        }
+        /* A join after a transfer, reached from a branch 3 words after
+           NCLIP: the check stays and stalls on that path. */
+        gte_start();
+        emit_word(ADDIU(9, 0, 1));
+        emit_word(NCLIP);
+        emit_word(BNE(9, 0, 2));
+        emit_word(0);
+        emit_word(MTC2(9, 0));
+        emit_word(MFC2(10, 24));
+        assert(run_gte_checks(NULL) == 1);
+    }
+    cycle_mult = CYCLE_MULT_DEFAULT;
+    /* ApplyConfig across a cycle per instruction drops the blocks. */
+    setup_program();
+    jit_setup();
+    for (int k = 0; k < 2; k++) {
+        u32 flushes = rec.stats.flushes;
+
+        Config.cycle_multiplier = k ? 100 : 50;
+        psxRec.ApplyConfig();
+        assert(rec.env.step1 == k && rec.stats.flushes == flushes + 1);
+    }
+    jit_free();
+    psxInt.Shutdown();
+    ff_on = 1;
+}
+
+static void wrap_jit_busy(void)
+{
+    psxRegs.gteBusyCycle = wrap_busy;
+}
+
+/* The core's branch test at cycle c with busy cycle b; returns the busy
+   cycle after it */
+static u32 wrap_branch(u32 c, u32 b)
+{
+    psxRegs.cycle = psxRegs.psxNextsCounter = c;
+    psxRegs.gteBusyCycle = b;
+    psxBranchTest(&psxRegs);
+    return psxRegs.gteBusyCycle;
+}
+
+/* A transfer without the check leaves gteBusyCycle behind the
+   interpreter's. Branch tests move a busy cycle more than 2^30 cycles
+   old up to the cycle, so 2^32 cycles later a check does not take it as
+   0..44 cycles ahead, in generated code or in the interpreter that
+   continues a JIT run. */
+static void check_gte_wrap(void)
+{
+    psxRegisters from_jit, from_int;
+    u32 jit_busy, int_busy, code = MFC2(10, 0), out[2];
+
+    cycle_mult = 100;
+
+    /* MTC2, 40 adds, MTC2 without the check */
+    stop_cycle = 400;
+    cop2_n = 0;
+    gte_busy = (u32)-100;
+    emit_word(MTC2(9, 0));
+    for (unsigned k = 0; k < 40; k++)
+        emit_word(ADDIU(9, 9, 1));
+    emit_word(MTC2(9, 1));
+    assert(run_gte_checks(NULL) == 1);
+    jit_busy = psxRegs.gteBusyCycle;
+    int_busy = run_expected.gteBusyCycle;
+    assert(int_busy - jit_busy == 41);
+    from_jit = psxRegs;
+    from_int = run_expected;
+
+    /* Both states continue in the interpreter without GTE use, with a
+       branch test every 2^29 cycles, or through DMA6 starts with no branch,
+       then run MFC2 2^32 - 20 cycles after the JIT busy cycle: no stall in
+       either. Unmoved, the JIT busy cycle would be 20 cycles ahead there. */
+    psxRec.Shutdown();
+    psxCpu = &psxInt;
+    assert(psxInt.Init() == 0);
+    psxInt.ApplyConfig();
+    load_words(0x80020000, &code, 1);
+    for (unsigned k = 0; k < 2; k++) {
+        psxRegs = k ? from_jit : from_int;
+        psxRegs.psxNextCounter = 0x40000000;
+        for (u32 t = 1; t < 8; t++)
+            wrap_branch(jit_busy + t * (1u << 29), psxRegs.gteBusyCycle);
+        psxRegs.cycle = jit_busy - 20;
+        psxRegs.pc = 0x80020000;
+        psxRegs.stop = 0;
+        execIOne(&psxRegs);
+        out[k] = psxRegs.cycle;
+    }
+    assert(out[0] == jit_busy - 19 && out[1] == out[0]);
+    /* The same with DMA6 starts and no branch test in the interval */
+    for (unsigned k = 0; k < 2; k++) {
+        psxRegs = k ? from_jit : from_int;
+        out[k] = dma6_mfc2(jit_busy - 20, k ? 65535 : 1u << 31);
+    }
+    psxInt.Shutdown();
+    assert(out[0] == jit_busy - 19 && out[1] == out[0]);
+
+    /* Branch tests every 2^29 cycles without GTE use */
+    setup_program();
+    jit_setup();
+    psxRegs.gteBusyCycle = jit_busy;
+    psxRegs.psxNextCounter = 0x40000000;
+    for (u32 k = 1; k < 8; k++) {
+        psxRegs.cycle = psxRegs.psxNextsCounter = jit_busy + k * (1u << 29);
+        branch_test(&psxRegs);
+    }
+    assert(psxRegs.gteBusyCycle == jit_busy + 6 * (1u << 29));
+    wrap_busy = psxRegs.gteBusyCycle;
+    jit_free();
+    psxInt.Shutdown();
+
+    /* MFC2 at 2^32 - 20 cycles after jit_busy: the interpreter's busy is
+       61 cycles ahead modulo 2^32, the unmoved one would be 20. */
+    cop2_n = 0;
+    gte_busy = 0;
+    gte_setup = wrap_int_busy;
+    wrap_int = int_busy;
+    wrap_base = jit_busy - 20;
+    stop_cycle = wrap_base + 400;
+    emit_word(MFC2(10, 0));
+    assert(run_gte_checks(wrap_jit_busy) == 1);
+    gte_setup = NULL;
+    wrap_base = 0;
+    cycle_mult = CYCLE_MULT_DEFAULT;
 }
 
 static void check_gte(void)
@@ -5704,8 +7065,8 @@ static void check_gte(void)
     }
 }
 
-/* LWC2 and SWC2 run in their helpers outside precise mode, with any
-   SR.CU2: in the block body, delay slots and step blocks. */
+/* LWC2 and SWC2 outside precise mode, with any SR.CU2: in the block
+   body, delay slots and step blocks. */
 
 /* The I/O accesses of the interpreter run */
 static struct io_access io_ref[64];
@@ -5793,6 +7154,13 @@ static void gte_compile_12(void)
     assert(ram_word(0x80010030, &word) && compile(0x80010030, word));
 }
 
+/* gte_setup for an isolated cache */
+static void gte_isolate(void)
+{
+    psxRegs.CP0.n.SR |= 1u << 16;
+    map_test_ram(1);
+}
+
 static void check_gte_mem(void)
 {
     static const int mults[] = {100, 133, 175};
@@ -5801,22 +7169,62 @@ static void check_gte_mem(void)
     for (unsigned k = 0; k < 64; k++)
         data[k] = 0x9e3779b9u * (k + 1) ^ 0x00ff00ffu;
 
-    /* Every data register from RAM and back, with and without stalls and
-       SR.CU2; t0 is the base. */
+    /* Every data register from memory and back, with and without stalls
+       and SR.CU2; t0 is the base. Generated code runs plain registers in
+       the first 2 MiB of KSEG0 (SWC2: a page_code byte of 0) and in the
+       KUSEG scratchpad; LWC2 15 and 28 and SWC2 15, 28 and 29 call the
+       helper, as does every other address. */
+    static const struct { u32 base; unsigned calls; } bases[] = {
+        { 0x80020100, 2 + 3 },	/* KSEG0 */
+        { 0x00020100, 64 },	/* KUSEG */
+        { 0xa0020100, 64 },	/* KSEG1 */
+        { 0x1f800000, 2 + 3 },	/* scratchpad */
+        { 0x9f800000, 64 },	/* scratchpad through KSEG0 */
+        { 0x80020102, 64 },	/* misaligned */
+    };
+
+    for (unsigned b = 0; b < sizeof(bases) / sizeof(*bases); b++)
     for (int stalls = 0; stalls < 2; stalls++)
     for (int cu2 = 0; cu2 < 2; cu2++) {
         disable_stalls = stalls;
         gte_sr = cu2 ? 0x40000000 : 0;
         cop2_n = 0;
-        emit_li(8, 0x80020100);
+        emit_li(8, bases[b].base);
         for (unsigned r = 0; r < 32; r++)
             emit_word(LWC2(r, 4 * r, 8));
         for (unsigned r = 0; r < 32; r++)
             emit_word(SWC2(r, 0x100 + 4 * r, 8));
         load_words(0x80020100, data, 64);
+        memcpy(hw_regs, data, sizeof(data));
         stop_cycle = 2000;
-        assert(run_gte(NULL, 0) == 0 && cop2_mem_calls == 64 && exec_calls == 0);
+        assert(run_gte(NULL, 0) == 0 && exec_calls == 0);
+        assert(cop2_mem_calls == bases[b].calls);
     }
+
+    /* The same with the cache isolated: SWC2 to RAM takes the helper
+       (page_code bytes); KSEG1 and the scratchpad stay writable. */
+    static const struct { u32 base; unsigned calls; } isolated[] = {
+        { 0x80020100, 2 + 32 },
+        { 0xa0020100, 64 },
+        { 0x1f800000, 2 + 3 },
+    };
+
+    gte_setup = gte_isolate;
+    for (unsigned b = 0; b < sizeof(isolated) / sizeof(*isolated); b++) {
+        cop2_n = 0;
+        emit_li(8, isolated[b].base);
+        for (unsigned r = 0; r < 32; r++)
+            emit_word(LWC2(r, 4 * r, 8));
+        for (unsigned r = 0; r < 32; r++)
+            emit_word(SWC2(r, 0x100 + 4 * r, 8));
+        load_words(0x80020100, data, 64);
+        memcpy(hw_regs, data, sizeof(data));
+        stop_cycle = 2000;
+        assert(run_gte(NULL, 0) == 0 && exec_calls == 0);
+        assert(cop2_mem_calls == isolated[b].calls);
+    }
+    gte_setup = NULL;
+    map_test_ram(0);
     gte_sr = 0x40000000;
 
     /* The stall at the access: busy time behind, at and past the limit;
@@ -5835,7 +7243,10 @@ static void check_gte_mem(void)
         emit_word(RTPS);
         emit_word(SWC2(14, 4, 4));	/* waits for RTPS */
         emit_word(LWC2(0, 8, 4));
-        assert(run_gte(NULL, 0) == 1 && cop2_mem_calls == 3 && exec_calls == 0);
+        /* A stall runs the helper: the SWC2 after RTPS, and the first LWC2
+           while busy is at most 44 cycles ahead of it */
+        assert(run_gte(NULL, 0) == 1 && exec_calls == 0);
+        assert(cop2_mem_calls == (stalls ? 0 : 1 + (busy >= 40 && busy <= 45)));
     }
     disable_stalls = 0;
     cycle_mult = CYCLE_MULT_DEFAULT;
@@ -5897,11 +7308,25 @@ static void check_gte_mem(void)
             load_words(0x80020000, data, 64);
             stop_cycle = 2000;
             memset(rec.stats.reason, 0, sizeof(rec.stats.reason));
-            assert(run_gte(NULL, 0) == 0 && cop2_mem_calls >= 9 && exec_calls == 0);
+            /* The helper runs the LWC2 from the old t3 (KUSEG RAM) and the
+               SWC2 into the code page. */
+            assert(run_gte(NULL, 0) == 0 && cop2_mem_calls == 2 && exec_calls == 0);
             assert(rec.stats.reason[RV32REC_X_SLOT] == 0);
         }
         disable_stalls = 0;
     }
+
+    /* SWC2 to a data page in the delay slot of a loop: no exit. */
+    cop2_n = 0;
+    emit_li(9, 0x80020200);
+    emit_word(ADDIU(13, 0, 4));
+    emit_word(ADDIU(13, 13, -1));	/* loop */
+    emit_word(BNE(13, 0, -2));
+    emit_word(SWC2(1, 0, 9));
+    stop_cycle = 400;
+    memset(rec.stats.reason, 0, sizeof(rec.stats.reason));
+    assert(run_gte(NULL, 0) == 0 && cop2_mem_calls == 0 && exec_calls == 0);
+    assert(!rec.stats.reason[RV32REC_X_DIRTY]);
 
     /* SWC2 over its own code ahead: the new word runs. */
     cop2_n = 0;
@@ -5963,7 +7388,7 @@ static void check_gte_mem(void)
     emit_word(SW(10, 0, 4));
     load_words(0x80020000, data, 64);
     stop_cycle = 400;
-    assert(run_gte(NULL, 0) == 0 && cop2_mem_calls == 1 && exec_calls == 0);
+    assert(run_gte(NULL, 0) == 0 && cop2_mem_calls == 0 && exec_calls == 0);
     assert(psxRegs.GPR.r[10] == 0x1234);	/* run_check() data */
 
     /* SWC2 to DMA ICR raises an enabled IRQ after a branch test has set
@@ -6020,7 +7445,8 @@ static void check_gte_mem(void)
         emit_word(SWC2(4, 0x3fd, 9));	/* word 255 */
         emit_word(LWC2(24, 0x22, 9));	/* MAC0 = word 8 */
         stop_cycle = 400;
-        assert(run_gte(NULL, 0) == 0 && cop2_mem_calls == 8 && exec_calls == 0);
+        /* The aligned KUSEG ones run in generated code. */
+        assert(run_gte(NULL, 0) == 0 && cop2_mem_calls == 6 && exec_calls == 0);
         memcpy(jit, hw_regs, sizeof(jit));
         cp2 = psxRegs.CP2D;
         /* run_gte() added the end */
@@ -6103,7 +7529,8 @@ static void check_gte_mem(void)
     }
 
     /* Step blocks with loads pending, against one interpreter
-       instruction; the base is the pending register in some. */
+       instruction, with and without a stall; the base is the pending
+       register in some. */
     {
         static const u32 ones[][2] = {
             {LWC2(1, 0, 4), 0}, {LWC2(2, 0, 8), 0}, {SWC2(14, 0x10, 8), 0},
@@ -6112,6 +7539,7 @@ static void check_gte_mem(void)
         };
 
         for (unsigned o = 0; o < sizeof(ones) / sizeof(*ones); o++)
+        for (unsigned stall = 0; stall < 2; stall++)
         for (en_layout = 0; en_layout < 3; en_layout++)
         for (en_sel = 0; en_sel < 2; en_sel++) {
             psxRegisters ref;
@@ -6126,7 +7554,7 @@ static void check_gte_mem(void)
                 setup_program();
                 en_prepare();
                 psxRegs.CP2D.r[14] = 0x00200030;
-                psxRegs.gteBusyCycle = psxRegs.cycle + 20;
+                psxRegs.gteBusyCycle = psxRegs.cycle + (stall ? 20 : -1);
                 if (!k) {
                     execIOne(&psxRegs);
                     ref = psxRegs;
@@ -6140,7 +7568,10 @@ static void check_gte_mem(void)
                 cop2_mem_calls = 0;
                 run_exit(&psxRegs, run_step(&psxRegs));
             }
-            assert(rec.stats.steps == 1 && cop2_mem_calls == 1);
+            /* A stall takes the helper, and without one the SWC2 to
+               t0 + 0x18 once t0 has the loaded 0x2222 (misaligned). */
+            assert(rec.stats.steps == 1);
+            assert(cop2_mem_calls == (stall || (o == 5 && psxRegs.GPR.r[8] == 0x2222)));
             assert(!memcmp(&psxRegs.GPR, &ref.GPR, sizeof(ref.GPR)));
             assert(!memcmp(&psxRegs.CP2, &ref.CP2, sizeof(ref.CP2)));
             assert(psxRegs.gteBusyCycle == ref.gteBusyCycle);
@@ -7453,7 +8884,7 @@ static void check_cop2_lz(void)
     assert(run_gte(lz_count, 0) == 0 && cop2_calls == 0);
     assert(psxRegs.CP2D.r[30] == 0 && psxRegs.CP2D.r[31] == 32 && !psxRegs.GPR.r[0]);
 
-    /* In a delay slot both stay in the interpreter with the branch. */
+    /* In a delay slot both run in generated code. */
     for (unsigned t = 0; t < 2; t++) {
         cop2_n = 0;
         emit_li(8, 0x00001234);
@@ -7461,7 +8892,7 @@ static void check_cop2_lz(void)
         emit_word(t ? MFC2(9, 31) : MTC2(8, 30));
         emit_word(0);
         emit_word(SW(9, 0, 4));
-        assert(run_gte(lz_count, 0) == 0 && cop2_calls == 0 && exec_calls >= 1);
+        assert(run_gte(lz_count, 0) == 0 && cop2_calls == 0 && exec_calls == 0);
     }
 
     /* A block of 127 native transfers, the first one stalling or not. */
@@ -7757,6 +9188,217 @@ static void check_cop2_inline(void)
     gte_setup = NULL;
 }
 
+#define BGTZ(rs, off)	(0x1c000000 | (rs) << 21 | ((off) & 0xffff))
+
+/* COP2 transfers in delay slots run in generated code. MFC2 and CFC2 keep
+   their load delay: the instruction after the slot sees the old value. */
+static void check_cop2_slot(void)
+{
+    static const struct { int mult; u32 base, sub; unsigned pad; } runs[] = {
+        {100, 0, 0, 0}, {133, 0, 0xffff, 0}, {175, 0xfffffff8, 0xffff, 17},
+    };
+    static const u32 xfer[] = {
+        MFC2(9, 9), MFC2(9, 17), MFC2(9, 0), MFC2(0, 11), CFC2(9, 5),
+        MTC2(8, 0), MTC2(8, 31), CTC2(8, 4), CTC2(8, 0),
+    };
+    static const int mults[] = {100, 133, 175};
+
+    for (int off = 0; off < 2; off++) {
+        u32 f, g, at;
+
+        disable_stalls = off;
+        cop2_n = 0;
+        emit_li(8, 0x12348765);
+        emit_word(MTC2(8, 24));
+        emit_word(MTC2(8, 9));
+        emit_word(MTC2(8, 19));
+        emit_word(MTC2(8, 7));
+        emit_word(CTC2(8, 26));
+        /* f: the JAL slot load is old, then new; JR returns with MFC2 in
+           its slot. g: CTC2 in the JR slot. */
+        emit_word(BEQ(0, 0, 6));
+        emit_word(0);
+        f = 0x80010000 + 4 * cop2_n;
+        emit_word(ADDU(3, 2, 0));
+        emit_word(ADDU(5, 2, 0));
+        emit_word(JR(31));
+        emit_word(MFC2(2, 24));
+        g = 0x80010000 + 4 * cop2_n;
+        emit_word(JR(31));
+        emit_word(CTC2(15, 4));
+        /* Taken: the target reads the old value, the next the new one. */
+        emit_li(2, 0x11111111);
+        emit_word(BEQ(0, 0, 1));
+        emit_word(MFC2(2, 24));
+        emit_word(ADDU(3, 2, 0));
+        emit_word(ADDU(5, 2, 0));
+        emit_word(SW(3, 0, 4));
+        emit_word(SW(5, 4, 4));
+        /* Not taken, with the s16 write-back */
+        emit_li(2, 0x22222222);
+        emit_word(BNE(0, 0, 1));
+        emit_word(MFC2(2, 9));
+        emit_word(ADDU(3, 2, 0));
+        emit_word(ADDU(5, 2, 0));
+        emit_word(SW(3, 8, 4));
+        emit_word(SW(5, 12, 4));
+        /* The target does not read rt; the target cancels the load; rt 0 */
+        emit_word(BEQ(0, 0, 1));
+        emit_word(CFC2(2, 26));
+        emit_word(ADDIU(6, 6, 1));
+        emit_word(SW(2, 16, 4));
+        emit_word(BEQ(0, 0, 1));
+        emit_word(MFC2(2, 7));
+        emit_word(ADDIU(2, 0, 0x55));
+        emit_word(SW(2, 20, 4));
+        emit_word(BEQ(0, 0, 1));
+        emit_word(MFC2(0, 24));
+        emit_word(ADDU(3, 0, 0));
+        /* A culling test: the next branch reads the new value. */
+        emit_li(8, 0);
+        emit_li(10, 1);
+        emit_word(BEQ(10, 0, 4));
+        emit_word(MFC2(8, 24));
+        emit_word(ADDU(12, 12, 13));
+        emit_word(BGTZ(8, 1));
+        emit_word(ADDIU(14, 14, 1));
+        emit_word(ADDIU(15, 15, 1));
+        emit_word(SW(14, 24, 4));
+        emit_word(SW(15, 28, 4));
+        /* JAL with MFC2 in its slot; the return site sees the JR slot
+           load late as well. */
+        at = cop2_n;
+        emit_word(JAL(f));
+        emit_word(MFC2(2, 19));
+        emit_word(ADDU(6, 2, 0));
+        emit_word(ADDU(7, 2, 0));
+        emit_word(SW(3, 32, 4));
+        emit_word(SW(5, 36, 4));
+        emit_word(SW(6, 40, 4));
+        emit_word(SW(7, 44, 4));
+        assert(at < cop2_n);
+        /* MTC2 in a slot, then MFC2 of the same register */
+        emit_li(8, 0x0badf00d);
+        emit_word(BEQ(0, 0, 1));
+        emit_word(MTC2(8, 25));
+        emit_word(MFC2(9, 25));
+        emit_word(0);
+        emit_word(SW(9, 48, 4));
+        /* CTC2 s16 in the JR slot of g */
+        emit_li(15, 0x00018765);
+        emit_word(JAL(g));
+        emit_word(0);
+        emit_word(CFC2(9, 4));
+        emit_word(0);
+        emit_word(SW(9, 52, 4));
+        /* SXYP, IRGB, ORGB and FLAG through their helpers */
+        emit_li(8, 0x00120034);
+        emit_word(BEQ(0, 0, 1));
+        emit_word(MTC2(8, 15));
+        emit_word(BEQ(0, 0, 1));
+        emit_word(MFC2(10, 15));
+        emit_word(0);
+        emit_word(SW(10, 56, 4));
+        emit_li(8, 0x00007fff);
+        emit_word(BNE(0, 0, 1));
+        emit_word(MTC2(8, 28));
+        emit_word(BEQ(0, 0, 1));
+        emit_word(MFC2(10, 29));
+        emit_word(0);
+        emit_word(SW(10, 60, 4));
+        emit_word(BEQ(0, 0, 1));
+        emit_word(CTC2(8, 31));
+        emit_word(BEQ(0, 0, 1));
+        emit_word(MFC2(10, 28));
+        emit_word(0);
+        emit_word(SW(10, 64, 4));
+        /* A loop with MFC2 of the NCLIP result in the back edge slot */
+        emit_li(25, 5);
+        emit_word(NCLIP);
+        emit_word(ADDIU(25, 25, -1));
+        emit_word(BNE(25, 0, -3));
+        emit_word(MFC2(8, 24));
+        emit_word(SW(8, 68, 4));
+        memset(rec.stats.reason, 0, sizeof(rec.stats.reason));
+        gte_calls = 0;
+        /* MTC2 15 and 28, CTC2 31, MFC2 15, 28 and 29; with stalls, the
+           5 MFC2 after NCLIP */
+        assert(run_cop2() == (off ? 6u : 11u) && gte_calls == 5);
+        assert(exec_calls == 0 && rec.stats.reason[RV32REC_X_SLOT] == 0);
+    }
+
+    /* The stall check at a transfer in a slot: taken, conditional taken,
+       not taken and JR */
+    gte_setup = lz_setup;
+    for (int off = 0; off < 2; off++)
+    for (unsigned t = 0; t < sizeof(xfer) / sizeof(*xfer); t++)
+    for (unsigned form = 0; form < 4; form++)
+    for (unsigned c = 0; c < sizeof(runs) / sizeof(*runs); c++) {
+        u32 n = 4 + runs[c].pad + 2, step = 0x10000 * runs[c].mult / 100;
+        u32 d = (u32)((runs[c].sub + (u64)n * step) >> 16);
+        unsigned slow = 0;
+
+        for (u32 b = 0; b < 54; b++) {
+            u32 left = b < 52 ? b - 3 : b == 52 ? 0x80000000 : ~d;
+
+            if (off && left != 0 && left != 44 && left != 45 && left != ~d)
+                continue;
+            disable_stalls = off;
+            cycle_mult = runs[c].mult;
+            wrap_base = runs[c].base;
+            stop_cycle = wrap_base + 1000;
+            lz_busy_set = 1;
+            lz_busy = d + left;
+            lz_sub = runs[c].sub;
+            cop2_n = 0;
+            emit_li(8, 0x00f08001);
+            emit_li(11, 0x80010000 + 4 * (6 + runs[c].pad));
+            for (unsigned k = 0; k < runs[c].pad; k++)
+                emit_word(ADDIU(3, 3, 1));
+            emit_word(form == 0 ? BEQ(0, 0, 1) : form == 1 ? BNE(8, 0, 1)
+                : form == 2 ? BEQ(8, 0, 1) : JR(11));
+            emit_word(xfer[t]);
+            emit_word(ADDU(10, 9, 0));
+            emit_word(SW(9, 0, 4));
+            emit_word(SW(10, 4, 4));
+            memset(rec.stats.reason, 0, sizeof(rec.stats.reason));
+            assert(run_gte(lz_count, 0) == 0 && exec_calls == 0);
+            assert(rec.stats.reason[RV32REC_X_SLOT] == 0);
+            assert(cop2_calls == (!off && left <= 44));
+            slow += cop2_calls;
+        }
+        assert(slow == (off ? 0 : 45));
+    }
+    disable_stalls = 0;
+    cycle_mult = CYCLE_MULT_DEFAULT;
+    wrap_base = lz_sub = 0;
+    lz_busy_set = 0;
+    gte_setup = NULL;
+
+    /* An event due at the branch: the slot load stays pending. */
+    for (unsigned m = 0; m < sizeof(mults) / sizeof(*mults); m++)
+        for (unsigned delay = 1; delay <= 24; delay += 3) {
+            cycle_mult = mults[m];
+            cop2_n = 0;
+            emit_word(0x10000001);	/* b +1 */
+            emit_word(0);
+            emit_word(0);
+            emit_li(9, IO_EVENT);
+            emit_word(ADDIU(10, 0, delay));
+            emit_word(SW(10, 0, 9));
+            emit_word(RTPS);
+            emit_word(BEQ(0, 0, 1));
+            emit_word(MFC2(2, 14));	/* stalls until RTPS ends */
+            emit_word(ADDU(3, 2, 0));
+            emit_word(ADDU(5, 2, 0));
+            emit_word(ADDIU(6, 6, 1));
+            memset(rec.stats.reason, 0, sizeof(rec.stats.reason));
+            assert(run_cop2() == 1 && exec_calls == 0);
+            assert(rec.stats.reason[RV32REC_X_SLOT] == 0);
+        }
+    cycle_mult = CYCLE_MULT_DEFAULT;
+}
+
 static void check_ram_fold(void)
 {
     const u32 offsets[] = {0, 4, 0x484, 0x7fc, 0x800, 0x804,
@@ -7765,6 +9407,7 @@ static void check_ram_fold(void)
     for (unsigned i = 0; i < sizeof(offsets) / sizeof(*offsets); i++) {
         ram_addr = 0x60000000 + offsets[i];
         check_ram_direct();
+        check_const_loads();
         check_load_extend();
         check_unaligned_load(0, 0);
         check_unaligned_load(0, 1);
@@ -8412,11 +10055,34 @@ static void check_ff(void)
     printf("ff checks passed\n");
 }
 
+/* Checks of several kinds with compressed instructions in blocks and without: both
+   match the interpreter, and compressed code runs only when on. The other cases run with
+   compressed instructions. */
+static void check_rvc(void)
+{
+    for (rvc_on = 1; rvc_on >= 0; rvc_on--) {
+        rvc_steps = 0;
+        check_regcache();
+        check_partial();
+        check_spad();
+        check_cop2_regs();
+        check_far_slow();
+        check_gte();
+        check_gte_mem();
+        check_stores();
+        check_store_tags();
+        assert(rvc_on ? rvc_steps > 0 : rvc_steps == 0);
+    }
+    rvc_on = 1;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     if (!strcmp(argv[1], "clear")) {
         check_clear();
+    } else if (!strcmp(argv[1], "reinit")) {
+        check_reinit();
 #ifdef RV32REC_TEST_BIOS
     } else if (!strcmp(argv[1], "resident")) {
         check_resident();
@@ -8469,6 +10135,8 @@ int main(int argc, char **argv)
         check_far_slow();
     } else if (!strcmp(argv[1], "io_cycles")) {
         check_io_cycles();
+    } else if (!strcmp(argv[1], "budget_limit")) {
+        check_budget_limit();
     } else if (!strcmp(argv[1], "exec_budget")) {
         check_exec_budget();
     } else if (!strcmp(argv[1], "cycle_mult")) {
@@ -8550,8 +10218,22 @@ int main(int argc, char **argv)
         check_cop2_lz();
     } else if (!strcmp(argv[1], "cop2_inline")) {
         check_cop2_inline();
+    } else if (!strcmp(argv[1], "cop2_slot")) {
+        check_cop2_slot();
     } else if (!strcmp(argv[1], "gte")) {
         check_gte();
+    } else if (!strcmp(argv[1], "gte_refresh")) {
+        check_gte_refresh();
+    } else if (!strcmp(argv[1], "gte_direct")) {
+        check_gte_direct();
+    } else if (!strcmp(argv[1], "gte_timing")) {
+        check_gte_timing();
+    } else if (!strcmp(argv[1], "gte_static")) {
+        check_gte_static();
+    } else if (!strcmp(argv[1], "gte_wrap")) {
+        check_gte_wrap();
+    } else if (!strcmp(argv[1], "gte_handlers")) {
+        check_gte_handlers();
     } else if (!strcmp(argv[1], "gte_mem")) {
         check_gte_mem();
     } else if (!strcmp(argv[1], "early_load")) {
@@ -8568,12 +10250,20 @@ int main(int argc, char **argv)
         check_hle_direct();
     } else if (!strcmp(argv[1], "syscall_vector")) {
         check_syscall_vector();
+    } else if (!strcmp(argv[1], "partial_slot")) {
+        check_partial_slot();
     } else if (!strcmp(argv[1], "partial")) {
         check_partial();
     } else if (!strcmp(argv[1], "ram_fold")) {
         check_ram_fold();
     } else if (!strcmp(argv[1], "ram_direct")) {
         check_ram_direct();
+    } else if (!strcmp(argv[1], "const_loads")) {
+        check_const_loads();
+    } else if (!strcmp(argv[1], "stores")) {
+        check_stores();
+    } else if (!strcmp(argv[1], "store_tags")) {
+        check_store_tags();
     } else if (!strcmp(argv[1], "regcache_victim")) {
         check_regcache_victim();
     } else if (!strcmp(argv[1], "regcache_loads")) {
@@ -8584,6 +10274,8 @@ int main(int argc, char **argv)
         check_far();
     } else if (!strcmp(argv[1], "ff")) {
         check_ff();
+    } else if (!strcmp(argv[1], "rvc")) {
+        check_rvc();
     } else if (!strcmp(argv[1], "link_unlink")) {
         check_unlink();
     } else if (!strcmp(argv[1], "link_exit")) {

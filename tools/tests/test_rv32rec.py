@@ -51,7 +51,7 @@ class Rv32RecTest(unittest.TestCase):
             sources = []
             if "DRC_DISABLE" not in defines:
                 sources = [REC / "rv32rec.c", REC / "rv32rec_gen.c",
-                           REC / "rv32rec_decode.c"]
+                           REC / "rv32rec_decode.c", REC / "rv32rec_rvc.c"]
             build_core(binary, "rv32rec_test.c", defines, sources)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10,
                                     env=ENV)
@@ -96,7 +96,7 @@ class Rv32SiteTest(unittest.TestCase):
                 "-isystem", str(CORE / "libpcsxcore"), "-isystem", str(CORE / "include"),
                 "-I", str(REC), str(REPO / "tools/tests/rv32rec_site_test.c"),
                 str(REC / "rv32rec_gen.c"), str(REC / "rv32rec_decode.c"),
-                "-o", str(binary),
+                str(REC / "rv32rec_rvc.c"), "-o", str(binary),
             ], capture_output=True, text=True, timeout=60)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True,
@@ -151,9 +151,23 @@ def write_real_bios(path):
     tcb = re.search(r"typedef struct \{[^{}]*\} TCB;", bios)
     assert tcb
     text = BIOS_HEAD + tcb.group() + "\n"
-    text += "".join(function(name) for name in BIOS_FUNCTIONS)
+    functions = BIOS_FUNCTIONS.copy()
+    if "softCallRun(" in function("softCallInException"):
+        functions.insert(functions.index("softCallInException"), "softCallRun")
+    text += "".join(function(name) for name in functions)
     text += "".join("#undef " + name + "\n" for name in ["v0", "ra", "k0", "sp", "fp", "gp", "pc0"])
     path.write_text(text)
+
+
+def write_real_dma6(path):
+    dma = (CORE / "libpcsxcore/psxdma.c").read_text()
+    at = dma.index("void psxDma6(")
+    end, depth = dma.index("{", at) + 1, 1
+    while depth:
+        depth += {"{": 1, "}": -1}.get(dma[end], 0)
+        end += 1
+    path.write_text("#ifndef PSXDMA_LOG\n#define PSXDMA_LOG(...) ((void)0)\n#endif\n"
+                    + dma[at:end] + "\n")
 
 
 @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
@@ -164,6 +178,7 @@ class Rv32JitTest(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.binary = Path(directory.name) / "rv32rec_jit_test"
         write_real_bios(Path(directory.name) / "resident-real-bios.inc")
+        write_real_dma6(Path(directory.name) / "real-dma6.inc")
         # Discard unused core entry points and their dependencies.
         gc_sections = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
         build_core(cls.binary, "rv32rec_jit_test.c",
@@ -171,6 +186,7 @@ class Rv32JitTest(unittest.TestCase):
             REPO / "tools/tests/rv32rec_core_test.c",
             REC / "rv32rec_gen.c",
             REC / "rv32rec_decode.c",
+            REC / "rv32rec_rvc.c",
             CORE / "libpcsxcore/psxevents.c",
             CORE / "libpcsxcore/psxhw.c",
             CORE / "libpcsxcore/gte.c",
@@ -186,6 +202,9 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_clear_byte_offsets_and_ram_mirrors(self):
         self.run_case("clear")
+
+    def test_init_keeps_code_buffer_and_tables(self):
+        self.run_case("reinit")
 
     def test_loop_fast_forward_matches_interpreter(self):
         self.run_case("ff")
@@ -250,6 +269,9 @@ class Rv32JitTest(unittest.TestCase):
     def test_lwl_lwr_match_interpreter(self):
         self.run_case("partial")
 
+    def test_lwl_lwr_in_delay_slots(self):
+        self.run_case("partial_slot")
+
     def test_fixed_registers_across_blocks(self):
         self.run_case("fixed_regs")
 
@@ -261,6 +283,15 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_kseg0_loads_skip_the_lut(self):
         self.run_case("ram_direct")
+
+    def test_constant_address_loads(self):
+        self.run_case("const_loads")
+
+    def test_stores_by_region(self):
+        self.run_case("stores")
+
+    def test_store_page_tags(self):
+        self.run_case("store_tags")
 
     def test_register_cache_keeps_operands(self):
         self.run_case("regcache_victim")
@@ -286,8 +317,32 @@ class Rv32JitTest(unittest.TestCase):
     def test_cop2_transfers_in_generated_code(self):
         self.run_case("cop2_inline")
 
+    def test_cop2_transfers_in_delay_slots(self):
+        self.run_case("cop2_slot")
+
     def test_gte_commands_match_interpreter(self):
         self.run_case("gte", GTE_ENV)
+
+    def test_old_gte_busy_cycle_is_refreshed(self):
+        self.run_case("gte_refresh", GTE_ENV)
+
+    def test_gte_commands_call_handlers(self):
+        self.run_case("gte_direct", GTE_ENV)
+
+    def test_gte_stall_routines_at_budget_cap(self):
+        self.run_case("gte_timing", GTE_ENV)
+
+    def test_cop2_transfers_skip_known_stall_checks(self):
+        self.run_case("gte_static", GTE_ENV)
+
+    def test_gte_busy_cycle_does_not_wrap_into_stalls(self):
+        self.run_case("gte_wrap", GTE_ENV)
+
+    def test_gte_handlers_match_dispatch(self):
+        self.run_case("gte_handlers", GTE_ENV)
+
+    def test_compressed_code_on_and_off(self):
+        self.run_case("rvc", GTE_ENV)
 
     def test_lwc2_swc2_match_interpreter(self):
         self.run_case("gte_mem")
@@ -306,6 +361,9 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_budget_after_interpreter_and_io(self):
         self.run_case("exec_budget")
+
+    def test_budget_limit(self):
+        self.run_case("budget_limit")
 
     def test_cycle_multipliers(self):
         self.run_case("cycle_mult")

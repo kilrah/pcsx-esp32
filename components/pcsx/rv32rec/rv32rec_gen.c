@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* MIPS to RV32IM translation. Guest GPRs use host registers and psxRegisters.
+/* MIPS to RV32 translation. Guest GPRs use host registers and psxRegisters.
    ALU instructions, branches and jumps are translated. Memory accesses
    use LUTs or helpers. For other instructions, the code exits and the
    dispatcher runs them in the interpreter. */
@@ -11,9 +11,12 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "../core/include/compiler_features.h"
 #include "../core/libpcsxcore/r3000a.h"
 #include "rv32rec.h"
+#include "rv32rec_contract.h"
 #include "rv32rec_decode.h"
+#include "rv32rec_rvc.h"
 #include "rv32rec_site.h"
 
 enum {
@@ -38,6 +41,8 @@ static const u8 fixed_reg[32] = {
 static const u8 pool[] = { T3, T4, T5, T6, A4, A5, A6, A7 };
 _Static_assert(sizeof(pool) == RV32REC_POOL, "pool size");
 #define POOL	(sizeof(pool) / sizeof(pool[0]))
+#define POOL_REGS	(RV32_X(T3) | RV32_X(T4) | RV32_X(T5) | RV32_X(T6) \
+	| RV32_X(A4) | RV32_X(A5) | RV32_X(A6) | RV32_X(A7))
 
 #define OFF(field) ((int)offsetof(psxRegisters, field))
 #define GPR(n) (OFF(GPR.r) + 4 * (n))
@@ -71,22 +76,38 @@ struct trap {
 	u8 dyn;	/* the runtime load in slot dloadSel is pending */
 };
 
+#define SLOW_SITES 6
+
 /* A memory access that the LUT or the page check sends to its helper.
    The helper adds st.pending + 1 instructions to the cycle count first;
    the registers in st.cached, set at the branch to the slow path (regs),
    are reloaded after the call. */
 struct slow {
-	u8 *site[2];
+	u8 *site[SLOW_SITES];
+	/* Branch to the memory access path in the block tail, or NULL */
+	u8 *lut;
+	u8 lut_k;
 	u8 *cont;
 	struct rv32_site st;
 	int regs;
 	uintptr_t fn;
-	int store;
+	u8 call;	/* RV32_CALL_* */
 	/* Store not in a delay slot: exits with pc = next when asked */
 	int exit;
 	u32 next;
-	/* Scratchpad test called first (rv32rec_shared()), or 0 */
+	/* Shared memory routine called first (rv32rec_shared()), or 0 */
 	uintptr_t spad;
+	/* A store's value, moved to a2 in the tail when in another register */
+	u8 value;
+	/* A constant address, set in a1 in the tail */
+	u8 addr_known;
+	u32 addr;
+};
+
+/* An exit when an event is due, with its code in the block tail */
+struct due {
+	u8 *site;
+	u32 target;
 };
 
 /* A load pending in generated code: its register, or 0, and the JIT word
@@ -104,6 +125,8 @@ struct gen {
 	unsigned ntrap;
 	struct slow *slow;
 	unsigned nslow;
+	struct due *due;
+	unsigned ndue;
 	/* The instruction being translated */
 	struct {
 		u32 pc;
@@ -117,6 +140,11 @@ struct gen {
 	/* step: a pending step block (one instruction, unlinked exits).
 	   dyn: cur is the runtime load in slot dloadSel, after the step. */
 	u8 step, dyn;
+	/* Compressed forms where they exist (env->rvc); not for the fixed-size
+	   code of emit32() */
+	u8 rvc;
+	/* Branch relaxation; without it, branches and jumps keep 32 bits */
+	u8 relax;
 	/* Guest words read so far, including ones looked at past the end */
 	unsigned seen;
 	/* The guest register in each pool register, or -1. Memory always
@@ -126,7 +154,59 @@ struct gen {
 	unsigned victim, pinned;
 	/* The end of the output, for optional code; NULL for none */
 	u8 *end;
+	/* GTE timing known on the straight path to this point: GS_* */
+	u8 gte;
+	u8 gte_lat;	/* GS_CMD: the command's cycles */
+	u32 gte_pc;	/* GS_CMD: the command's pc */
 };
+
+/* GS_IDLE: a COP2 transfer ran; gteBusyCycle is at most the cycle.
+   GS_CMD: a GTE command at gte_pc set it to that cycle plus gte_lat. */
+enum { GS_UNKNOWN, GS_IDLE, GS_CMD };
+
+/* Branch relaxation (S1c step 3). With g->relax, a branch or jump emitted
+   with offset 0 is patched later and takes the form of its mark: 0 the
+   shortest (16-bit when one exists), 1 32-bit, 2 for a branch the opposite
+   branch over a jump. A patch out of range raises the mark, and the block
+   is emitted again. A branch is known by its emission order, checked
+   against the block word it belongs to. At most two emissions use marks;
+   the final one puts every branch in its longest form. Branches past
+   BR_MAX have no mark. */
+#define BR_MAX 1024
+static u16 br_at[BR_MAX];	/* halfword offset from br_base, in emission order */
+static u8 br_word[BR_MAX];	/* the block word of each branch */
+static u8 br_mark[BR_MAX];
+static unsigned br_n;
+static const u8 *br_base;
+static u32 br_pc;	/* the block's pc */
+static u8 br_again;	/* a mark was raised */
+static u8 br_lost;	/* a branch without a mark is out of range */
+static u8 br_moved;	/* a branch is not the one of the last emission */
+static u8 br_long;	/* the final emission */
+/* The room-dependent choices of an emission: early loads, ff, block end */
+static u32 br_choice;
+/* The target of the jump being emitted when it is already emitted */
+static const u8 *br_back;
+#ifdef RV32REC_TEST
+/* Test hooks: every branch in its longest form; extra emissions and final
+   emissions; relaxed branches of translated blocks by form (16-bit,
+   32-bit, long) */
+int rv32rec_relax_long;
+unsigned rv32rec_relax_passes, rv32rec_relax_final;
+/* Test hook: marked emissions whose branches or room choices changed */
+unsigned rv32rec_relax_changed;
+/* Test hooks: branches past this many have no mark; marks rise one form
+   at a time */
+unsigned rv32rec_relax_marks = BR_MAX;
+int rv32rec_relax_slow;
+unsigned long rv32rec_relax_forms[3];
+/* Each branch's form and the label it was patched to */
+static u8 br_form[BR_MAX];
+static const u8 *br_to[BR_MAX];
+#define BR_LIMIT	rv32rec_relax_marks
+#else
+#define BR_LIMIT	BR_MAX
+#endif
 
 /* Instructions are stored as halfwords, so 32-bit ones may be 2-byte
    aligned. */
@@ -136,10 +216,81 @@ static void emit16(struct gen *g, u16 h)
 	g->p += 2;
 }
 
-static void emit(struct gen *g, u32 w)
+/* A 32-bit instruction or data word */
+static void emit32(struct gen *g, u32 w)
 {
 	emit16(g, w);
 	emit16(g, w >> 16);
+}
+
+static u32 b_type(s32 off, int rs2, int rs1, u32 f3);
+
+#ifdef RV32REC_TEST
+#define BR_FORM(k, f)	do { if ((k) < BR_MAX) br_form[k] = (f); } while (0)
+#else
+#define BR_FORM(k, f)	((void)0)
+#endif
+
+/* A branch or jump to be patched, in the form of its mark */
+static void emit_relaxed(struct gen *g, u32 w)
+{
+	unsigned k = br_n;
+	int mark = 1;
+	u16 c;
+
+	if (k < BR_LIMIT) {
+		u8 word = (u8)((g->at.pc - br_pc) / 4);
+
+		if (word != br_word[k])
+			br_moved = 1;
+		br_word[k] = word;
+		br_at[k] = (u16)((g->p - br_base) / 2);
+		/* A jump back takes a form that reaches its target now. */
+		if (br_back && !br_mark[k] && br_back - g->p < -2048)
+			br_mark[k] = 1;
+		mark = br_mark[k];
+#ifdef RV32REC_TEST
+		br_to[k] = NULL;
+#endif
+	}
+	br_n++;
+	if (br_long)
+		mark = 2;
+	if (!mark && g->rvc && (c = rv32rec_rvc_compress(w))) {
+		emit16(g, c);
+		BR_FORM(k, 0);
+		return;
+	}
+	if (mark == 2 && (w & 0x7f) == 0x63) {
+		/* patch() writes the jump. */
+		emit32(g, (w ^ 1u << 12) | b_type(8, 0, 0, 0));
+		emit32(g, 0x6f);	/* jal zero, 0 */
+		BR_FORM(k, 2);
+		return;
+	}
+	emit32(g, w);
+	BR_FORM(k, 1);
+}
+
+/* An instruction, compressed when g->rvc allows. Without g->relax,
+   branches and jumps keep 4 bytes: patch() rewrites them, and branches
+   with fixed offsets skip one jump. Not inlined: it is called from every
+   emitter. */
+static noinline void emit(struct gen *g, u32 w)
+{
+	u32 op = w & 0x7f;
+	u16 c;
+
+	if (g->relax && ((op == 0x63 && !(w & 0xfe000f80)) || (op == 0x6f && !(w >> 12)))) {
+		emit_relaxed(g, w);
+		return;
+	}
+	if (g->rvc && op != 0x63 && op != 0x6f && (op != 0x67 || g->relax)
+	    && (c = rv32rec_rvc_compress(w))) {
+		emit16(g, c);
+		return;
+	}
+	emit32(g, w);
 }
 
 static u32 read32(const u8 *p)
@@ -356,23 +507,142 @@ size_t rv32rec_stub(void *out)
 	return g.p - (u8 *)out;
 }
 
-/* Sets the target of the 32-bit branch or jump at site. */
 /* Set when a branch target is out of range; the block is dropped. */
 static int patch_failed;
 
+/* The layout of the inline alternate paths, with long forms to the block
+   tail (an opposite branch over a jump) and no relaxation */
+static u8 tail_far;
+#ifdef RV32REC_TEST
+/* Test hook: that layout */
+int rv32rec_tail_far;
+#endif
+
+/* The index of the relaxed branch at site, or -1 */
+static int br_find(const u8 *site)
+{
+	unsigned lo = 0, n = br_n < BR_LIMIT ? br_n : BR_LIMIT, hi = n, h;
+
+	if (site < br_base)
+		return -1;
+	h = (unsigned)((site - br_base) / 2);
+	while (lo < hi) {
+		unsigned mid = (lo + hi) / 2;
+
+		if (br_at[mid] < h)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo < n && br_at[lo] == h ? (int)lo : -1;
+}
+
+/* The relaxed branch at site needs at least form mark; the block fails. */
+static void relax_raise(const u8 *site, int mark)
+{
+	int k = br_find(site);
+
+	patch_failed = 1;
+	if (k >= 0 && br_mark[k] < mark) {
+#ifdef RV32REC_TEST
+		if (rv32rec_relax_slow)
+			mark = br_mark[k] + 1;
+#endif
+		br_mark[k] = mark;
+		br_again = 1;
+	} else
+		br_lost = 1;
+}
+
+#ifdef RV32REC_TEST
+static s32 sext32(u32 v, unsigned bits)
+{
+	return (s32)(v << (32 - bits)) >> (32 - bits);
+}
+
+/* The target of the relaxed branch at p in form f (BR_FORM) */
+static const u8 *br_target(const u8 *p, int f)
+{
+	u32 w;
+
+	if (f == 0)
+		w = rv32rec_rvc_expand(*(const u16 *)p);
+	else {
+		if (f == 2)
+			p += 4;
+		w = read32(p);
+	}
+	if ((w & 0x7f) == 0x6f)
+		return p + sext32((w >> 31) << 20 | (w >> 21 & 0x3ff) << 1
+			| (w >> 20 & 1) << 11 | (w >> 12 & 0xff) << 12, 21);
+	return p + sext32((w >> 31) << 12 | (w >> 25 & 0x3f) << 5 | (w >> 8 & 15) << 1
+		| (w >> 7 & 1) << 11, 13);
+}
+#endif
+
+/* Sets the target of a compressed or full-width branch or jump. */
 static void patch(u8 *site, const u8 *target)
 {
-	u32 w = read32(site);
-	ptrdiff_t off = target - site;
+	u16 c = *(const u16 *)site;
+	u32 w;
+	ptrdiff_t off;
+#ifdef RV32REC_TEST
+	int k = br_find(site);
 
+	if (k >= 0)
+		br_to[k] = target;
+#endif
+
+	if ((c & 3) != 3) {
+		/* c.beqz, c.bnez or c.j of a relaxed branch. The distance is
+		   checked before it is encoded: the encoders keep only its low
+		   bits. */
+		off = target - site;
+		w = rv32rec_rvc_expand(c);
+		c = 0;
+		if ((w & 0x7f) == 0x6f) {
+			if (off >= -2048 && off < 2048)
+				c = rv32rec_rvc_compress(j_type(off, 0));
+			if (!c)
+				relax_raise(site, 1);
+		} else {
+			if (off >= -256 && off < 256)
+				c = rv32rec_rvc_compress(b_type(off, 0, 0, 0) | (w & 0x01fff07f));
+			if (!c)
+				relax_raise(site, off >= -4096 && off < 4096 ? 1 : 2);
+		}
+		if (c)
+			*(u16 *)site = c;
+		return;
+	}
+	w = read32(site);
+	if (w == ((w & 0x01fff07f) | b_type(8, 0, 0, 0)) && read32(site + 4) == 0x6f) {
+		/* The long form: the jump after the opposite branch */
+		site += 4;
+		w = 0x6f;
+	}
+	off = target - site;
 	if ((w & 0x7f) == 0x6f) {
-		patch_failed |= off < -(1 << 20) || off >= 1 << 20;
+		if (off < -(1 << 20) || off >= 1 << 20)
+			patch_failed = 1;
 		w = j_type(off, w >> 7 & 31);
 	} else {
-		patch_failed |= off < -4096 || off >= 4096;
+		if (off < -4096 || off >= 4096)
+			relax_raise(site, 2);
 		w = b_type(off, 0, 0, 0) | (w & 0x01fff07f);
 	}
 	write32(site, w);
+}
+
+/* A jump to target, which is already emitted */
+static void emit_back(struct gen *g, const u8 *target)
+{
+	u8 *site = g->p;
+
+	br_back = target;
+	emit(g, JAL(X0, 0));
+	br_back = NULL;
+	patch(site, target);
 }
 
 void rv32rec_link(void *slot, u32 slot_addr, u32 target_addr)
@@ -402,8 +672,9 @@ void rv32rec_unlink(void *slot)
    with its runtime load commits (33 instructions each), stays within
    STEP_BYTES. */
 #define EXIT_BYTES 36
-#define TRAP_BYTES 112
-#define SLOW_BYTES (144 + 4 * POOL)
+#define TRAP_BYTES 120
+#define SLOW_BYTES (192 + 4 * POOL)
+#define DUE_BYTES 24
 #define STEP_BYTES (4 * RV32REC_INSN_ROOM)
 
 /* Exits with pc = target through a link slot. After a guest branch, the
@@ -424,8 +695,8 @@ static void exit_slot(struct gen *g, u32 target, int branch)
 		e->slot = g->p - g->base;
 		e->target = target;
 		e->check = branch;
-		emit(g, NOP);
-		emit(g, NOP);
+		emit32(g, NOP);
+		emit32(g, NOP);
 	}
 	li(g, T0, target);
 	emit(g, SW(T0, S0, OFF(pc)));
@@ -440,6 +711,18 @@ static u8 *exit_if_due(struct gen *g, u32 target)
 {
 	u8 *due, *j;
 
+	if (target != g->env->bios_check && !tail_far) {
+		/* The due exit is in the tail. */
+		struct due *d = &g->due[g->ndue++];
+
+		d->site = g->p;
+		d->target = target;
+		emit(g, BGE(S3, S4, 0));
+		j = g->p;
+		emit(g, JAL(X0, 0));
+		leave_note(RV32_PC_CONST, target, 0, RV32_FX_HOST, 0, RET(DUE, 1), 0);
+		return j;
+	}
 	if (target != g->env->bios_check) {
 		due = g->p;
 		emit(g, BGE(S3, S4, 0));
@@ -471,9 +754,9 @@ static void head(struct gen *g, u32 pc)
 	write32(g->p, pc);
 	g->p += 4;
 	leave_note(RV32_PC_CONST, pc, 0, RV32_FX_HOST, 0, RET(DUE, 1), 0);
-	emit(g, NOP);
-	emit(g, JALR(T0, S1, -HEAD_EXIT_BYTES));
-	emit(g, BGE(S3, S4, 4 - RV32REC_CHECK));
+	emit32(g, NOP);
+	emit32(g, JALR(T0, S1, -HEAD_EXIT_BYTES));
+	emit32(g, BGE(S3, S4, 4 - RV32REC_CHECK));
 }
 
 /* Adds n instructions to s3. */
@@ -786,7 +1069,8 @@ static void emit_trap_alu(struct gen *g, u32 code,
 	s32 imm = (s16)code;
 	struct trap *tr;
 	int a, b, dst;
-	u8 *ok;
+	u8 *ok = NULL;
+	u32 okw;
 
 	a = get(g, rs, T0);
 	if (code >> 26 == 0x08) {
@@ -801,8 +1085,7 @@ static void emit_trap_alu(struct gen *g, u32 code,
 			li(g, T1, imm);
 			emit(g, ADD(T2, a, T1));
 		}
-		ok = g->p;
-		emit(g, imm > 0 ? BGE(T2, a, 0) : BGE(a, T2, 0));
+		okw = imm > 0 ? BGE(T2, a, 0) : BGE(a, T2, 0);
 		dst = rt;
 	} else {
 		b = get(g, rt, T1);
@@ -817,9 +1100,12 @@ static void emit_trap_alu(struct gen *g, u32 code,
 		}
 		/* Negative when the sign is wrong. */
 		emit(g, AND(T0, T0, T1));
-		ok = g->p;
-		emit(g, BGE(T0, X0, 0));
+		okw = BGE(T0, X0, 0);
 		dst = rd;
+	}
+	if (tail_far) {
+		ok = g->p;
+		emit(g, okw);
 	}
 	tr = &g->trap[g->ntrap++];
 	tr->site = g->p;
@@ -829,8 +1115,11 @@ static void emit_trap_alu(struct gen *g, u32 code,
 	if (br)
 		tr->br = *br;
 	site_regs(g, &tr->fault);
-	emit(g, JAL(X0, 0));
-	patch(ok, g->p);
+	if (tail_far) {
+		emit(g, JAL(X0, 0));
+		patch(ok, g->p);
+	} else
+		emit(g, okw ^ 1u << 12);	/* the opposite branch to the tail */
 	if (dst)
 		put(g, dst, T2);
 }
@@ -1022,16 +1311,6 @@ static int store_index(u32 code)
 	return -1;
 }
 
-/* Calls fn(regs, a1, a2). fn must not use the guest GPRs in psxRegs;
-   load, store and COP2 helpers only take their arguments. */
-static void call(struct gen *g, uintptr_t fn)
-{
-	emit(g, ADDI(A0, S0, 0));
-	li(g, T1, fn);
-	emit(g, JALR(RA, T1, 0));
-	cache_reset(g);
-}
-
 static void fixed_store(struct gen *g)
 {
 	for (unsigned k = 0; k < FIXED; k++)
@@ -1042,6 +1321,62 @@ static void fixed_load(struct gen *g)
 {
 	for (unsigned k = 0; k < FIXED; k++)
 		emit(g, LW(fixed_host[k], S0, GPR(fixed_guest[k])));
+}
+
+/* Calls follow rv32_contract[]: call_pre(), the arguments, call_count()
+   and call_to(). */
+static void call_pre(struct gen *g, int kind)
+{
+	if (rv32_contract[kind].flags & RV32_CF_HOMES)
+		fixed_store(g);
+}
+
+/* Sets the count register for n instructions pending in the block. */
+static void call_count(struct gen *g, int kind, unsigned n)
+{
+	const struct rv32_contract *c = &rv32_contract[kind];
+
+	switch (c->n) {
+	case RV32_N_TOTAL:
+		li(g, T0, n);
+		emit(g, ADD(c->count, S3, T0));
+		break;
+	case RV32_N_PENDING:
+		li(g, c->count, n);
+		break;
+	}
+}
+
+static void call_done(struct gen *g, int kind);
+
+static void call_to(struct gen *g, int kind, uintptr_t fn)
+{
+	const struct rv32_contract *c = &rv32_contract[kind];
+
+	assert(!(c->flags & RV32_CF_EMPTY)
+	       || (!g->cur.reg && !g->ready.reg && !g->delayed.reg && !g->dyn));
+	if (c->flags & RV32_CF_REGS)
+		emit(g, ADDI(A0, S0, 0));
+	li(g, T1, fn);
+	emit(g, JALR(RA, T1, 0));
+	call_done(g, kind);
+}
+
+/* After a call of kind */
+static void call_done(struct gen *g, int kind)
+{
+	const struct rv32_contract *c = &rv32_contract[kind];
+
+	if (c->result == RV32_RES_COUNT)
+		emit(g, ADDI(S3, A0, 0));
+	if (c->flags & RV32_CF_HOMES)
+		fixed_load(g);
+	if (c->clobber & POOL_REGS)
+		cache_reset(g);
+	if (c->flags & RV32_CF_BUDGET) {
+		li(g, T1, g->env->budget);
+		emit(g, LW(S4, T1, 0));
+	}
 }
 
 /* Sets a1 to the address of a load or store. */
@@ -1068,29 +1403,40 @@ static void lut_addr(struct gen *g, struct slow *sl, int write, unsigned align)
 	emit(g, ADD(T0, T0, T1));
 	emit(g, LW(T0, T0, 0));
 	emit(g, ADDI(T1, T0, 1));
-	/* Slow paths follow the block, out of conditional branch range. */
-	if (align) {
-		emit(g, ANDI(T2, A1, align));
-		emit(g, BNE(T2, X0, 8));
+	if (tail_far) {
+		if (align) {
+			emit(g, ANDI(T2, A1, align));
+			emit(g, BNE(T2, X0, 8));
+		}
+		emit(g, BNE(T1, X0, 8));
+		sl->site[0] = g->p;
+		emit(g, JAL(X0, 0));
+	} else {
+		if (align) {
+			emit(g, ANDI(T2, A1, align));
+			sl->site[2] = g->p;
+			emit(g, BNE(T2, X0, 0));
+		}
+		sl->site[0] = g->p;
+		emit(g, BEQ(T1, X0, 0));
 	}
-	emit(g, BNE(T1, X0, 8));
-	sl->site[0] = g->p;
-	emit(g, JAL(X0, 0));
 	emit(g, ADD(T0, T0, A1));
-	site_regs(g, &sl->st);
-	sl->regs = 1;
 }
 
-static struct slow *slow_add(struct gen *g, uintptr_t fn, unsigned n)
+static struct slow *slow_add(struct gen *g, int call, uintptr_t fn, unsigned n)
 {
 	struct slow *sl = &g->slow[g->nslow++];
 
-	sl->site[0] = sl->site[1] = NULL;
+	memset(sl->site, 0, sizeof(sl->site));
+	sl->lut = NULL;
 	site_here(g, &sl->st, n - 1, RV32_PH_DURING);
 	sl->regs = 0;
 	sl->fn = fn;
-	sl->store = sl->exit = 0;
+	sl->call = call;
+	sl->exit = 0;
 	sl->spad = 0;
+	sl->value = A2;
+	sl->addr_known = 0;
 	return sl;
 }
 
@@ -1111,36 +1457,87 @@ static void load_at(struct gen *g, int k, int off)
 	emit(g, load_insn(k, off));
 }
 
+static int const_addr(const struct gen *g, u32 *addr);
+
+/* The host address of a constant guest address in RAM (the read LUT's
+   8 MiB of mirrors in KUSEG, KSEG0 and KSEG1) or the scratchpad (its 1 KiB
+   in the same segments), or 0 */
+static u32 const_host(const struct gen *g, u32 a)
+{
+	u32 seg = a >> 29, phys = a & 0x1fffffff;
+
+	if (seg != 0 && seg != 4 && seg != 5)
+		return 0;
+	if (phys < 0x800000)
+		return (u32)g->env->ram + (phys & 0x1fffff);
+	if (phys >> 10 == 0x1f800000 >> 10)
+		return (u32)g->env->hw + (phys & 0x3ff);
+	return 0;
+}
+
 /* Loads code into a0 directly from mapped memory, or through its helper
-   with n instructions still to add. */
+   with n instructions still to add. A constant address in RAM or the
+   scratchpad is read without tests; a constant I/O address goes to the
+   helper at once. */
 static void emit_load_as(struct gen *g, u32 code, unsigned n, int k)
 {
-	struct slow *sl = slow_add(g, g->env->load[k], n);
-	u32 base = (u32)g->env->ram - 0x80000000u;
+	struct slow *sl;
+	u32 base = (u32)g->env->ram - 0x80000000u, a, host;
 	s32 lo = (s32)(base << 20) >> 20;
 	u8 *fast, *j;
+	int known = const_addr(g, &a);
 
+	/* As the interpreter, LH, LHU and LW ignore the low address bits. */
+	if (known && k >= 2)
+		a &= k == 4 ? ~3u : ~1u;
+	if (known && (host = const_host(g, a))) {
+		lo = (s32)(host << 20) >> 20;
+		cache_begin(g);
+		emit(g, LUI(T0, host - (u32)lo));
+		load_at(g, k, lo);
+		return;
+	}
+	sl = slow_add(g, RV32_CALL_LOAD, g->env->load[k], n);
 	sl->spad = g->env->spad_load[k];
 	cache_begin(g);
 	mem_addr(g, code);
-	/* As the interpreter, LH, LHU and LW ignore the low address bits. */
 	if (k >= 2)
 		emit(g, ANDI(A1, A1, k == 4 ? -4 : -2));
+	if (known && (a & 0x1fffffff) >> 16 == 0x1f80) {
+		sl->spad = 0;
+		site_regs(g, &sl->st);
+		sl->regs = 1;
+		sl->site[0] = g->p;
+		emit(g, JAL(X0, 0));
+		sl->cont = g->p;
+		return;
+	}
 	/* The first 2 MiB of KSEG0 are read without the LUT. */
 	emit(g, SRLI(T0, A1, 21));
 	emit(g, ADDI(T1, X0, 0x400));
-	fast = g->p;
-	emit(g, BEQ(T0, T1, 0));
-	lut_addr(g, sl, 0, 0);
-	load_at(g, k, 0);
-	j = g->p;
-	emit(g, JAL(X0, 0));
-	patch(fast, g->p);
+	if (tail_far) {
+		fast = g->p;
+		emit(g, BEQ(T0, T1, 0));
+		lut_addr(g, sl, 0, 0);
+		load_at(g, k, 0);
+		j = g->p;
+		emit(g, JAL(X0, 0));
+		patch(fast, g->p);
+	} else {
+		/* The LUT path is in the tail. */
+		sl->lut = g->p;
+		sl->lut_k = k;
+		emit(g, BNE(T0, T1, 0));
+		j = NULL;
+	}
+	site_regs(g, &sl->st);
+	sl->regs = 1;
 	/* Fold the RAM base's low bits into the load. */
 	emit(g, LUI(T0, base - (u32)lo));
 	emit(g, ADD(T0, T0, A1));
 	load_at(g, k, lo);
-	patch(j, g->p);
+	if (j)
+		patch(j, g->p);
 	sl->cont = g->p;
 }
 
@@ -1260,59 +1657,93 @@ static int cop2_inline(int k, int rd)
 	return 1;
 }
 
-/* Emits a transfer with n instructions pending. With stalls enabled,
-   busy - now <= 44 calls the helper; otherwise gteBusyCycle becomes now,
-   also for rt = 0.
+/* MFC2 of data register rd into r, with the write-back of the sign or
+   zero extended value as MFC2() does it. */
+static void cp2_read(struct gen *g, int rd, int r)
+{
+	switch (rd) {
+	case 1: case 3: case 5: case 8: case 9: case 10: case 11:
+		emit(g, LH(r, S0, OFF(CP2D.r[rd])));
+		emit(g, SW(r, S0, OFF(CP2D.r[rd])));
+		break;
+	case 7: case 16: case 17: case 18: case 19:
+		emit(g, LHU(r, S0, OFF(CP2D.r[rd])));
+		emit(g, SW(r, S0, OFF(CP2D.r[rd])));
+		break;
+	default:
+		emit(g, LW(r, S0, OFF(CP2D.r[rd])));
+	}
+}
+
+/* MTC2 of r into data register rd: LZCS sets LZCR, register 31 keeps its
+   value. Uses t1; r is not t1. */
+static void cp2_write(struct gen *g, int rd, int r)
+{
+	if (rd == 30) {
+		/* LZCR = 1 + clrsb(LZCS): clz(v ^ v >> 31), 32 for 0 and -1 */
+		emit(g, SW(r, S0, OFF(CP2D.r[30])));
+		emit(g, SRAI(T1, r, 31));
+		emit(g, XOR(T1, r, T1));
+		emit(g, CLZ(T1, T1));
+		emit(g, SW(T1, S0, OFF(CP2D.r[31])));
+	} else if (rd != 31)
+		emit(g, SW(r, S0, OFF(CP2D.r[rd])));
+}
+
+/* Returns nonzero when the COP2 transfer at g->at.pc may stall, that is
+   gteBusyCycle - cycle may be 0..44 there. After a transfer, busy is at
+   most the cycle. The busy cycle of a command gte_lat or more words back
+   is past, as each instruction adds a cycle.
+   Without the check, a busy cycle in the past stays where it is;
+   gteCheckStall() would set it to the cycle. Both values give the same
+   result in every later check while they are less than 2^32 - 44 cycles
+   old; psxBranchTest() keeps them younger. */
+static int gte_may_stall(const struct gen *g)
+{
+	switch (g->gte) {
+	case GS_IDLE:
+		return 0;
+	case GS_CMD:
+		return !g->env->step1 || (g->at.pc - g->gte_pc) / 4 < g->gte_lat;
+	}
+	return 1;
+}
+
+/* Emits a transfer with n instructions pending. With stalls enabled and
+   unless gte_may_stall() says no, busy - now <= 44 calls the helper;
+   otherwise gteBusyCycle becomes now, also for rt = 0.
    a1 holds the MTC2/CTC2 value; MFC2/CFC2 return the value in a0. */
 static void emit_cop2_inline(struct gen *g, u32 code, unsigned n)
 {
 	int k = cop2_index(code), rd = code >> 11 & 31;
 	struct slow *sl = NULL;
 
-	if (g->env->stalls) {
-		sl = slow_add(g, g->env->cop2[k], n);
+	if (g->env->stalls && gte_may_stall(g)) {
+		sl = slow_add(g, k < 2 ? RV32_CALL_MFC2 : RV32_CALL_MTC2, g->env->cop2[k], n);
 		emit(g, ADDI(A2, X0, rd));	/* helper arguments in a1, a2 */
-		sl->store = 1;	/* n goes in a3 */
 		/* t1 = 1 at a stall, else busy = now (rv32rec_shared()) */
-		li(g, T0, n);
-		li(g, T1, g->env->stall);
-		emit(g, JALR(RA, T1, 0));
-		emit(g, BEQ(T1, X0, 8));
-		sl->site[0] = g->p;
-		emit(g, JAL(X0, 0));
+		call_count(g, RV32_CALL_STALL, n);
+		call_to(g, RV32_CALL_STALL, g->env->stall);
+		if (tail_far) {
+			emit(g, BEQ(T1, X0, 8));
+			sl->site[0] = g->p;
+			emit(g, JAL(X0, 0));
+		} else {
+			sl->site[0] = g->p;
+			emit(g, BNE(T1, X0, 0));
+		}
 		site_regs(g, &sl->st);
 		sl->regs = 1;
 	}
 	switch (k) {
 	case 0:
-		/* MFC2 writes the register back as it reads it. */
-		switch (rd) {
-		case 1: case 3: case 5: case 8: case 9: case 10: case 11:
-			emit(g, LH(A0, S0, OFF(CP2D.r[rd])));
-			emit(g, SW(A0, S0, OFF(CP2D.r[rd])));
-			break;
-		case 7: case 16: case 17: case 18: case 19:
-			emit(g, LHU(A0, S0, OFF(CP2D.r[rd])));
-			emit(g, SW(A0, S0, OFF(CP2D.r[rd])));
-			break;
-		default:
-			emit(g, LW(A0, S0, OFF(CP2D.r[rd])));
-		}
+		cp2_read(g, rd, A0);
 		break;
 	case 1:
 		emit(g, LW(A0, S0, OFF(CP2C.r[rd])));
 		break;
 	case 2:
-		if (rd == 30) {
-			/* LZCR = 1 + clrsb(LZCS): clz(v ^ v >> 31), 32 for 0
-			   and -1 */
-			emit(g, SW(A1, S0, OFF(CP2D.r[30])));
-			emit(g, SRAI(T1, A1, 31));
-			emit(g, XOR(T1, A1, T1));
-			emit(g, CLZ(T1, T1));
-			emit(g, SW(T1, S0, OFF(CP2D.r[31])));
-		} else if (rd != 31)
-			emit(g, SW(A1, S0, OFF(CP2D.r[rd])));
+		cp2_write(g, rd, A1);
 		break;
 	case 3:
 		switch (rd) {
@@ -1339,31 +1770,49 @@ static void emit_cop2(struct gen *g, u32 code, unsigned n)
 		if (r != A1)
 			emit(g, ADDI(A1, r, 0));
 	}
-	if (cop2_inline(k, rd)) {
+	if (cop2_inline(k, rd))
 		emit_cop2_inline(g, code, n);
-		return;
+	else {
+		emit(g, ADDI(A2, X0, rd));
+		call_count(g, k < 2 ? RV32_CALL_MFC2 : RV32_CALL_MTC2, n);
+		call_to(g, k < 2 ? RV32_CALL_MFC2 : RV32_CALL_MTC2, g->env->cop2[k]);
 	}
-	emit(g, ADDI(A2, X0, rd));
-	li(g, T0, n);
-	emit(g, ADD(A3, S3, T0));
-	call(g, g->env->cop2[k]);
-	/* The GTE stall may move the next event. */
-	li(g, T1, g->env->budget);
-	emit(g, LW(S4, T1, 0));
+	g->gte = GS_IDLE;
 }
 
-/* Calls the GTE command helper with n instructions still to add. The
-   command reads no GPR. */
+static void slow_branch(struct gen *g, struct slow *sl, int *site, u32 w);
+
+/* A GTE command with n instructions still to add: its stall check, then
+   its handler. A stall runs the command in its helper. The command reads
+   no GPR. */
 static void emit_gte(struct gen *g, u32 code, unsigned n)
 {
+	struct slow *sl;
+	int site = 0;
+
 	cache_begin(g);
 	li(g, A1, code);
-	li(g, T0, n);
-	emit(g, ADD(A2, S3, T0));
-	call(g, g->env->gte);
-	/* The GTE stall may move the next event. */
-	li(g, T1, g->env->budget);
-	emit(g, LW(S4, T1, 0));
+	li(g, A3, g->env->gte_handler(code));
+	if (g->env->stalls) {
+		sl = slow_add(g, RV32_CALL_GTE, g->env->gte, n);
+		/* t1 = 1 at a stall, else busy = now + a2 (rv32rec_shared()) */
+		li(g, A2, g->env->gte_cycles[code & 0x3f]);
+		call_count(g, RV32_CALL_STALL_CMD, n);
+		call_to(g, RV32_CALL_STALL_CMD, g->env->stall_cmd);
+		site_regs(g, &sl->st);
+		sl->regs = 1;
+		slow_branch(g, sl, &site, BNE(T1, X0, 0));
+	} else
+		sl = NULL;
+	emit(g, ADDI(A0, S0, OFF(CP2)));
+	emit(g, JALR(RA, A3, 0));
+	call_done(g, RV32_CALL_GTE_H);
+	if (sl) {
+		sl->cont = g->p;
+		g->gte = GS_CMD;
+		g->gte_lat = g->env->gte_cycles[code & 0x3f];
+		g->gte_pc = g->at.pc;
+	}
 }
 
 /* Returns the index in env->muldiv of MFHI, MFLO, MULT, MULTU, DIV or
@@ -1411,14 +1860,19 @@ static void emit_muldiv(struct gen *g, u32 code, unsigned n)
 
 		if (g->env->stalls) {
 			/* Stalls when busy - cycle <= 37. */
-			sl = slow_add(g, g->env->hilo[k], n);
+			sl = slow_add(g, RV32_CALL_HILO, g->env->hilo[k], n);
 			cycle_now(g, n);
 			emit(g, LW(T1, S0, OFF(muldivBusyCycle)));
 			emit(g, SUB(T1, T1, T0));
 			emit(g, ADDI(T2, X0, 38));
-			emit(g, BGEU(T1, T2, 8));
-			sl->site[0] = g->p;
-			emit(g, JAL(X0, 0));
+			if (tail_far) {
+				emit(g, BGEU(T1, T2, 8));
+				sl->site[0] = g->p;
+				emit(g, JAL(X0, 0));
+			} else {
+				sl->site[0] = g->p;
+				emit(g, BLTU(T1, T2, 0));
+			}
 			site_regs(g, &sl->st);
 			sl->regs = 1;
 		}
@@ -1487,42 +1941,131 @@ static void emit_muldiv(struct gen *g, u32 code, unsigned n)
 	emit(g, SW(T0, S0, OFF(muldivBusyCycle)));
 }
 
-/* Stores code directly into mapped memory without translated code, or
-   through its helper with n instructions still to add. In a delay slot,
-   a0 is then the helper's exit flag. Otherwise the slow path exits with
-   pc = next when the helper asks. */
+/* The conditional branch w (offset 0) to the slow path of sl; with the
+   long forms (tail_far), the opposite branch over a jump. */
+static void slow_branch(struct gen *g, struct slow *sl, int *site, u32 w)
+{
+	if (tail_far) {
+		emit(g, (w ^ 1u << 12) | b_type(8, 0, 0, 0));
+		sl->site[(*site)++] = g->p;
+		emit(g, JAL(X0, 0));
+	} else {
+		sl->site[(*site)++] = g->p;
+		emit(g, w);
+	}
+}
+
+/* The store with index k of v to off(base) */
+static void store_at(struct gen *g, int k, int v, int base, int off)
+{
+	switch (k) {
+	case 0: emit(g, SB(v, base, off)); break;
+	case 1: emit(g, SH(v, base, off)); break;
+	case 2: emit(g, SW(v, base, off)); break;
+	}
+}
+
+/* Stores code directly, or through its helper with n instructions still
+   to add. In a delay slot, a0 is then the helper's exit flag. Otherwise
+   the slow path exits with pc = next when the helper asks.
+   Direct RAM stores need a page_code byte of 0. The first 2 MiB of KSEG0
+   are inline, the KUSEG scratchpad is in the block tail, and the shared
+   routine of the slow path tries the other scratchpad windows and RAM
+   through the write LUT. A constant address in RAM tests its page_code
+   byte only; one in the scratchpad stores at once; one in the I/O page
+   goes to the helper. The slow path gets the address in a1 and the value
+   in a2. */
 static void emit_store(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 {
-	int k = store_index(code);
-	struct slow *sl = slow_add(g, g->env->store[k], n);
+	int k = store_index(code), size = 1 << k, site = 3, v;
+	u32 ram = (u32)g->env->ram - 0x80000000u, tags = (u32)g->env->page_code;
+	u32 a = 0, phys, host;
+	struct slow *sl;
+	int known = const_addr(g, &a);
+	s32 lo;
 
-	sl->store = 1;
-	sl->spad = g->env->spad_store[k];
 	cache_begin(g);
-	mem_addr(g, code);
-	if (get_copy(g, code >> 16 & 31, A2) == X0)
-		emit(g, ADDI(A2, X0, 0));
-	lut_addr(g, sl, 1, k == 2 ? 3 : k);
-	/* Pages with translated code go through the helper. */
-	emit(g, SRLI(T1, A1, 12));
-	emit(g, ANDI(T1, T1, 511));
-	li(g, T2, g->env->page_code);
-	emit(g, ADD(T1, T1, T2));
-	emit(g, LBU(T1, T1, 0));
-	emit(g, BEQ(T1, X0, 8));
-	sl->site[1] = g->p;
-	emit(g, JAL(X0, 0));
-	switch (k) {
-	case 0: emit(g, SB(A2, T0, 0)); break;
-	case 1: emit(g, SH(A2, T0, 0)); break;
-	case 2: emit(g, SW(A2, T0, 0)); break;
+	phys = a & 0x1fffffff;
+	if (known && (a >> 29 == 0 || a >> 29 == 4 || a >> 29 == 5)
+	    && phys >> 10 == 0x1f800000 >> 10) {
+		/* The scratchpad, low bits masked as psxmem.c does */
+		host = (u32)g->env->hw + (phys & (0x400 - size));
+		lo = (s32)(host << 20) >> 20;
+		v = get(g, code >> 16 & 31, A2);
+		emit(g, LUI(T0, host - (u32)lo));
+		store_at(g, k, v, T0, lo);
+		if (slot)
+			emit(g, ADDI(A0, X0, 0));
+		return;
 	}
-	if (slot)
-		emit(g, ADDI(A0, X0, 0));
-	else {
+	sl = slow_add(g, RV32_CALL_STORE, g->env->store[k], n);
+	sl->spad = g->env->spad_store[k];
+	if (!slot) {
 		sl->exit = 1;
 		sl->next = next;
 	}
+	if (known && ((phys >> 16 == 0x1f80)
+	    || (!(a & (size - 1)) && (host = const_host(g, a))))) {
+		v = get(g, code >> 16 & 31, A2);
+		site_regs(g, &sl->st);
+		sl->regs = 1;
+		sl->value = v;
+		sl->addr_known = 1;
+		sl->addr = a;
+		sl->spad = 0;
+		if (phys >> 16 == 0x1f80) {
+			/* I/O */
+			sl->site[site++] = g->p;
+			emit(g, JAL(X0, 0));
+			sl->cont = g->p;
+			return;
+		}
+		/* RAM */
+		tags += (phys & 0x1fffff) >> 12;
+		lo = (s32)(tags << 20) >> 20;
+		emit(g, LUI(T0, tags - (u32)lo));
+		emit(g, LBU(T0, T0, lo));
+		slow_branch(g, sl, &site, BNE(T0, X0, 0));
+		lo = (s32)(host << 20) >> 20;
+		emit(g, LUI(T0, host - (u32)lo));
+		store_at(g, k, v, T0, lo);
+		if (slot)
+			emit(g, ADDI(A0, X0, 0));
+		sl->cont = g->p;
+		return;
+	}
+	mem_addr(g, code);
+	v = get(g, code >> 16 & 31, A2);
+	site_regs(g, &sl->st);
+	sl->regs = 1;
+	sl->value = v;
+	/* The first 2 MiB of KSEG0 */
+	emit(g, SRLI(T0, A1, 21));
+	emit(g, ADDI(T1, X0, 0x400));
+	if (tail_far)
+		slow_branch(g, sl, &site, BNE(T0, T1, 0));
+	else {
+		sl->lut = g->p;
+		sl->lut_k = k;
+		emit(g, BNE(T0, T1, 0));
+	}
+	if (k) {
+		emit(g, ANDI(T1, A1, size - 1));
+		slow_branch(g, sl, &site, BNE(T1, X0, 0));
+	}
+	tags -= 0x80000;
+	lo = (s32)(tags << 20) >> 20;
+	emit(g, SRLI(T0, A1, 12));
+	emit(g, LUI(T1, tags - (u32)lo));
+	emit(g, ADD(T0, T0, T1));
+	emit(g, LBU(T0, T0, lo));
+	slow_branch(g, sl, &site, BNE(T0, X0, 0));
+	lo = (s32)(ram << 20) >> 20;
+	emit(g, LUI(T0, ram - (u32)lo));
+	emit(g, ADD(T0, T0, A1));
+	store_at(g, k, v, T0, lo);
+	if (slot)
+		emit(g, ADDI(A0, X0, 0));
 	sl->cont = g->p;
 }
 
@@ -1531,9 +2074,9 @@ static void emit_store(struct gen *g, u32 code, unsigned n, int slot, u32 next)
    the slow path exits with pc = next when the helper asks. */
 static void emit_store_partial(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 {
-	struct slow *sl = slow_add(g, g->env->store_partial[store_partial_index(code)], n);
+	struct slow *sl = slow_add(g, RV32_CALL_PARTIAL,
+		g->env->store_partial[store_partial_index(code)], n);
 
-	sl->store = 1;
 	cache_begin(g);
 	mem_addr(g, code);
 	if (get_copy(g, code >> 16 & 31, A2) == X0)
@@ -1549,29 +2092,88 @@ static void emit_store_partial(struct gen *g, u32 code, unsigned n, int slot, u3
 	sl->cont = g->p;
 }
 
-/* LWC2 or SWC2 through its helper with n instructions still to add; no
-   GPR is written. In a delay slot, a0 is then the SWC2 exit flag.
-   Otherwise the slow path exits after SWC2 with pc = next when the
-   helper asks. */
+/* LWC2 or SWC2 with n instructions still to add; no GPR is written. In a
+   delay slot, a0 is then the SWC2 exit flag. Otherwise the slow path exits
+   after SWC2 with pc = next when the helper asks.
+   Plain CP2 registers run here in the KUSEG scratchpad and in the first
+   2 MiB of KSEG0 (SWC2: a page_code byte of 0). The address tests come
+   before the stall check; a0 keeps the host address across it. A stall
+   or any other case runs the helper with a1 (address) and a2 (rt). */
 static void emit_cop2_mem(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 {
-	int k = cop2_mem_index(code);
-	struct slow *sl = slow_add(g, g->env->cop2_mem[k], n);
+	int k = cop2_mem_index(code), call = k ? RV32_CALL_SWC2 : RV32_CALL_LWC2;
+	int rt = code >> 16 & 31, site = 0;
+	struct slow *sl = slow_add(g, call, g->env->cop2_mem[k], n);
+	s32 ram_lo = (s32)((g->env->ram - 0x80000000u) << 20) >> 20;
+	s32 hw_lo = (s32)((u32)g->env->hw << 20) >> 20;
+	u32 tags = (u32)g->env->page_code - 0x80000;
+	s32 tags_lo = (s32)(tags << 20) >> 20;
+	u8 *spad, *done;
 
-	/* (regs, addr, rt, n) as the store helpers take them */
-	sl->store = 1;
 	cache_begin(g);
 	mem_addr(g, code);
-	emit(g, ADDI(A2, X0, code >> 16 & 31));
+	emit(g, ADDI(A2, X0, rt));
 	site_regs(g, &sl->st);
 	sl->regs = 1;
-	sl->site[0] = g->p;
+	if (!cop2_inline(k ? 0 : 2, rt)) {
+		sl->site[site++] = g->p;
+		emit(g, JAL(X0, 0));
+		goto out;
+	}
+	/* The scratchpad through KUSEG: 1f800000-1f8003ff */
+	emit(g, SRLI(T0, A1, 10));
+	emit(g, LUI(T1, 0x1f800000 >> 10));
+	spad = g->p;
+	emit(g, BEQ(T0, T1, 0));
+	/* RAM, KSEG0 first 2 MiB, word aligned */
+	emit(g, SRLI(T0, A1, 21));
+	emit(g, ANDI(T1, A1, 3));
+	emit(g, XORI(T0, T0, 0x400));
+	emit(g, OR(T0, T0, T1));
+	slow_branch(g, sl, &site, BNE(T0, X0, 0));
+	if (k) {
+		emit(g, SRLI(T0, A1, 12));
+		emit(g, LUI(T1, tags - (u32)tags_lo));
+		emit(g, ADD(T0, T0, T1));
+		emit(g, LBU(T0, T0, tags_lo));
+		slow_branch(g, sl, &site, BNE(T0, X0, 0));
+	}
+	emit(g, LUI(T0, g->env->ram - 0x80000000u - (u32)ram_lo));
+	emit(g, ADDI(T0, T0, ram_lo));
+	emit(g, ADD(A0, T0, A1));
+	done = g->p;
 	emit(g, JAL(X0, 0));
-	if (k && !slot) {
+	patch(spad, g->p);
+	emit(g, ANDI(T1, A1, 3));
+	slow_branch(g, sl, &site, BNE(T1, X0, 0));
+	emit(g, ANDI(T0, A1, 0x3ff));
+	emit(g, LUI(T1, (u32)g->env->hw - (u32)hw_lo));
+	emit(g, ADDI(T1, T1, hw_lo));
+	emit(g, ADD(A0, T0, T1));
+	patch(done, g->p);
+	if (g->env->stalls && gte_may_stall(g)) {
+		/* t1 = 1 at a stall, else busy = now (rv32rec_shared()) */
+		call_count(g, RV32_CALL_STALL, n);
+		call_to(g, RV32_CALL_STALL, g->env->stall);
+		slow_branch(g, sl, &site, BNE(T1, X0, 0));
+	}
+	if (!k) {
+		emit(g, LW(T0, A0, 0));
+		cp2_write(g, rt, T0);
+	} else {
+		cp2_read(g, rt, T0);
+		emit(g, SW(T0, A0, 0));
+		if (slot)
+			emit(g, ADDI(A0, X0, 0));
+	}
+	assert(site <= SLOW_SITES);
+out:
+	if (rv32_contract[call].result == RV32_RES_EXIT && !slot) {
 		sl->exit = 1;
 		sl->next = next;
 	}
 	sl->cont = g->p;
+	g->gte = GS_IDLE;
 }
 
 /* Returns the exit that asks the dispatcher to run code with kind k in
@@ -1618,6 +2220,12 @@ static int branch_always(u32 code)
 	return 0;
 }
 
+/* How a conditional branch's not-taken path left its delay slot load:
+   none, written at once, or pending in an exit */
+enum { PN_NONE, PN_EARLY, PN_EXIT };
+static void plan_note_nt(unsigned i, int how);
+static void plan_note_t(unsigned i, int how);
+
 struct block {
 	const u32 *src;
 	u32 pc;
@@ -1641,7 +2249,7 @@ static int block_index(const struct block *b, u32 target)
 
 enum {
 	SLOT_NATIVE, SLOT_LOAD, SLOT_STORE, SLOT_MULDIV, SLOT_GTE, SLOT_LWC2,
-	SLOT_NONE
+	SLOT_COP2, SLOT_NONE
 };
 
 /* Returns how the delay slot runs. With SLOT_NONE, the interpreter runs
@@ -1650,7 +2258,7 @@ static int slot_kind(const struct rv32rec_env *env, u32 code)
 {
 	if (rv32rec_is_native(code))
 		return SLOT_NATIVE;
-	if (!env->precise && load_index(code) >= 0)
+	if (!env->precise && (load_index(code) >= 0 || is_partial(code)))
 		return SLOT_LOAD;
 	if (!env->precise && (store_index(code) >= 0 || store_partial_index(code) >= 0
 	    || cop2_mem_index(code) == 1))
@@ -1661,7 +2269,18 @@ static int slot_kind(const struct rv32rec_env *env, u32 code)
 		return SLOT_MULDIV;
 	if (!env->precise && env->cu2 && is_gte(code))
 		return SLOT_GTE;
+	if (!env->precise && env->cu2 && cop2_index(code) >= 0)
+		return SLOT_COP2;
 	return SLOT_NONE;
+}
+
+/* Returns the register that a delay slot of kind loads through the load
+   delay, or 0. */
+static u32 slot_load_reg(int kind, u32 slot)
+{
+	if (kind == SLOT_LOAD || (kind == SLOT_COP2 && cop2_index(slot) < 2))
+		return slot >> 16 & 31;
+	return 0;
 }
 
 /* Sets s2 to 1 when the conditional branch is taken. */
@@ -1716,7 +2335,8 @@ static void trap_branch(struct gen *g, const struct slot_branch *br)
 
 /* Runs the delay slot at pc. Returns the cycles still to add: helpers
    see the cycle count at their instruction, as in the interpreter. A
-   load leaves its value in a0; a store leaves the exit flag in a0. */
+   load, MFC2 or CFC2 leaves its value in a0; a store leaves the exit flag
+   in a0. */
 static unsigned emit_slot(struct gen *g, u32 pc, u32 slot, int kind,
 	unsigned pending, const struct slot_branch *br)
 {
@@ -1731,7 +2351,10 @@ static unsigned emit_slot(struct gen *g, u32 pc, u32 slot, int kind,
 		emit_native(g, slot, &fault, br);
 		return pending + 1;
 	case SLOT_LOAD:
-		emit_load(g, slot, pending + 1);
+		if (is_partial(slot))
+			emit_partial(g, slot, pending + 1);
+		else
+			emit_load(g, slot, pending + 1);
 		return pending + 1;
 	case SLOT_MULDIV:
 		/* These keep s2. */
@@ -1749,6 +2372,10 @@ static unsigned emit_slot(struct gen *g, u32 pc, u32 slot, int kind,
 		return pending + 1;
 	case SLOT_LWC2:
 		emit_cop2_mem(g, slot, pending + 1, 1, 0);
+		return pending + 1;
+	case SLOT_COP2:
+		/* The stall routine and the helpers keep s2. */
+		emit_cop2(g, slot, pending + 1);
 		return pending + 1;
 	}
 	assert(kind == SLOT_STORE);
@@ -1806,10 +2433,11 @@ static void see(struct gen *g, unsigned words)
    can see it pending: it does not exit or request before that load is
    applied or flushed. A load at i may still be a request (joins, room);
    loads do not stop the frame or run other guest code. The callers
-   cover word i; the delay slot read here is covered either way. */
-static int early_ok(struct gen *g, const struct block *b, unsigned i)
+   cover word i; the delay slot read here is covered either way. Raises
+   *seen to the words read. */
+static int early_ok(const struct rv32rec_env *env, const struct block *b,
+	unsigned i, unsigned *seen)
 {
-	const struct rv32rec_env *env = g->env;
 	u32 code = b->src[i], target;
 
 	if (classify(code) == K_NATIVE || is_mthilo(code) || muldiv_index(code) >= 0)
@@ -1822,7 +2450,8 @@ static int early_ok(struct gen *g, const struct block *b, unsigned i)
 		return 1;
 	if (i + 1 < b->count && (branch_target(code, b->pc + 4 * i, &target)
 	    || (code >> 26 == 0 && (code & 0x3e) == 0x08))) {
-		see(g, i + 2);
+		if (*seen < i + 2)
+			*seen = i + 2;
 		return slot_kind(env, b->src[i + 1]) != SLOT_NONE;
 	}
 	return 0;
@@ -1843,7 +2472,7 @@ static u8 *slot_load_next(struct gen *g, const struct block *b, u32 slot,
 	if (i >= 0)
 		see(g, i + 1);
 	if (i < 0 || pc == g->env->bios_check || uses_reg(b->src[i], rt)
-	    || !early_ok(g, b, i)) {
+	    || !early_ok(g->env, b, i, &g->seen)) {
 		slot_load_pending(g, rt);
 		exit_pc(g, pc, RET(BRANCH, 1), rt);
 		return NULL;
@@ -2180,14 +2809,19 @@ static void emit_ff(struct gen *g, const struct block *b, u32 pc, u32 target)
 		u8 bytes[FF_DESC_MAX];
 	} u;
 	u8 *check, *skip, *ai, *j, *data;
+	s8 cached[POOL];
+	unsigned pinned;
 	size_t size;
 
 	if (!g->env->ff || g->step || target > pc || !g->end
 	    || !ff_walk(&c, &p, target) || !ff_flow(&p, &u.d))
 		return;
 	size = sizeof(u.d) + 4 * p.n;
-	if (g->end - g->p < (ptrdiff_t)(FF_CODE_BYTES + size + 2 * RV32REC_INSN_ROOM))
+	if (g->end - g->p < (ptrdiff_t)(FF_CODE_BYTES + size + 2 * RV32REC_INSN_ROOM)) {
+		br_choice = br_choice * 33 + 3;
 		return;
+	}
+	br_choice = br_choice * 33 + 4;
 	for (unsigned i = 0; i < p.n; i++) {
 		if (!rv32rec_ff_hi || p.pc[i] < rv32rec_ff_lo)
 			rv32rec_ff_lo = p.pc[i];
@@ -2196,21 +2830,24 @@ static void emit_ff(struct gen *g, const struct block *b, u32 pc, u32 target)
 	}
 	/* Worth a call when RV32REC_FF_MIN passes fit before the event. */
 	check = g->p;
-	emit(g, SUB(T0, S4, S3));
+	/* rv32rec_ff_off() writes a jump here. */
+	emit32(g, SUB(T0, S4, S3));
 	li(g, T1, RV32REC_FF_MIN * p.n + 1);
 	skip = g->p;
 	emit(g, BLT(T0, T1, 0));
-	fixed_store(g);
+	call_pre(g, RV32_CALL_FF);
 	ai = g->p;
 	emit(g, AUIPC(A1, 0));
-	emit(g, ADDI(A1, A1, 0));
+	emit32(g, ADDI(A1, A1, 0));
 	emit(g, ADDI(A2, S3, 0));
 	emit(g, ADDI(A3, S4, 0));
-	emit(g, ADDI(A0, S0, 0));
-	li(g, T1, g->env->ff);
-	emit(g, JALR(RA, T1, 0));
-	emit(g, ADDI(S3, A0, 0));
-	fixed_load(g);
+	/* The call is on the taken path only; the cache stays for the
+	   other one. */
+	memcpy(cached, g->cached, sizeof(cached));
+	pinned = g->pinned;
+	call_to(g, RV32_CALL_FF, g->env->ff);
+	memcpy(g->cached, cached, sizeof(cached));
+	g->pinned = pinned;
 	j = g->p;
 	emit(g, JAL(X0, 0));
 	if ((uintptr_t)g->p & 2)
@@ -2292,7 +2929,7 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 		}
 	}
 	to = block_index(b, target);
-	load = kind == SLOT_LOAD && slot >> 16 & 31;
+	load = slot_load_reg(kind, slot) != 0;
 	if (!load)
 		emit_ff(g, b, pc, target);
 	if (to >= 0 || load) {
@@ -2301,6 +2938,7 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 			b->fix[b->nfix].site = j;
 			b->fix[b->nfix++].to = to;
 		}
+		plan_note_t(i, !load ? PN_NONE : j ? PN_EARLY : PN_EXIT);
 	} else
 		exit_slot(g, target, 1);
 	if (nt) {
@@ -2308,6 +2946,7 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 		j = load ? slot_load_next(g, b, slot, next) : exit_if_due(g, next);
 		if (j)
 			patch(j, g->p);
+		plan_note_nt(i, !load ? PN_NONE : j ? PN_EARLY : PN_EXIT);
 	}
 }
 
@@ -2318,7 +2957,7 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 static void emit_jump_reg(struct gen *g, struct block *b, unsigned i,
 	u32 code, u32 slot, unsigned pending)
 {
-	u32 rd = code >> 11 & 31, pc = b->pc + 4 * i;
+	u32 rd = code >> 11 & 31, pc = b->pc + 4 * i, rt;
 	int kind = slot_kind(g->env, slot), ret;
 	struct slot_branch br;
 	u8 *miss[6], *seg;
@@ -2350,9 +2989,9 @@ static void emit_jump_reg(struct gen *g, struct block *b, unsigned i,
 	if (kind == SLOT_STORE)
 		slot_store_exit(g, 1, 0, 0, 1, ret);
 	emit(g, SW(S2, S0, OFF(pc)));
-	if (kind == SLOT_LOAD && slot >> 16 & 31) {
-		slot_load_pending(g, slot >> 16 & 31);
-		leave_note(RV32_PC_SET, 0, 0, RV32_FX_HOST, slot >> 16 & 31, ret, 0);
+	if ((rt = slot_load_reg(kind, slot))) {
+		slot_load_pending(g, rt);
+		leave_note(RV32_PC_SET, 0, 0, RV32_FX_HOST, rt, ret, 0);
 		exit_now(g, ret);
 		return;
 	}
@@ -2511,13 +3150,422 @@ static void emit_resident(struct gen *g, u32 pc)
 	u8 *slow;
 
 	li(g, A1, pc);
-	li(g, T1, g->env->resident);
-	emit(g, JALR(RA, T1, 0));
-	cache_reset(g);
+	call_to(g, RV32_CALL_RESIDENT, g->env->resident);
 	slow = g->p;
 	emit(g, BEQ(A0, X0, 0));
 	exit_slot(g, pc + 4, 0);
 	patch(slow, g->p);
+}
+
+/* How the generator translates a guest word; see plan_build(). */
+enum plan_op {
+	PO_NATIVE, PO_LOAD, PO_PARTIAL, PO_COP2, PO_GTE, PO_COP2_MEM,
+	PO_MTHILO, PO_MULDIV, PO_STORE, PO_STORE_PARTIAL, PO_BRANCH,
+	PO_JUMP_REG, PO_REQUEST,
+};
+
+/* Memory access class of a load or store in the plan */
+enum { MC_NONE, MC_CONST, MC_SP, MC_OTHER };
+
+/* The block plan: per guest word, the decisions that do not depend on the
+   output room. The emitter adds the room tests. */
+struct plan_insn {
+	u8 op;		/* enum plan_op */
+	u8 kind;	/* enum kind */
+	u8 target;	/* a branch in the block goes here */
+	/* A load to a nonzero rt: early when the next word does not read rt
+	   and allows the write at once (early_ok()); dep when the next two
+	   words are not joins. seen: words read by that test, 0 when the
+	   word is no such load. */
+	u8 early, dep, seen;
+	/* A load or store whose base register holds a constant here: kconst,
+	   with the address base + offset in kaddr */
+	u8 kconst;
+	u32 kaddr;
+#ifdef RV32REC_TEST
+	/* Facts (plan_facts()), as the interpreter runs the block from its
+	   start: the register written and its new version (a delayed load's
+	   version starts at its commit); the access class, width and store
+	   flag; the address (MC_CONST) or the sp offset from the block entry
+	   (MC_SP). */
+	u8 def, ver, mem, width, store;
+	u32 addr;
+	/* Set by the emitter: the load was written at once (no pending load
+	   after it); see plan_facts(final). */
+	u8 fin_early;
+	/* Set by the emitter for a branch: how the not-taken and the taken
+	   paths left its delay slot load (PN_*). */
+	u8 fin_nt, fin_t;
+#endif
+};
+
+static struct plan_insn plan[RV32REC_BLOCK_INSNS];
+/* The pc and word count of the block that plan[] holds */
+static u32 plan_pc;
+static unsigned plan_n;
+
+/* The address of the load or store at g->at.pc when its base register
+   is a constant there (plan_build()) */
+static int const_addr(const struct gen *g, u32 *addr)
+{
+	u32 i = (g->at.pc - plan_pc) / 4;
+
+	if (i >= plan_n || !plan[i].kconst)
+		return 0;
+	*addr = plan[i].kaddr;
+	return 1;
+}
+#ifdef RV32REC_TEST
+#define PLAN_EARLY(i, v)	(plan[i].fin_early = (v))
+#else
+#define PLAN_EARLY(i, v)	((void)0)
+#endif
+
+static void plan_note_nt(unsigned i, int how)
+{
+#ifdef RV32REC_TEST
+	if (i < RV32REC_BLOCK_INSNS)
+		plan[i].fin_nt = how;
+#else
+	(void)i;
+	(void)how;
+#endif
+}
+
+static void plan_note_t(unsigned i, int how)
+{
+#ifdef RV32REC_TEST
+	if (i < RV32REC_BLOCK_INSNS)
+		plan[i].fin_t = how;
+#else
+	(void)i;
+	(void)how;
+#endif
+}
+/* The value an ALU instruction writes when its operands are known, as
+   the interpreter computes it; returns 0 when it cannot be known here. */
+static int plan_alu(u32 code, u32 pc, const u8 *known, const u32 *val, u32 *out)
+{
+	u32 rs = code >> 21 & 31, rt = code >> 16 & 31, a = val[rs], b = val[rt];
+	u32 imm = (u32)(s32)(s16)code, sh = code >> 6 & 31;
+
+	switch (code >> 26) {
+	case 0x00:
+		switch (code & 63) {
+		case 0x00: if (!known[rt]) return 0; *out = b << sh; return 1;
+		case 0x02: if (!known[rt]) return 0; *out = b >> sh; return 1;
+		case 0x03: if (!known[rt]) return 0; *out = (u32)((s32)b >> sh); return 1;
+		case 0x09: *out = pc + 8; return 1;	/* JALR link */
+		}
+		if (!known[rs] || !known[rt])
+			return 0;
+		switch (code & 63) {
+		case 0x04: *out = b << (a & 31); return 1;
+		case 0x06: *out = b >> (a & 31); return 1;
+		case 0x07: *out = (u32)((s32)b >> (a & 31)); return 1;
+		case 0x21: *out = a + b; return 1;
+		case 0x23: *out = a - b; return 1;
+		case 0x24: *out = a & b; return 1;
+		case 0x25: *out = a | b; return 1;
+		case 0x26: *out = a ^ b; return 1;
+		case 0x27: *out = ~(a | b); return 1;
+		case 0x2a: *out = (s32)a < (s32)b; return 1;
+		case 0x2b: *out = a < b; return 1;
+		}
+		return 0;
+	case 0x01:
+	case 0x03:
+		*out = pc + 8;	/* BLTZAL, BGEZAL, JAL link */
+		return 1;
+	case 0x0f:
+		*out = code << 16;
+		return 1;
+	}
+	if (!known[rs])
+		return 0;
+	switch (code >> 26) {
+	case 0x09: *out = a + imm; return 1;
+	case 0x0a: *out = (s32)a < (s32)imm; return 1;
+	case 0x0b: *out = a < imm; return 1;
+	case 0x0c: *out = a & (code & 0xffff); return 1;
+	case 0x0d: *out = a | (code & 0xffff); return 1;
+	case 0x0e: *out = a ^ (code & 0xffff); return 1;
+	}
+	return 0;	/* ADDI may raise overflow; others are not ALU */
+}
+
+/* Access width in bytes of a load or store, or 0 */
+static unsigned plan_width(u32 code, int *store)
+{
+	*store = 0;
+	switch (code >> 26) {
+	case 0x20: case 0x24: return 1;
+	case 0x21: case 0x25: return 2;
+	case 0x22: case 0x23: case 0x26: case 0x32: return 4;
+	case 0x28: *store = 1; return 1;
+	case 0x29: *store = 1; return 2;
+	case 0x2a: case 0x2b: case 0x2e: case 0x3a: *store = 1; return 4;
+	}
+	return 0;
+}
+
+/* Sets kconst and kaddr of pi, the word code at pc, from the constant
+   registers (known, val), then applies its write to them: an ALU result
+   when known, else unknown. A load is unknown from its own word, before
+   its delay ends. */
+static void plan_const(struct plan_insn *pi, u32 code, u32 pc, u8 *known, u32 *val)
+{
+	struct rv32_op op;
+	u32 base = code >> 21 & 31, w, v = 0;
+	int store;
+
+	pi->kconst = plan_width(code, &store) && known[base];
+	pi->kaddr = val[base] + (u32)(s32)(s16)code;
+	rv32rec_decode(code, &op);
+	w = op.writes & RV32_GPRS ? __builtin_ctzll(op.writes & RV32_GPRS) : 0;
+	if (w) {
+		known[w] = plan_alu(code, pc, known, val, &v);
+		val[w] = v;
+	}
+}
+
+#ifdef RV32REC_TEST
+/* The plan facts below are checked by the plan tests; the emitter does
+   not use them yet (S1). */
+
+/* Loads pending at the boundary before word b (b = count: after the
+   last), as the interpreter's slots: ready is applied by word b's step,
+   delay by the next one. 0 for none. */
+static u8 plan_ready[RV32REC_BLOCK_INSNS + 1], plan_delay[RV32REC_BLOCK_INSNS + 1];
+/* The same by the interpreter's rules alone, before the emitter's choices
+   (early writes, paths that leave): the state at branch exits */
+static u8 plan_sready[RV32REC_BLOCK_INSNS + 1], plan_sdelay[RV32REC_BLOCK_INSNS + 1];
+/* Words in the last plan */
+static unsigned plan_count;
+
+/* Fills the facts of plan[] for b, as the interpreter would run it from
+   the block start: register versions with the load delay (a load is seen
+   by the second next instruction; a write by the next one cancels it),
+   known values, the sp offset from the block entry, and the class of
+   each access. A join drops every fact. */
+static void plan_facts(const struct block *b, int final)
+{
+	u8 known[32] = {1}, ver[32] = {0}, sp_ok = 1, dead = 0;
+	/* Loads pending, as the interpreter's two load slots: register and
+	   the index whose instruction first sees the value */
+	struct { u8 reg; unsigned at; } pend[2] = {{0}};
+	u32 val[32] = {0};
+	s32 spd = 0;
+	unsigned i, k;
+
+	plan_count = b->count;
+	for (i = 0; i <= b->count; i++) {
+		struct plan_insn *pi = &plan[i];
+
+		/* Only joins reach the words after a not-taken path that left the
+		   block; joins have no pending load. */
+		if (i < b->count && pi->target && dead) {
+			dead = 0;
+			pend[0].reg = pend[1].reg = 0;
+		}
+		plan_ready[i] = plan_delay[i] = dead ? 0xff : 0;
+		for (k = 0; !dead && k < 2; k++) {
+			if (pend[k].reg && pend[k].at == i)
+				plan_ready[i] = pend[k].reg;
+			if (pend[k].reg && pend[k].at == i + 1)
+				plan_delay[i] = pend[k].reg;
+		}
+		if (final && i >= 2 && plan[i - 2].fin_nt == PN_EXIT && plan[i - 2].op == PO_BRANCH)
+			dead = 1, plan_ready[i] = plan_delay[i] = 0xff;
+		if (!final) {
+			plan_sready[i] = plan_ready[i];
+			plan_sdelay[i] = plan_delay[i];
+		}
+		if (i == b->count)
+			break;
+		u32 code = b->src[i], pc = b->pc + 4 * i, base = code >> 21 & 31, v;
+		struct rv32_op op;
+		u32 w;
+		int store;
+
+		if (pi->target) {
+			memset(known + 1, 0, 31);
+			sp_ok = 0;
+		}
+		for (k = 0; k < 2; k++)
+			if (pend[k].reg && pend[k].at == i) {
+				known[pend[k].reg] = 0;
+				ver[pend[k].reg]++;
+				if (pend[k].reg == 29)
+					sp_ok = 0;
+				pend[k].reg = 0;
+			}
+		pi->mem = MC_NONE;
+		pi->addr = 0;
+		pi->width = plan_width(code, &store);
+		pi->store = store;
+		if (pi->width) {
+			if (known[base]) {
+				pi->mem = MC_CONST;
+				pi->addr = val[base] + (u32)(s32)(s16)code;
+			} else if (base == 29 && sp_ok) {
+				pi->mem = MC_SP;
+				pi->addr = (u32)(spd + (s16)code);
+			} else
+				pi->mem = MC_OTHER;
+		}
+		rv32rec_decode(code, &op);
+		w = op.writes & RV32_GPRS ? __builtin_ctzll(op.writes & RV32_GPRS) : 0;
+		pi->def = w;
+		pi->ver = 0;
+		if (!final)
+			pi->fin_early = pi->fin_nt = pi->fin_t = 0;
+		if (!w)
+			continue;
+		/* A write or a load to a register with a load pending cancels
+		   that load, as dloadRt() and doLoad() do. */
+		for (k = 0; k < 2; k++)
+			if (pend[k].reg == w)
+				pend[k].reg = 0;
+		if (op.effect & RV32_E_DELAY) {
+			/* The emitter wrote it at once: same value, nothing pending.
+			   A delay slot load counts so on the not-taken path. */
+			if (final && (pi->fin_early || (i >= 1 && plan[i - 1].op == PO_BRANCH
+			    && plan[i - 1].fin_nt == PN_EARLY))) {
+				ver[w]++;
+				pi->ver = ver[w];
+				known[w] = 0;
+				if (w == 29)
+					sp_ok = 0;
+				continue;
+			}
+			k = pend[0].reg ? 1 : 0;
+			pend[k].reg = w;
+			pend[k].at = i + 2;
+			pi->ver = ver[w] + 1;
+			continue;
+		}
+		ver[w]++;
+		pi->ver = ver[w];
+		if (w == 29 && sp_ok && (code >> 26 == 0x09 || code >> 26 == 0x08)
+		    && base == 29) {
+			spd += (s16)code;
+			known[29] = 0;
+			continue;
+		}
+		if (w == 29)
+			sp_ok = 0;
+		known[w] = plan_alu(code, pc, known, val, &v);
+		val[w] = v;
+	}
+}
+#endif
+
+#ifdef RV32REC_TEST
+/* Access counts of the translated words by class, width and direction,
+   for the access distribution (design.txt 2.4) */
+unsigned rv32rec_plan_access[4][5][2];
+
+int rv32rec_plan_taken_early(unsigned i)
+{
+	return i < plan_count && plan[i].fin_t == PN_EARLY;
+}
+
+void rv32rec_plan_pending(unsigned b, int branch, int *ready, int *delay)
+{
+	*ready = b > plan_count ? -1 : branch ? plan_sready[b] : plan_ready[b];
+	*delay = b > plan_count ? -1 : branch ? plan_sdelay[b] : plan_delay[b];
+}
+
+unsigned rv32rec_plan_facts(struct rv32_fact *out, unsigned max)
+{
+	unsigned n = plan_count < max ? plan_count : max;
+
+	for (unsigned i = 0; i < n; i++) {
+		out[i].def = plan[i].def;
+		out[i].ver = plan[i].ver;
+		out[i].mem = plan[i].mem;
+		out[i].width = plan[i].width;
+		out[i].store = plan[i].store;
+		out[i].addr = plan[i].addr;
+	}
+	return n;
+}
+#endif
+
+/* Fills plan for the block. b->is_target is set. */
+static void plan_build(const struct rv32rec_env *env, const struct block *b)
+{
+	const u32 *src = b->src;
+	unsigned i, count = b->count, seen;
+	u32 code, rt, target;
+	int n;
+	/* Constant registers (plan_const()), dropped at joins. Translation
+	   stops before word end; later words get no constants. */
+	u8 known[32] = {1};
+	u32 val[32] = {0};
+	unsigned end = count;
+
+	plan_pc = b->pc;
+	plan_n = count;
+	for (i = 0; i < count; i++) {
+		struct plan_insn *pi = &plan[i];
+
+		code = src[i];
+		rt = code >> 16 & 31;
+		pi->kind = classify(code);
+		pi->target = b->is_target[i];
+		pi->early = pi->dep = pi->seen = 0;
+		if (pi->target)
+			memset(known + 1, 0, sizeof(known) - 1);
+		pi->kconst = 0;
+		if (i < end)
+			plan_const(pi, code, b->pc + 4 * i, known, val);
+		if (pi->kind == K_NATIVE) {
+			pi->op = PO_NATIVE;
+			continue;
+		}
+		if (rt && i + 1 < count && !env->precise
+		    && (load_index(code) >= 0 || is_partial(code)
+			|| (env->cu2 && (unsigned)cop2_index(code) < 2))) {
+			seen = i + 2;
+			pi->early = !uses_reg(src[i + 1], rt)
+				&& early_ok(env, b, i + 1, &seen);
+			pi->seen = seen;
+		}
+		pi->dep = rt && i + 1 < count && !b->is_target[i + 1]
+			&& (i + 2 >= count || !b->is_target[i + 2]);
+		if (!env->precise && load_index(code) >= 0)
+			pi->op = PO_LOAD;
+		else if (!env->precise && is_partial(code))
+			pi->op = PO_PARTIAL;
+		else if (!env->precise && env->cu2 && cop2_index(code) >= 0)
+			pi->op = PO_COP2;
+		else if (!env->precise && env->cu2 && is_gte(code))
+			pi->op = PO_GTE;
+		else if (!env->precise && cop2_mem_index(code) >= 0)
+			pi->op = PO_COP2_MEM;
+		else if (is_mthilo(code))
+			pi->op = PO_MTHILO;
+		else if ((n = muldiv_index(code) + 1))
+			pi->op = PO_MULDIV;
+		else if (!env->precise && store_index(code) >= 0)
+			pi->op = PO_STORE;
+		else if (!env->precise && store_partial_index(code) >= 0)
+			pi->op = PO_STORE_PARTIAL;
+		else if (i + 1 < count && branch_target(code, b->pc + 4 * i, &target)
+		    && slot_kind(env, src[i + 1]) != SLOT_NONE)
+			pi->op = PO_BRANCH;
+		else if (i + 1 < count && !env->precise && code >> 26 == 0
+		    && (code & 0x3e) == 0x08 && slot_kind(env, src[i + 1]) != SLOT_NONE)
+			pi->op = PO_JUMP_REG;
+		else
+			pi->op = PO_REQUEST;
+		/* The block ends here, after a delay slot. */
+		if (end == count && (pi->op == PO_REQUEST || pi->op == PO_JUMP_REG
+		    || (pi->op == PO_BRANCH && branch_always(code))))
+			end = i + 2;
+	}
 }
 
 static size_t translate(void *out, size_t room,
@@ -2529,8 +3577,10 @@ static size_t translate(void *out, size_t room,
 	u8 *end = (u8 *)out + room;
 	static struct trap traps[RV32REC_BLOCK_INSNS];
 	static struct slow slows[RV32REC_BLOCK_INSNS];
+	static struct due dues[2 * RV32REC_BLOCK_INSNS + 2];
 	struct gen g = { .p = out, .base = out, .env = env, .exits = exits,
-		.trap = traps, .slow = slows, .end = (u8 *)out + room };
+		.trap = traps, .slow = slows, .due = dues, .end = (u8 *)out + room,
+		.rvc = env->rvc, .relax = !tail_far };
 	unsigned i = 0, pending = 0, n, f;
 	int resident;
 	enum kind k;
@@ -2555,6 +3605,15 @@ static size_t translate(void *out, size_t room,
 		if (branch_target(src[i], pc + 4 * i, &target)
 		    && (to = block_index(&b, target)) >= 0)
 			b.is_target[to] = 1;
+	plan_build(env, &b);
+#ifdef RV32REC_TEST
+	/* Nothing uses the facts yet outside the plan tests (S1). */
+	plan_facts(&b, 0);
+	/* Each constant address of the plan is one of the facts. */
+	for (unsigned k = 0; k < b.count; k++)
+		assert(!plan[k].kconst || (plan[k].mem == MC_CONST
+			&& plan[k].addr == plan[k].kaddr));
+#endif
 
 	i = 0;
 	rv32rec_dyn = 0;
@@ -2578,19 +3637,22 @@ static size_t translate(void *out, size_t room,
 		goto done;
 	}
 	while (i < count && end - g.p >= RV32REC_INSN_ROOM + EXIT_BYTES * b.nfix
-	       + TRAP_BYTES * g.ntrap + SLOW_BYTES * g.nslow) {
-		if (b.is_target[i]) {
+	       + TRAP_BYTES * g.ntrap + SLOW_BYTES * g.nslow + DUE_BYTES * g.ndue) {
+		const struct plan_insn *pi = &plan[i];
+
+		if (pi->target) {
 			assert(!g.ready.reg && !g.delayed.reg);
 			flush_cycles(&g, pending);
 			pending = 0;
 			b.label[i] = g.p;
 			/* Other paths join here. */
 			cache_reset(&g);
+			g.gte = GS_UNKNOWN;
 		}
 		g.at.pc = pc + 4 * i;
 		g.at.bd = 0;
-		k = classify(src[i]);
-		if (k == K_NATIVE) {
+		k = pi->kind;
+		if (pi->op == PO_NATIVE) {
 			pend_step(&g);
 			site_here(&g, &st, pending, RV32_PH_DURING);
 			emit_native(&g, src[i], &st, NULL);
@@ -2608,20 +3670,20 @@ static size_t translate(void *out, size_t room,
 		   joins, so labels have no pending load. */
 		early = 0;
 		/* The check reads the next word of a load. */
-		if (rt && i + 1 < count && !env->precise
-		    && (load_index(src[i]) >= 0 || is_partial(src[i])
-			|| (env->cu2 && (unsigned)cop2_index(src[i]) < 2))) {
-			see(&g, i + 2);
-			early = !uses_reg(src[i + 1], rt) && early_ok(&g, &b, i + 1)
+		if (pi->seen) {
+			see(&g, pi->seen);
+			early = pi->early
 				&& end - g.p >= 2 * RV32REC_INSN_ROOM + EXIT_BYTES * b.nfix
-				+ TRAP_BYTES * g.ntrap + SLOW_BYTES * (g.nslow + 2);
+				+ TRAP_BYTES * g.ntrap + SLOW_BYTES * (g.nslow + 2)
+				+ DUE_BYTES * (g.ndue + 4);
+			if (pi->early)
+				br_choice = br_choice * 33 + 1 + early;
 		}
-		dep = rt && i + 1 < count && !early
-			&& !b.is_target[i + 1] && (i + 2 >= count || !b.is_target[i + 2]);
-		if (!env->precise && (n = load_index(src[i]) + 1)
-		    && i + 1 < count && (!rt || early || dep)) {
+		dep = pi->dep && !early;
+		if (pi->op == PO_LOAD && i + 1 < count && (!rt || early || dep)) {
 			pend_step(&g);
 			emit_load(&g, src[i], ++pending);
+			PLAN_EARLY(i, rt && !dep);
 			load_done(&g, rt, dep);
 			if (g.seen < i + 2)
 				g.seen = i + 2;
@@ -2629,10 +3691,10 @@ static size_t translate(void *out, size_t room,
 			continue;
 		}
 		/* LWL and LWR on the same condition */
-		if (!env->precise && is_partial(src[i])
-		    && i + 1 < count && (!rt || early || dep)) {
+		if (pi->op == PO_PARTIAL && i + 1 < count && (!rt || early || dep)) {
 			pend_step(&g);
 			emit_partial(&g, src[i], ++pending);
+			PLAN_EARLY(i, rt && !dep);
 			load_done(&g, rt, dep);
 			if (g.seen < i + 2)
 				g.seen = i + 2;
@@ -2640,12 +3702,13 @@ static size_t translate(void *out, size_t room,
 			continue;
 		}
 		/* MFC2 and CFC2 on the same condition; MTC2 and CTC2 */
-		if (!env->precise && env->cu2 && (n = cop2_index(src[i]) + 1)
-		    && (n > 2 || (i + 1 < count && (!rt || early || dep)))) {
+		if (pi->op == PO_COP2 && ((n = cop2_index(src[i]) + 1) > 2
+		    || (i + 1 < count && (!rt || early || dep)))) {
 			pend_step(&g);
 			emit_cop2(&g, src[i], ++pending);
 			if (n <= 2) {
-				load_done(&g, rt, dep);
+				PLAN_EARLY(i, rt && !dep);
+			load_done(&g, rt, dep);
 				if (g.seen < i + 2)
 					g.seen = i + 2;
 			} else
@@ -2653,27 +3716,28 @@ static size_t translate(void *out, size_t room,
 			i++;
 			continue;
 		}
-		if (!env->precise && env->cu2 && is_gte(src[i])) {
+		if (pi->op == PO_GTE) {
 			pend_step(&g);
 			emit_gte(&g, src[i++], ++pending);
 			pend_done(&g, 0);
 			continue;
 		}
-		if (!env->precise && cop2_mem_index(src[i]) >= 0) {
+		if (pi->op == PO_COP2_MEM) {
 			pend_step(&g);
 			emit_cop2_mem(&g, src[i], ++pending, 0, pc + 4 * (i + 1));
 			pend_done(&g, 0);
 			i++;
 			continue;
 		}
-		if (is_mthilo(src[i])) {
+		if (pi->op == PO_MTHILO) {
 			pend_step(&g);
 			emit_mthilo(&g, src[i++]);
 			pend_done(&g, 0);
 			pending++;
 			continue;
 		}
-		if ((n = muldiv_index(src[i]) + 1)) {
+		if (pi->op == PO_MULDIV) {
+			n = muldiv_index(src[i]) + 1;
 			pend_step(&g);
 			emit_muldiv(&g, src[i], ++pending);
 			rt = src[i] >> 11 & 31;	/* rd of MFHI and MFLO */
@@ -2683,22 +3747,21 @@ static size_t translate(void *out, size_t room,
 			i++;
 			continue;
 		}
-		if (!env->precise && store_index(src[i]) >= 0) {
+		if (pi->op == PO_STORE) {
 			pend_step(&g);
 			emit_store(&g, src[i], ++pending, 0, pc + 4 * (i + 1));
 			pend_done(&g, 0);
 			i++;
 			continue;
 		}
-		if (!env->precise && store_partial_index(src[i]) >= 0) {
+		if (pi->op == PO_STORE_PARTIAL) {
 			pend_step(&g);
 			emit_store_partial(&g, src[i], ++pending, 0, pc + 4 * (i + 1));
 			pend_done(&g, 0);
 			i++;
 			continue;
 		}
-		if (i + 1 < count && branch_target(src[i], pc + 4 * i, &target)
-		    && slot_kind(env, src[i + 1]) != SLOT_NONE) {
+		if (pi->op == PO_BRANCH) {
 			pend_step(&g);
 			emit_branch(&g, &b, i, src[i], src[i + 1], pending);
 			cache_reset(&g);
@@ -2708,9 +3771,7 @@ static size_t translate(void *out, size_t room,
 				goto done;
 			continue;
 		}
-		if (i + 1 < count && !env->precise && src[i] >> 26 == 0
-		    && (src[i] & 0x3e) == 0x08
-		    && slot_kind(env, src[i + 1]) != SLOT_NONE) {
+		if (pi->op == PO_JUMP_REG) {
 			pend_step(&g);
 			emit_jump_reg(&g, &b, i, src[i], src[i + 1], pending);
 			i += 2;
@@ -2789,31 +3850,74 @@ done:
 	for (f = 0; f < g.nslow; f++) {
 		struct slow *sl = &g.slow[f];
 
-		patch(sl->site[0], g.p);
-		if (sl->site[1])
-			patch(sl->site[1], g.p);
+		if (sl->lut && sl->call == RV32_CALL_STORE) {
+			/* A store's KUSEG scratchpad (1f800000-1f8003ff, low bits
+			   masked as psxmem.c does): back to the access's end, or on
+			   to the slow path below */
+			s32 hw_lo = (s32)((u32)env->hw << 20) >> 20;
+			int k = sl->lut_k;
+
+			patch(sl->lut, g.p);
+			emit(&g, SRLI(T0, A1, 10));
+			emit(&g, LUI(T1, 0x1f800000 >> 10));
+			sl->site[0] = g.p;
+			emit(&g, BNE(T0, T1, 0));
+			emit(&g, ANDI(T0, A1, 0x400 - (1 << k)));
+			emit(&g, LUI(T1, (u32)env->hw - (u32)hw_lo));
+			emit(&g, ADD(T0, T0, T1));
+			store_at(&g, k, sl->value, T0, hw_lo);
+			/* In a delay slot: no exit */
+			if (!sl->exit)
+				emit(&g, ADDI(A0, X0, 0));
+			emit_back(&g, sl->cont);
+		} else if (sl->lut) {
+			/* A load's scratchpad (KUSEG, 1f800000-1f8003ff) and LUT
+			   paths: back to the access's end, or on to the slow path
+			   below */
+			s32 hw_lo = (s32)((u32)env->hw << 20) >> 20;
+
+			patch(sl->lut, g.p);
+			emit(&g, SRLI(T0, A1, 10));
+			emit(&g, LUI(T1, 0x1f800000 >> 10));
+			br = g.p;
+			emit(&g, BNE(T0, T1, 0));
+			emit(&g, ANDI(T0, A1, 0x3ff));
+			emit(&g, LUI(T1, (u32)env->hw - (u32)hw_lo));
+			emit(&g, ADD(T0, T0, T1));
+			load_at(&g, sl->lut_k, hw_lo);
+			emit_back(&g, sl->cont);
+			patch(br, g.p);
+			lut_addr(&g, sl, 0, 0);
+			load_at(&g, sl->lut_k, 0);
+			emit_back(&g, sl->cont);
+		}
+		for (unsigned k = 0; k < SLOW_SITES; k++)
+			if (sl->site[k])
+				patch(sl->site[k], g.p);
 		assert(sl->regs);
 		site_note(RV32_SITE_SLOW, &sl->st);
 		rv32rec_dyn = sl->st.ddyn;
+		if (sl->addr_known)
+			li(&g, A1, sl->addr);
+		if (sl->value != A2)
+			emit(&g, ADDI(A2, sl->value, 0));
 		if (sl->spad) {
 			/* Returns here at a hit, after this jump otherwise */
-			li(&g, T1, sl->spad);
-			emit(&g, JALR(RA, T1, 0));
+			call_to(&g, sl->call == RV32_CALL_LOAD ? RV32_CALL_SPAD_LOAD
+				: RV32_CALL_SPAD_STORE, sl->spad);
+			/* 4 bytes: a miss returns past it */
 			br = g.p;
-			emit(&g, JAL(X0, 0));
+			emit32(&g, JAL(X0, 0));
 			patch(br, sl->cont);
 		}
-		li(&g, T0, sl->st.pending + 1);
-		emit(&g, ADD(sl->store ? A3 : A2, S3, T0));
-		call(&g, sl->fn);
-		/* The helper may move the next event. */
-		li(&g, T1, env->budget);
-		emit(&g, LW(S4, T1, 0));
+		call_count(&g, sl->call, sl->st.pending + 1);
+		call_to(&g, sl->call, sl->fn);
 		/* The code after the access uses the registers cached there. */
 		for (unsigned k = 0; k < POOL; k++)
 			if (sl->st.cached[k] >= 0)
 				emit(&g, LW(pool[k], S0, GPR(sl->st.cached[k])));
 		if (sl->exit) {
+			assert(rv32_contract[sl->call].result == RV32_RES_EXIT);
 			br = g.p;
 			emit(&g, BEQ(A0, X0, 0));
 			flush_cycles(&g, sl->st.pending + 1);
@@ -2828,11 +3932,26 @@ done:
 			leave_ready(sl->st.dload);
 			patch(br, g.p);
 		}
-		br = g.p;
-		emit(&g, JAL(X0, 0));
-		patch(br, sl->cont);
+		emit_back(&g, sl->cont);
+	}
+	for (f = 0; f < g.ndue; f++) {
+		patch(g.due[f].site, g.p);
+		li(&g, T0, g.due[f].target);
+		emit(&g, SW(T0, S0, OFF(pc)));
+		exit_now(&g, RET(DUE, 1));
 	}
 	assert(!step || g.p - (u8 *)out <= STEP_BYTES);
+#ifdef RV32REC_TEST
+	for (f = 0; !step && !patch_failed && f < i && f < count; f++)
+		if (plan[f].width)
+			rv32rec_plan_access[plan[f].mem][plan[f].width][plan[f].store]++;
+#endif
+#ifdef RV32REC_TEST
+	/* The emitted prefix with its final load-delay choices */
+	if (!step)
+		plan_facts(&b, 1);
+#endif
+	br_choice = br_choice * 33 + i;
 	*words = i;
 	*covered = i > g.seen ? i : g.seen;
 	*nexits = g.nexits;
@@ -3232,6 +4351,109 @@ size_t rv32rec_resident(void *out, size_t room, const struct rv32rec_env *env,
 	return g.p - (u8 *)out;
 }
 
+#ifdef RV32REC_TEST
+/* Test hook: emits w (a branch or jump with offset 0) at out in the form
+   of mark and patches it to out + off. Returns the mark the patch asks
+   for: mark itself when the form reaches, 3 when no form does. */
+int rv32rec_relax_try(void *out, u32 w, int mark, long off)
+{
+	struct gen g = { .p = out, .base = out, .rvc = 1, .relax = 1 };
+	int r;
+
+	br_base = out;
+	br_n = 0;
+	br_pc = 0;
+	br_long = 0;
+	br_mark[0] = mark;
+	br_again = br_lost = 0;
+	patch_failed = 0;
+	emit(&g, w);
+	patch(out, (const u8 *)out + off);
+	r = br_lost || (patch_failed && !br_again) ? 3 : br_mark[0];
+	if (r == mark)
+		assert(br_target(out, br_form[0]) == (const u8 *)out + off);
+	br_mark[0] = 0;
+	br_n = 0;
+	patch_failed = 0;
+	return r;
+}
+#endif
+
+/* translate() with relaxed branches: up to two emissions with marks, then
+   one with every branch in its longest form */
+static size_t translate_both(void *out, size_t room,
+	const struct rv32rec_env *env, u32 pc,
+	const u32 *src, unsigned count, unsigned *words, unsigned *covered,
+	struct rv32rec_exit *exits, unsigned *nexits, int *first, int step)
+{
+	size_t n;
+#ifdef RV32REC_TEST
+	struct rv32_meta *m = rv32rec_meta;
+	unsigned nsite = m ? m->nsite : 0, nleave = m ? m->nleave : 0;
+#endif
+
+	tail_far = 0;
+#ifdef RV32REC_NO_SPLIT
+	tail_far = 1;
+#endif
+#ifdef RV32REC_TEST
+	tail_far |= rv32rec_tail_far;
+#endif
+	memset(br_mark, 0, sizeof(br_mark));
+	br_pc = pc;
+	br_long = 0;
+	br_n = 0;
+	br_choice = 0;
+#ifdef RV32REC_TEST
+	br_long = rv32rec_relax_long;
+#endif
+	for (unsigned pass = 0;; pass++) {
+		u32 choice = br_choice;
+		unsigned n0 = br_n;
+		int changed;
+
+		br_base = out;
+		br_n = 0;
+		br_again = br_lost = br_moved = 0;
+		br_choice = 0;
+		n = translate(out, room, env, pc, src, count, words, covered,
+			exits, nexits, first, step);
+		if (tail_far || br_long)
+			break;
+		/* The marks fit another emission only with the same branches and
+		   room choices. */
+		changed = pass && (br_moved || br_n != n0 || br_choice != choice);
+#ifdef RV32REC_TEST
+		rv32rec_relax_changed += changed;
+#endif
+		if (n ? !changed : !br_again && !br_lost)
+			break;
+#ifdef RV32REC_TEST
+		if (m)
+			m->nsite = nsite, m->nleave = nleave;
+		rv32rec_relax_passes++;
+#endif
+		if (pass || br_lost || changed) {
+			br_long = 1;
+#ifdef RV32REC_TEST
+			rv32rec_relax_final++;
+#endif
+		}
+	}
+#ifdef RV32REC_TEST
+	/* Every relaxed branch reaches its label. */
+	for (unsigned k = 0; n && !tail_far && k < br_n && k < BR_LIMIT; k++) {
+		const u8 *p = br_base + 2 * br_at[k];
+
+		assert(br_to[k] && br_target(p, br_form[k]) == br_to[k]);
+		rv32rec_relax_forms[br_form[k]]++;
+	}
+#endif
+	br_n = 0;
+	tail_far = 0;
+	return n;
+}
+
 size_t rv32rec_translate(void *out, size_t room,
 	const struct rv32rec_env *env, u32 pc,
 	const u32 *src, unsigned count, unsigned *words, unsigned *covered,
@@ -3239,7 +4461,7 @@ size_t rv32rec_translate(void *out, size_t room,
 {
 	if (first)
 		*first = 0;
-	return translate(out, room, env, pc, src, count, words, covered,
+	return translate_both(out, room, env, pc, src, count, words, covered,
 		exits, nexits, first, 0);
 }
 
@@ -3249,7 +4471,7 @@ size_t rv32rec_translate_step(void *out, size_t room,
 {
 	unsigned nexits;
 
-	return translate(out, room, env, pc, src, count, words, covered,
+	return translate_both(out, room, env, pc, src, count, words, covered,
 		NULL, &nexits, NULL, 1);
 }
 
@@ -3260,14 +4482,15 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 	s32 lo = (s32)((u32)env->hw << 20) >> 20;
 	u8 *b;
 
-	if (room < 512)
+	if (room < 2048)
 		return 0;
 	patch_failed = 0;
-	/* Loads and stores: the scratchpad as psxmem.c maps it, returning to
-	   ra; other addresses return to ra + 4 */
+	/* Loads and stores: the scratchpad as psxmem.c maps it; stores also
+	   RAM through the write LUT, aligned, on a page with a page_code byte
+	   of 0. A hit returns to ra; other addresses return to ra + 4. */
 	for (int k = 0; k < 8; k++) {
 		int store = k >= 5, size = store ? 1 << (k - 5) : k < 2 ? 1 : k < 4 ? 2 : 4;
-		u8 *hit[3];
+		u8 *hit[3], *miss[3];
 
 		if (store)
 			env->spad_store[k - 5] = addr + (u32)(g.p - (u8 *)out);
@@ -3278,6 +4501,38 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 			emit(&g, LUI(T1, pages[i] >> 10));
 			hit[i] = g.p;
 			emit(&g, BEQ(T0, T1, 0));
+		}
+		if (store) {
+			s32 plo = (s32)((u32)env->page_code << 20) >> 20;
+
+			emit(&g, SRLI(T0, A1, 19));
+			emit(&g, SLLI(T0, T0, 2));
+			emit(&g, LW(T1, S0, OFF(ptrs.memWLUT)));
+			emit(&g, ADD(T0, T0, T1));
+			emit(&g, LW(T0, T0, 0));
+			emit(&g, ADDI(T1, T0, 1));
+			miss[0] = g.p;
+			emit(&g, BEQ(T1, X0, 0));
+			miss[1] = NULL;
+			if (size > 1) {
+				emit(&g, ANDI(T1, A1, size - 1));
+				miss[1] = g.p;
+				emit(&g, BNE(T1, X0, 0));
+			}
+			emit(&g, SRLI(T1, A1, 12));
+			emit(&g, ANDI(T1, T1, 511));
+			emit(&g, LUI(A0, (u32)env->page_code - (u32)plo));
+			emit(&g, ADD(T1, T1, A0));
+			emit(&g, LBU(T1, T1, plo));
+			miss[2] = g.p;
+			emit(&g, BNE(T1, X0, 0));
+			emit(&g, ADD(T0, T0, A1));
+			store_at(&g, k - 5, A2, T0, 0);
+			emit(&g, ADDI(A0, X0, 0));
+			emit(&g, JALR(X0, RA, 0));
+			for (unsigned i = 0; i < 3; i++)
+				if (miss[i])
+					patch(miss[i], g.p);
 		}
 		emit(&g, JALR(X0, RA, 4));
 		for (unsigned i = 0; i < 3; i++)
@@ -3294,20 +4549,36 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 		}
 		emit(&g, JALR(X0, RA, 0));
 	}
-	/* The GTE stall check of COP2 transfers with t0 instructions still to
-	   add: t1 = 1 when busy - now <= 44, else t1 = 0 and busy = now, as
-	   gteCheckStall(0) sets it without a stall */
-	env->stall = addr + (u32)(g.p - (u8 *)out);
-	emit(&g, ADD(T1, S3, T0));
-	cycle_at(&g);
-	emit(&g, LW(T1, S0, OFF(gteBusyCycle)));
-	emit(&g, SUB(T1, T1, T0));
-	emit(&g, ADDI(T2, X0, 45));
-	emit(&g, SLTU(T1, T1, T2));
-	b = g.p;
-	emit(&g, BNE(T1, X0, 0));
-	emit(&g, SW(T0, S0, OFF(gteBusyCycle)));
-	patch(b, g.p);
-	emit(&g, JALR(X0, RA, 0));
+	/* The GTE stall checks with t0 instructions still to add: t1 = 1 when
+	   busy - now <= 44, else t1 = 0 and busy = now (COP2 transfers, as
+	   gteCheckStall(0) sets it without a stall) or now + a2 (commands).
+	   [0] computes now in 32 bits (RV32REC_STEP32), [1] in 64. */
+	for (int wide = 0; wide < 2; wide++)
+		for (int cmd = 0; cmd < 2; cmd++) {
+			*(cmd ? &env->stall_cmd_at[wide] : &env->stall_at[wide])
+				= addr + (u32)(g.p - (u8 *)out);
+			emit(&g, ADD(T1, S3, T0));
+			if (wide)
+				cycle_at(&g);
+			else {
+				emit(&g, LW(T0, S0, OFF(subCycleStep)));
+				emit(&g, MUL(T1, T1, T0));
+				emit(&g, LW(T0, S0, OFF(subCycle)));
+				emit(&g, ADD(T1, T1, T0));
+				emit(&g, SRLI(T1, T1, 16));
+				emit(&g, LW(T0, S0, OFF(cycle)));
+				emit(&g, ADD(T0, T0, T1));
+			}
+			emit(&g, LW(T1, S0, OFF(gteBusyCycle)));
+			emit(&g, SUB(T1, T1, T0));
+			emit(&g, SLTIU(T1, T1, 45));
+			b = g.p;
+			emit(&g, BNE(T1, X0, 0));
+			if (cmd)
+				emit(&g, ADD(T0, T0, A2));
+			emit(&g, SW(T0, S0, OFF(gteBusyCycle)));
+			patch(b, g.p);
+			emit(&g, JALR(X0, RA, 0));
+		}
 	return patch_failed ? 0 : g.p - (u8 *)out;
 }

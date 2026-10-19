@@ -49,6 +49,8 @@ void MTC2(psxCP2Regs *regs, u32 value, int reg) { abort(); }
 void CTC2(psxCP2Regs *regs, u32 value, int reg) { abort(); }
 void gteCheckStall(u32 op) { abort(); }
 void gteDispatch(psxCP2Regs *regs, u32 code) { abort(); }
+gte_handler *gteGetHandler(u32 code) { abort(); }
+const unsigned char gte_cycletab[64];
 #endif
 void (*test_mem_isolate)(int enable);
 void psxMemOnIsolate(int enable)

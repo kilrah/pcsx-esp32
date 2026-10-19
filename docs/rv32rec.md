@@ -19,11 +19,15 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
   - ALU instructions become RV32 code. On `ADD`, `ADDI`, or `SUB`
     overflow, generated code exits without writing the result, and the
     dispatcher raises the exception, also in a branch delay slot.
-  - `LB`, `LBU`, `LH`, `LHU`, `LW`, `SB`, `SH`, and `SW` use the core
-    memory LUTs directly. Unmapped addresses, such as I/O and the
-    scratchpad, call the core memory
-    functions. Misaligned stores and stores to 4 KiB pages with translated
-    code also call them.
+  - `LB`, `LBU`, `LH`, `LHU`, `LW`, `SB`, `SH`, and `SW` access the first
+    2 MiB of KSEG0 in generated code and the KUSEG scratchpad in the block
+    tail. Other RAM goes through the core memory LUTs: in the block tail
+    for loads, in a shared routine for stores. The other scratchpad
+    windows use a shared routine. Constant addresses in RAM or the
+    scratchpad need no address test. I/O and other addresses call the
+    core memory functions.
+  - RAM stores call the core memory functions for misaligned addresses,
+    4 KiB pages with translated code, or cache isolation.
   - `SWL` and `SWR` use C memory helpers in non-precise mode, including
     branch delay slots. The helpers preserve partial-write order.
   - Loads, `LWL`, `LWR`, `MFC2`, and `CFC2` become RV32 code. When the
@@ -41,13 +45,26 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
     `MTHI`, and `MTLO` become RV32 code, including the multiply and divide
     stall and branch delay slots. `MFHI` and `MFLO` call a C function only
     when they stall.
-  - GTE commands use a C helper in non-precise mode with CU2 enabled.
-    `LWC2` and `SWC2` use C memory and COP2 helpers in non-precise mode,
-    regardless of CU2. These helpers preserve GTE stalls and register
-    side effects without opcode dispatch.
+  - In non-precise mode with CU2 enabled, GTE commands check the GTE
+    stall in a shared routine, then call their C handler. A stall uses
+    the C helper.
+    In non-precise mode, `LWC2` and `SWC2` of most GTE data registers
+    access the first 2 MiB of KSEG0 and the KUSEG scratchpad in generated
+    code, with the store rules above. GTE stalls, other registers and
+    other addresses use C memory and COP2 helpers. These helpers preserve
+    GTE stalls and register side effects without opcode dispatch.
   - In non-precise mode with CU2 enabled, `MTC2` to `LZCS` and `MFC2`
     from `LZCR` run in generated code. A GTE stall uses the C transfer
     helper. Other COP2 register transfers use C helpers.
+  - Generated COP2 transfers check the GTE stall in a shared routine.
+    A transfer skips the check where translation shows that it cannot
+    stall: after another transfer, or at least the command's cycles in
+    instructions after a GTE command on the same path. A skipped check
+    leaves `gteBusyCycle` in the past instead of at the cycle; both give
+    the same stalls while it is less than 2^32 - 44 cycles old. The core
+    moves a busy cycle older than 2^30 cycles up to the cycle in its
+    branch test and before large DMA, MDEC, CD-ROM and HLE cycle
+    additions, for the interpreter and generated code alike.
   - In non-precise mode, HLE `EnterCritical` and `ExitCritical` can use a
     shared generated routine. It checks the live BIOS code, callback,
     saved-state memory, IRQs and event deadlines before applying the
@@ -76,6 +93,8 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
     operand helper calls, so I/O sees exact cycles.
   - The next-event count is recomputed at generated-code entry, or when
     a memory helper changes the cycle count or next event.
+  - The GTE stall routines compute the cycle in 32 bits up to a
+    `subCycleStep` of 2^22, and in 64 bits above it.
 - Generated code layout:
   - A shared entry and exit at the start of the code cache.
   - The shared critical-call routine follows them and survives block
@@ -93,7 +112,7 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
   execution continues if that instruction did not complete the step.
   Pending loads use step blocks or one interpreter instruction.
   Precise mode, DCIC bit 23, and non-HLE callers use the interpreter.
-- The code cache is 8 MiB of PSRAM by default, configurable with
+- The code cache is 12 MiB of PSRAM by default, configurable with
   `CONFIG_PCSX_RV32REC_CODE_KB`. When it is full, all blocks are dropped.
 - RAM writes drop the translated blocks of the written 4 KiB page and the
   links into them. Dependencies include load lookahead, requested

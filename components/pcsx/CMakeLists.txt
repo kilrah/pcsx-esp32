@@ -57,7 +57,8 @@ if(CONFIG_PCSX_RV32REC)
         "rv32rec/rv32rec.c"
         "rv32rec/rv32rec_gen.c"
         "rv32rec/rv32rec_decode.c"
-        "rv32rec/rv32rec_esp.c")
+        "rv32rec/rv32rec_esp.c"
+        "rv32rec/rv32rec_rvc.c")
 endif()
 
 if(CONFIG_PCSX_GPU_THREAD)
@@ -111,6 +112,12 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
 if(CONFIG_PCSX_RV32REC)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC
         RV32REC_CODE_KB=${CONFIG_PCSX_RV32REC_CODE_KB})
+    if(NOT CONFIG_PCSX_RV32REC_RVC)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_NO_RVC)
+    endif()
+    if(NOT CONFIG_PCSX_RV32REC_SPLIT)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_NO_SPLIT)
+    endif()
     if(CONFIG_PCSX_RV32REC_STATS)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_STATS)
         # Counters still run; frame range measurements print nothing until the end.

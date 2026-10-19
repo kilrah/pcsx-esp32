@@ -84,11 +84,26 @@ config PCSX_SPU_MIX_LONG_CHECK
 
 config PCSX_RV32REC_CODE_KB
     int "RV32 recompiler code cache size (KiB)"
-    default 8192
+    default 12288
     range 512 16384
     depends on PCSX_RV32REC
     help
         PSRAM for generated code. The link table grows with it.
+
+config PCSX_RV32REC_RVC
+    bool "Compressed instructions in RV32 recompiler blocks"
+    default y
+    depends on PCSX_RV32REC
+    help
+        Emits the 16-bit forms (C, Zcb) where they exist. Off: 32-bit forms only.
+
+config PCSX_RV32REC_SPLIT
+    bool "Alternate paths of RV32 recompiler blocks in the block tail"
+    default y
+    depends on PCSX_RV32REC
+    help
+        Alternate paths (LUT paths of loads, slow-path and overflow jumps, due
+        exits) go to the block tail. Off: they stay inline.
 
 config PCSX_RV32REC_STATS
     bool "RV32 recompiler statistics"

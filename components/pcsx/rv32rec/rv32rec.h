@@ -62,6 +62,12 @@ int64_t rv32rec_now_us(void);	/* used with RV32REC_STATS */
    translated. */
 void rv32rec_code_usage(uint32_t *used, uint32_t *size, uint32_t *flushes, uint32_t *compiles);
 
+/* page_code bits */
+#define RV32REC_PAGE_CODE	1	/* translated code reads words of the page */
+/* An alias of the page is not RAM in the write LUT, such as the first
+   2 MiB of KUSEG and KSEG0 while the cache is isolated */
+#define RV32REC_PAGE_NOWRITE	2
+
 /* Values used by generated code. */
 struct rv32rec_env {
 	uintptr_t dirty;	/* u8, set when translated code is invalidated */
@@ -76,7 +82,9 @@ struct rv32rec_env {
 	/* uint32_t (*)(regs, value, rd, n) for MFC2, CFC2, MTC2, CTC2, with
 	   the GTE stall; MFC2 and CFC2 return the register */
 	uintptr_t cop2[4];
-	/* void (*)(regs, code, n) for GTE commands, with the GTE stall */
+	/* void (*)(regs, code, n, handler) for GTE commands, with the GTE
+	   stall; handler is from gte_handler. Generated code calls the
+	   handler itself when the command does not stall. */
 	uintptr_t gte;
 	/* int (*)(regs, addr, rt, n) for LWC2 and SWC2, with the GTE stall;
 	   nonzero to exit after SWC2 */
@@ -84,7 +92,9 @@ struct rv32rec_env {
 	/* uint32_t (*)(regs, unused, n) for MFHI and MFLO with a stall: adds
 	   the stall to the cycle count and returns the value */
 	uintptr_t hilo[2];
-	uintptr_t page_code;	/* u8[512], nonzero for 4 KiB RAM pages with code */
+	/* u8[512], RV32REC_PAGE_* bits per 4 KiB RAM page. Stores to a page
+	   with a bit set take the helper. */
+	uintptr_t page_code;
 	uintptr_t ram;		/* guest RAM; fixed while code exists */
 	uintptr_t budget;	/* int32_t */
 	/* struct rv32rec_fault, written at an overflow in a delay slot */
@@ -99,16 +109,35 @@ struct rv32rec_env {
 	   edge (struct rv32rec_ff at code address pass): returns s3 after
 	   the passes it skipped. 0: no loop fast-forward. */
 	uintptr_t ff;
-	/* Shared scratchpad access and COP2 stall routines, or 0 */
+	/* Shared scratchpad access and COP2 stall routines, or 0. The store
+	   routines also write RAM through the write LUT. */
 	uintptr_t spad_load[5];
 	uintptr_t spad_store[3];
-	uintptr_t stall;
+	/* GTE stall checks of COP2 transfers and of GTE commands, the ones
+	   generated code calls: [0] with 32-bit cycle arithmetic, for a
+	   subCycleStep up to RV32REC_STEP32, else [1] */
+	uintptr_t stall, stall_cmd;
+	uintptr_t stall_at[2], stall_cmd_at[2];
 	uint32_t bios_check;	/* pc of the HLE vsync check */
 	uint8_t precise;	/* loads and stores run in the interpreter */
 	uint8_t stalls;		/* !DisableStalls when the code was built */
 	uint8_t cu2;		/* SR.CU2 when the code was built */
 	uint8_t hle;		/* Config.HLE when the code was built */
+	uint8_t rvc;		/* compressed instructions (C, Zcb) in blocks */
+	/* subCycleStep >= 0x10000 when the code was built: each instruction
+	   adds a cycle */
+	uint8_t step1;
+	/* At translation: the handler of a GTE command, as generated code
+	   passes it to gte or calls it */
+	uint32_t (*gte_handler)(uint32_t code);
+	/* At translation: the cycles of each GTE command (gte_cycletab) */
+	const uint8_t *gte_cycles;
 };
+
+/* The largest subCycleStep for the 32-bit stall routines. With the
+   budget capped at 0x7fff cycles, (s3 + n) * step + subCycle stays below
+   2^31 + 259 * step < 2^32. */
+#define RV32REC_STEP32	(1u << 22)
 
 /* The HLE BIOS exception vector at 0x80, its handler up to the HLE op, and
    the HLE op of the standard SYSCALL callback, as the resident routine
