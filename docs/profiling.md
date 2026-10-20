@@ -89,8 +89,8 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
       request.
     - `GPU_YIELD`: GPU thread yields with mean/max time.
     - `JIT`, with the RV32 recompiler: code cache use at the end, and flushes
-      because the cache was full and blocks and step blocks translated inside
-      the range.
+      because the cache was full, blocks and step blocks translated, and code
+      regions dropped to make room (`drops`) inside the range.
     - `CRC`: CRC32 of the 1 MiB VRAM and the 2 MiB main RAM after the range,
       taken outside its time once the GPU thread is idle. Other state is not
       checked.

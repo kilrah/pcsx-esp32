@@ -121,10 +121,12 @@ void pcsx_profile_set_check(pcsx_profile_check check);
 /* Readable from any task. */
 uint32_t pcsx_profile_frame_count(void);
 uint32_t pcsx_profile_rate_millihz(void);
-/* Code cache bytes in use and available, flushes because it was full, and
-   blocks and step blocks translated. The getter returns the size, 0 without
-   generated code; readable from any task. */
-void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes, uint32_t compiles);
+/* Code cache bytes in use and available, flushes because it was full,
+   code regions dropped to make room, and blocks and step blocks
+   translated. The getter returns the size, 0 without generated code;
+   readable from any task. */
+void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes, uint32_t drops,
+        uint32_t compiles);
 uint32_t pcsx_profile_code_cache_usage(uint32_t *used, uint32_t *flushes);
 /* True while a frame range is measured; optional logs are skipped. */
 bool pcsx_profile_quiet(void);

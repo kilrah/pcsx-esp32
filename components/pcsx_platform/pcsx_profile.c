@@ -56,7 +56,7 @@ struct window
 static struct window window;
 /* Speaker totals at the last frame */
 static struct pcsx_board_audio_stats speaker;
-static uint32_t code_used, code_size, code_flushes, code_compiles;
+static uint32_t code_used, code_size, code_flushes, code_drops, code_compiles;
 static uint32_t total_frames, sequence, width, height, fps_millihz, sample_rate, region;
 static int64_t start_us;
 static pcsx_profile_sink report_sink;
@@ -104,7 +104,7 @@ static struct range
     /* Totals at the start, then the range values. */
     struct output_stat outputs[PCSX_PROFILE_OUTPUTS];
     /* Code cache counters at the start, then the changes; use at the end. */
-    uint32_t jit_flushes, jit_compiles, jit_used;
+    uint32_t jit_flushes, jit_drops, jit_compiles, jit_used;
     /* State after the range, from the check hook. */
     bool checked;
     struct pcsx_profile_state state;
@@ -560,8 +560,8 @@ static void log_ranges(void)
             log_tasks(tag, r);
         if (code_size)
             ESP_LOGI("pcsx_profile", "%sJIT code=%"PRIu32"/%"PRIu32"KiB flushes=+%"PRIu32
-                    " compiles=+%"PRIu32, tag, r->jit_used / 1024, code_size / 1024,
-                    r->jit_flushes, r->jit_compiles);
+                    " compiles=+%"PRIu32" drops=+%"PRIu32, tag, r->jit_used / 1024,
+                    code_size / 1024, r->jit_flushes, r->jit_compiles, r->jit_drops);
         if (r->checked && r->state.mdec)
             ESP_LOGI("pcsx_profile", "%sCRC vram=%08"PRIx32" ram=%08"PRIx32" mdec=%08"PRIx32
                     " mdec_bytes=%"PRIu64, tag, r->state.vram_crc, r->state.ram_crc,
@@ -659,6 +659,7 @@ static void begin_range(void)
     sample_tasks();
     sample_outputs(ranges[range_next].outputs);
     ranges[range_next].jit_flushes = code_flushes;
+    ranges[range_next].jit_drops = code_drops;
     ranges[range_next].jit_compiles = code_compiles;
     portENTER_CRITICAL(&range_lock);
     if (total_frames == ranges[range_next].start)
@@ -722,6 +723,7 @@ static void measure_frame(int64_t now)
             end_outputs(r->outputs);
         }
         r->jit_flushes = code_flushes - r->jit_flushes;
+        r->jit_drops = code_drops - r->jit_drops;
         r->jit_compiles = code_compiles - r->jit_compiles;
         r->jit_used = code_used;
         /* After the elapsed time is taken; a next range begins after it. */
@@ -804,11 +806,13 @@ uint32_t pcsx_profile_rate_millihz(void)
     return __atomic_load_n(&fps_millihz, __ATOMIC_RELAXED);
 }
 
-void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes, uint32_t compiles)
+void pcsx_profile_code_cache(uint32_t used, uint32_t size, uint32_t flushes, uint32_t drops,
+        uint32_t compiles)
 {
     __atomic_store_n(&code_used, used, __ATOMIC_RELAXED);
     __atomic_store_n(&code_size, size, __ATOMIC_RELAXED);
     __atomic_store_n(&code_flushes, flushes, __ATOMIC_RELAXED);
+    code_drops = drops;
     code_compiles = compiles;
 }
 

@@ -169,7 +169,7 @@ static void run(uint32_t last)
         mock_tasks[1].ulRunTimeCounter += 100;
         pcsx_profile_record(PCSX_PROFILE_RUN, 1000);
         if (frame_compiles)
-            pcsx_profile_code_cache(150 * 1024, 8 << 20, 3, compiles += frame_compiles);
+            pcsx_profile_code_cache(150 * 1024, 8 << 20, 3, 0, compiles += frame_compiles);
         pcsx_profile_frame();
     }
 }
@@ -577,19 +577,19 @@ int main(void)
     log_us = 0;
     run(10);
     assert(!pcsx_profile_measure(3, 0));
-    pcsx_profile_code_cache(100 * 1024, 8 << 20, 2, 10);
+    pcsx_profile_code_cache(100 * 1024, 8 << 20, 2, 4, 10);
     assert(pcsx_profile_measure(3, 4));
     assert(!pcsx_profile_measure(1, 1));
     run(15);
     assert(find("Measure 1: frames 14-18") && pcsx_profile_quiet());
-    pcsx_profile_code_cache(150 * 1024, 8 << 20, 3, 25);
+    pcsx_profile_code_cache(150 * 1024, 8 << 20, 3, 7, 25);
     run(30);
     assert(stops == 1 && pcsx_profile_frame_count() == 18 && !pcsx_profile_quiet());
     assert(strstr(find("14-18 STAT"), " frame_ms=1.000 "));
     assert(strstr(find("14-18 STAT"), " frames=4 "));
     assert(strstr(find("14-18 SPLIT"), " run=1.00 "));
     assert(strstr(find("14-18 TASKS"), " emu=0.90 lcd=0.10 ms/frame"));
-    assert(strstr(find("14-18 JIT"), "code=150/8192KiB flushes=+1 compiles=+15"));
+    assert(strstr(find("14-18 JIT"), "code=150/8192KiB flushes=+1 compiles=+15 drops=+3"));
     assert(!find("14-18 CRC"));
     /* After a stop, the first frame after the resume is the first one
        counted, also without a warm-up: its time, tasks and blocks count. */
@@ -636,7 +636,7 @@ int main(void)
     assert(find("Measure 5: frames 4-6"));
     assert(strstr(find("4-6 STAT"), " frame_ms=1.000 "));
     assert(strstr(find("4-6 STAT"), " frames=2 "));
-    pcsx_profile_code_cache(0, 0, 0, 0);
+    pcsx_profile_code_cache(0, 0, 0, 0, 0);
     /* With a check hook, its CRCs follow the range report; its time is not
        in this range or in an adjacent one. */
     pcsx_profile_set_check(check);

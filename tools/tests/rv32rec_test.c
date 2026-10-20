@@ -14,6 +14,7 @@
 void psxException(u32 code, enum R3000Abdt bdt, psxCP0Regs *cp0) { abort(); }
 void psxBranchTest(psxRegisters *regs) { abort(); }
 void psxBiosJumpTest(psxRegisters *regs) { abort(); }
+int psxBiosSoftcallEnded(void) { abort(); }
 u8 psxMemRead8(psxRegisters *regs, u32 addr) { abort(); }
 u16 psxMemRead16(psxRegisters *regs, u32 addr) { abort(); }
 u32 psxMemRead32(psxRegisters *regs, u32 addr) { abort(); }

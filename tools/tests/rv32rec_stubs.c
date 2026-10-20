@@ -37,6 +37,7 @@ void (* const psxHLEt[hleop_count_])() = { [0 ... hleop_count_ - 1] = hle_hook }
 struct PcsxSaveFuncs SaveFuncs;
 #ifdef DRC_DISABLE
 psxRegisters psxRegs;
+Rcnt rcnts[4];
 struct ndrc_globals ndrc_g;
 #endif
 
@@ -51,6 +52,8 @@ void gteCheckStall(u32 op) { abort(); }
 void gteDispatch(psxCP2Regs *regs, u32 code) { abort(); }
 gte_handler *gteGetHandler(u32 code) { abort(); }
 const unsigned char gte_cycletab[64];
+/* Weak: some tests link gte_divider.c */
+__attribute__((weak)) const unsigned char gte_divider_tab[257];
 #endif
 void (*test_mem_isolate)(int enable);
 void psxMemOnIsolate(int enable)
@@ -70,7 +73,9 @@ void gpuInterrupt(void) { abort(); }
 void mdec1Interrupt(void) { abort(); }
 void spuInterrupt(void) { abort(); }
 void mdec0Interrupt(void) { abort(); }
-void gpuotcInterrupt(void) { abort(); }
+/* Set by tests that start DMA6 and let its event run */
+int test_otc_ok;
+void gpuotcInterrupt(void) { if (!test_otc_ok) abort(); }
 void irq10Interrupt(void) { abort(); }
 void spuUpdate(void) { abort(); }
 void spuDelayedIrq(void) { abort(); }

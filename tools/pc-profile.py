@@ -13,7 +13,7 @@ from pathlib import Path
 # Source files of the pcsx component by part. Some names exist twice (core
 # and plugin spu.c, gpu.c); both copies belong to the same part.
 PCSX_PARTS = {
-    "gte": ("gte.c", "gte_nf.c", "gte_divider.c"),
+    "gte": ("gte.c", "gte_nf.c", "gte_divider.c", "rv32rec_gte.c"),
     "gpu": ("gpu.c", "gpulib_if.cpp", "prim.c", "gpu_async.c", "unai_sprite.c",
             "vram_copy48_esp_pie.S"),
     "vout": ("vout_pl.c", "cspace.c", "cspace_rgb565.c", "cspace_rgb565_esp_pie.S"),

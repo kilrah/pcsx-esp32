@@ -58,7 +58,8 @@ if(CONFIG_PCSX_RV32REC)
         "rv32rec/rv32rec_gen.c"
         "rv32rec/rv32rec_decode.c"
         "rv32rec/rv32rec_esp.c"
-        "rv32rec/rv32rec_rvc.c")
+        "rv32rec/rv32rec_rvc.c"
+        "rv32rec/rv32rec_gte.c")
 endif()
 
 if(CONFIG_PCSX_GPU_THREAD)
@@ -110,13 +111,17 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     DISABLE_MEM_LUTS=0
 )
 if(CONFIG_PCSX_RV32REC)
+    # gte.c's CTC2 clears the GTE ranges rv32rec_gte.c keeps.
     target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC
-        RV32REC_CODE_KB=${CONFIG_PCSX_RV32REC_CODE_KB})
+        RV32REC_CODE_KB=${CONFIG_PCSX_RV32REC_CODE_KB} GTE_CTC2_HOOK=rv32rec_gte_ctc2)
     if(NOT CONFIG_PCSX_RV32REC_RVC)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_NO_RVC)
     endif()
     if(NOT CONFIG_PCSX_RV32REC_SPLIT)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_NO_SPLIT)
+    endif()
+    if(CONFIG_PCSX_RV32REC_T1)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_T1_ON=1)
     endif()
     if(CONFIG_PCSX_RV32REC_STATS)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_STATS)

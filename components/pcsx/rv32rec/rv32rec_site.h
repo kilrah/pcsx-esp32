@@ -28,8 +28,8 @@ enum {
    - bd: in a delay slot, after any link write.
    - fixed: RV32_FX_*.
    - cached: the guest register in each pool register, or -1.
-   - dirty: guest registers newer in host registers than in psxRegs,
-     besides the fixed ones. Pool writes are written through, so 0.
+   - dirty: pool registers (bit k for pool register k) whose guest
+     register is newer than in psxRegs; the fixed ones are not included.
    - dload: during pc (RV32_PH_DURING), a load from the instruction
      before pc, not yet in its register; its value is in JIT word dword.
      0 at RV32_PH_BEFORE sites: the loads pending there are the dready
@@ -45,12 +45,17 @@ struct rv32_site {
 	uint8_t ddyn;
 	int8_t cached[RV32REC_POOL];
 	uint32_t dirty;
+	/* A GTE command's gteBusyCycle not stored yet and maybe still ahead:
+	   the cycle at busy_n instructions pending plus busy_lat. With
+	   busy_chk, a slow path before may have stored it (frame flag). */
+	uint8_t busy, busy_lat, busy_chk;
+	uint32_t busy_n;
 };
 
 /* How an exit sets psxRegs.pc */
 enum {
 	RV32_PC_CONST,	/* target */
-	RV32_PC_BRANCH,	/* s2 ? target : next */
+	RV32_PC_BRANCH,	/* target or next as the branch goes */
 	RV32_PC_S2,	/* s2 */
 	RV32_PC_SET,	/* already set */
 };

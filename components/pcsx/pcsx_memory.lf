@@ -35,3 +35,11 @@ archive: libpcsx.a
 entries:
     if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
         rv32rec_gen (pcsx_extram_bss)
+
+# T1 failure tables: written on failures, read at translation.
+[mapping:pcsx_t1_tables]
+archive: libpcsx.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        rv32rec:rec_t1_count (pcsx_extram_bss)
+        rv32rec:rec_t1_no (pcsx_extram_bss)

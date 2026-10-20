@@ -51,7 +51,9 @@ class Rv32RecTest(unittest.TestCase):
             sources = []
             if "DRC_DISABLE" not in defines:
                 sources = [REC / "rv32rec.c", REC / "rv32rec_gen.c",
-                           REC / "rv32rec_decode.c", REC / "rv32rec_rvc.c"]
+                           REC / "rv32rec_decode.c", REC / "rv32rec_rvc.c",
+                           REC / "rv32rec_gte.c", CORE / "libpcsxcore/gte_nf.c",
+                           CORE / "libpcsxcore/gte_divider.c"]
             build_core(binary, "rv32rec_test.c", defines, sources)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10,
                                     env=ENV)
@@ -104,12 +106,65 @@ class Rv32SiteTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class Rv32GteWritesTest(unittest.TestCase):
+    def test_control_registers_change_only_through_ctc2(self):
+        """rv32rec_gte_known stays right only if CP2C 0-30 change through
+        gte.c's CTC2 (which calls GTE_CTC2_HOOK), generated CTC2 or a state
+        load (a flush). No other code may write them."""
+        write = re.compile(r"CP2C\s*\.\s*(?:r|p)\s*\[([^\]]*)\](?:\s*\.\s*\w+)*"
+                           r"\s*[+\-*/|&^]?=(?!=)")
+        found = []
+        for d in ("components/pcsx/core/libpcsxcore", "components/pcsx/core/frontend",
+                  "components/pcsx/rv32rec", "main", "boards", "components/pcsx_platform"):
+            for f in sorted((REPO / d).rglob("*.c")):
+                text = f.read_text(errors="ignore")
+                found += [(f.name, m[1]) for m in write.finditer(text)]
+        # CTC2 itself, FLAG from the bounded handlers, and the debug server
+        # (not built)
+        self.assertEqual(sorted(found), sorted([("gte.c", "reg"), ("debug.c", "reg")]
+                                               + [("rv32rec_gte.c", "31")] * 4))
+        cmake = (REPO / "components/pcsx/CMakeLists.txt").read_text()
+        self.assertNotIn("debug.c", cmake)
+        self.assertIn("GTE_CTC2_HOOK=rv32rec_gte_ctc2", cmake)
+        gte = (CORE / "libpcsxcore/gte.c").read_text()
+        ctc2 = gte[gte.index("void CTC2(struct psxCP2Regs *regs, u32 value, int reg) {"):]
+        ctc2 = ctc2[:ctc2.index("\n}\n")]
+        self.assertIn("GTE_CTC2_HOOK(reg);", ctc2)
+        # GTE commands write no control register but FLAG.
+        names = re.findall(r"#define (gte\w+) +\(+(?:\(s32 \*\))?regs->CP2C\.", gte)
+        self.assertGreater(len(names), 30)
+        for n in names:
+            if n != "gteFLAG":
+                self.assertIsNone(re.search(r"\b" + n + r"\b\s*[+\-*/|&^]?=(?!=)", gte), n)
+
+
+@unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+class Rv32GteTest(unittest.TestCase):
+    def test_handlers_match_core_gte(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "rv32rec_gte_test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-parameter", "-Wno-sign-compare",
+                "-fsanitize=address,undefined", "-g", "-O1", "-DRV32REC_STATS",
+                "-isystem", str(CORE / "libpcsxcore"), "-isystem", str(CORE / "include"),
+                str(REPO / "tools/tests/rv32rec_gte_test.c"), str(REC / "rv32rec_gte.c"),
+                str(CORE / "libpcsxcore/gte.c"), str(CORE / "libpcsxcore/gte_nf.c"),
+                str(CORE / "libpcsxcore/gte_divider.c"),
+                "-o", str(binary),
+            ], capture_output=True, text=True, timeout=60)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True,
+                                    timeout=120, env=GTE_ENV)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 # psxbios.c functions of the SYSCALL a0 = 1/2 path, with the macros and
 # types they use, for the resident routine tests
 BIOS_FUNCTIONS = [
     "loadRam32", "storeRam32", "castRam32ptr", "loadRam32ptr", "mips_return",
     "use_cycles", "mips_return_c", "returned_from_exception",
-    "psxBiosSoftcallEnded", "softCallInException", "psxBios_ReturnFromException",
+    "psxBiosSoftcallEnded", "softCallRun", "softCallInException", "psxBios_ReturnFromException",
     "hleExc0_2_2_syscall", "psxBiosException",
 ]
 BIOS_HEAD = """
@@ -151,10 +206,7 @@ def write_real_bios(path):
     tcb = re.search(r"typedef struct \{[^{}]*\} TCB;", bios)
     assert tcb
     text = BIOS_HEAD + tcb.group() + "\n"
-    functions = BIOS_FUNCTIONS.copy()
-    if "softCallRun(" in function("softCallInException"):
-        functions.insert(functions.index("softCallInException"), "softCallRun")
-    text += "".join(function(name) for name in functions)
+    text += "".join(function(name) for name in BIOS_FUNCTIONS)
     text += "".join("#undef " + name + "\n" for name in ["v0", "ra", "k0", "sp", "fp", "gp", "pc0"])
     path.write_text(text)
 
@@ -170,8 +222,29 @@ def write_real_dma6(path):
                     + dma[at:end] + "\n")
 
 
+class Rv32PageTagWriterTest(unittest.TestCase):
+    def test_page_tags_have_one_writer(self):
+        """page_pair stays right only if every page_code change goes through
+        page_set() in rv32rec.c (rec is cleared whole elsewhere)."""
+        write = re.compile(r"page_(?:code|pair)\s*\[[^\]]*\]\s*[+\-*/|&^]?=(?!=)"
+                           r"|(?<![&\w)\]])&\s*rec\s*\.\s*page_(?:code|pair)\b|memset\s*\(\s*rec\s*\.\s*page_")
+        text = (REC / "rv32rec.c").read_text()
+        body = text[text.index("static void page_set(u32 p, u8 bits)"):]
+        body = body[:body.index("\n}\n")]
+        self.assertEqual(len(write.findall(body)), 3)
+        self.assertEqual(len(write.findall(text)), 3)
+        for d in ("components/pcsx/core/libpcsxcore", "components/pcsx/core/frontend",
+                  "components/pcsx/rv32rec", "main", "boards", "components/pcsx_platform"):
+            for f in sorted((REPO / d).rglob("*.c")):
+                if f.name != "rv32rec.c":
+                    self.assertIsNone(re.search(r"\bpage_(?:code|pair)\b", f.read_text(errors="ignore"))
+                                      if f.name != "rv32rec_gen.c" else None, f.name)
+
+
 @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
 class Rv32JitTest(unittest.TestCase):
+    defines = ()
+
     @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory()
@@ -182,11 +255,13 @@ class Rv32JitTest(unittest.TestCase):
         # Discard unused core entry points and their dependencies.
         gc_sections = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
         build_core(cls.binary, "rv32rec_jit_test.c",
-                   ["RV32REC", "RV32REC_STATS", "RV32REC_TEST_GTE", "RV32REC_TEST_BIOS"], [
+                   ["RV32REC", "RV32REC_STATS", "RV32REC_TEST_GTE", "RV32REC_TEST_BIOS",
+                    "RV32REC_T1_TEST", "GTE_CTC2_HOOK=rv32rec_gte_ctc2", *cls.defines], [
             REPO / "tools/tests/rv32rec_core_test.c",
             REC / "rv32rec_gen.c",
             REC / "rv32rec_decode.c",
             REC / "rv32rec_rvc.c",
+            REC / "rv32rec_gte.c",
             CORE / "libpcsxcore/psxevents.c",
             CORE / "libpcsxcore/psxhw.c",
             CORE / "libpcsxcore/gte.c",
@@ -196,8 +271,9 @@ class Rv32JitTest(unittest.TestCase):
             "-I", directory.name])
 
     def run_case(self, case, env=ENV):
+        # The slowest cases take about 15 s of CPU time; allow for a loaded host.
         result = subprocess.run([str(self.binary), case], capture_output=True, env=env,
-                                text=True, timeout=10)
+                                text=True, timeout=240)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_clear_byte_offsets_and_ram_mirrors(self):
@@ -329,14 +405,75 @@ class Rv32JitTest(unittest.TestCase):
     def test_gte_commands_call_handlers(self):
         self.run_case("gte_direct", GTE_ENV)
 
+    def test_shared_routines_stay_in_room(self):
+        self.run_case("shared_room")
+
+    def test_rtps_routine_matches_interpreter(self):
+        for rtps in ("1", "0"):
+            with self.subTest(rtps=rtps):
+                self.run_case("gte_rtps", dict(GTE_ENV, RV32REC_TEST_RTPS=rtps))
+
+    def test_flagless_gte_commands(self):
+        for nf in ("0", "1"):
+            with self.subTest(nf=nf):
+                self.run_case("gte_nf", dict(GTE_ENV, RV32REC_TEST_NF=nf))
+
+    def test_nclip_routine_at_an_exception(self):
+        self.run_case("gte_nclip_obs", GTE_ENV)
+
+    def test_nclip_routine(self):
+        for nclip in ("0", "1"):
+            with self.subTest(nclip=nclip):
+                self.run_case("gte_nclip", dict(GTE_ENV, RV32REC_TEST_NCLIP=nclip))
+
     def test_gte_stall_routines_at_budget_cap(self):
         self.run_case("gte_timing", GTE_ENV)
+
+    def test_muldiv_cycles_at_budget_cap(self):
+        self.run_case("muldiv_timing", GTE_ENV)
 
     def test_cop2_transfers_skip_known_stall_checks(self):
         self.run_case("gte_static", GTE_ENV)
 
+    def test_gte_join_facts_match_interpreter(self):
+        self.run_case("gte_join", GTE_ENV)
+
     def test_gte_busy_cycle_does_not_wrap_into_stalls(self):
         self.run_case("gte_wrap", GTE_ENV)
+
+    def test_jr_code_cache(self):
+        for ways in ("0", "1", "2"):
+            for lazy in ("0", "1"):
+                with self.subTest(ways=ways, lazy=lazy):
+                    env = dict(ENV, RV32REC_TEST_JRC=ways, RV32REC_TEST_LAZY=lazy)
+                    for case in ("jrc", "jrc2", "jrc3", "jr_hle", "jr_store_hook"):
+                        self.run_case(case, env)
+                    self.run_case("jrc3", dict(env, RV32REC_TEST_JRC_ANY="0"))
+
+    def test_busy_thresholds_at_each_step_and_phase(self):
+        self.run_case("busy_thresholds", GTE_ENV)
+
+    def test_past_busy_cycles_in_a_state_run_the_same(self):
+        self.run_case("busy_state", GTE_ENV)
+
+    def test_pending_busy_cycle_stored_before_its_readers(self):
+        self.run_case("busy_points", GTE_ENV)
+
+    def test_pending_busy_cycle_at_a_stub(self):
+        self.run_case("busy_retry", GTE_ENV)
+
+    def test_pending_busy_cycle_kept_after_a_slow_path(self):
+        for case in ("busy_exits", "busy_exits_no_path"):
+            with self.subTest(case=case):
+                self.run_case(case, GTE_ENV)
+
+    def test_pending_busy_cycle_around_a_callback(self):
+        self.run_case("busy_callback", GTE_ENV)
+
+    def test_dma_moving_the_cycle_far_ends_the_block(self):
+        for lazy in ("0", "1"):
+            with self.subTest(lazy=lazy):
+                self.run_case("md_dma_wrap", dict(GTE_ENV, RV32REC_TEST_LAZY=lazy))
 
     def test_gte_handlers_match_dispatch(self):
         self.run_case("gte_handlers", GTE_ENV)
@@ -347,6 +484,15 @@ class Rv32JitTest(unittest.TestCase):
     def test_lwc2_swc2_match_interpreter(self):
         self.run_case("gte_mem")
 
+    def test_lwc2_swc2_base_fold(self):
+        self.run_case("cop2_fold")
+
+    def test_known_alignment(self):
+        self.run_case("mem_align")
+
+    def test_lwl_lwr_pairs(self):
+        self.run_case("pairs")
+
     def test_early_loads_keep_stop_state(self):
         self.run_case("early_load")
 
@@ -355,6 +501,9 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_request_only_blocks_run_directly(self):
         self.run_case("direct")
+
+    def test_code_regions_drop_in_turn(self):
+        self.run_case("regions", GTE_ENV)
 
     def test_io_reads_and_changes_cycles(self):
         self.run_case("io_cycles")
@@ -385,6 +534,17 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_bios_callbacks(self):
         self.run_case("callbacks")
+
+    def test_callback_stop_pcs_leave_at_the_head(self):
+        self.run_case("cb_stop")
+
+    def test_callback_entry_at_other_cb_addresses(self):
+        # low part above 2047 (lui and negative offsets), offsets past 2047
+        # (full li), a small negative low part
+        for addr in ("0x58004874", "0x580047f8", "0x58004ff4"):
+            with self.subTest(addr=addr):
+                self.run_case("callbacks", dict(ENV, RV32REC_TEST_CB_ADDR=addr))
+                self.run_case("busy_callback", dict(GTE_ENV, RV32REC_TEST_CB_ADDR=addr))
 
     def test_direct_overflow_exceptions(self):
         self.run_case("ov_direct")
@@ -446,11 +606,65 @@ class Rv32JitTest(unittest.TestCase):
     def test_invalidation_unlinks_and_relinks(self):
         self.run_case("link_unlink")
 
+    def test_slow_paths_built_on_first_use(self):
+        self.run_case("lazy")
+
+    def test_link_patches_stop_at_a_failed_publication(self):
+        self.run_case("link_fail")
+
+    def test_translations_dropped_at_the_output_end(self):
+        self.run_case("emit_bound")
+
+    def test_built_slow_paths_across_regions(self):
+        self.run_case("lazy_regions")
+
+    def test_built_slow_paths_when_nested(self):
+        self.run_case("lazy_nested")
+
+    def test_slow_paths_left_to_the_dispatcher(self):
+        self.run_case("lazy_retry")
+
+    def test_load_registers_on_every_path(self):
+        for lazy in ("1", "0"):
+            with self.subTest(lazy=lazy):
+                self.run_case("a0_loads", dict(ENV, RV32REC_TEST_LAZY=lazy))
+
+    def test_page_end_words_spill_into_the_next_page(self):
+        for lazy in ("1", "0"):
+            with self.subTest(lazy=lazy):
+                self.run_case("page_spill", dict(ENV, RV32REC_TEST_LAZY=lazy))
+
+    def test_page_end_words_take_irqs_as_the_interpreter(self):
+        for lazy in ("1", "0"):
+            with self.subTest(lazy=lazy):
+                self.run_case("spill_irq", dict(ENV, RV32REC_TEST_LAZY=lazy))
+
+    def test_timer_reads_in_generated_code(self):
+        for lazy in ("1", "0"):
+            with self.subTest(lazy=lazy):
+                self.run_case("timer_reads", dict(ENV, RV32REC_TEST_LAZY=lazy))
+
+    def test_stub_seen_old_after_a_failed_publication(self):
+        self.run_case("lazy_stale")
+
+    def test_slow_paths_written_in_full(self):
+        for case in ("stores", "const_loads", "swlr", "partial", "unaligned_store",
+                     "unaligned_load", "io_cycles", "biu_store", "callbacks", "gte_mem"):
+            with self.subTest(case=case):
+                self.run_case(case, dict(ENV, RV32REC_TEST_LAZY="0"))
+        self.run_case("rvc", dict(GTE_ENV, RV32REC_TEST_LAZY="0"))
+
+    def test_full_link_pool_leaves_exits_unlinked(self):
+        self.run_case("link_full")
+
     def test_linked_head_pc_and_unlinked_exit(self):
         self.run_case("link_exit")
 
     def test_conditional_fix_exit(self):
         self.run_case("fix_exit")
+
+    def test_fused_branch_conditions_and_dues(self):
+        self.run_case("fused_branch")
 
     def test_linked_head_irq_epc(self):
         self.run_case("link_irq")
@@ -484,6 +698,92 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_stop_when_exception_vector_equals_next_pc(self):
         self.run_case("stop")
+
+    def test_t1_guarded_loads(self):
+        for case in ("t1_regions", "t1_interior", "t1_slots", "t1_slots5", "t1_writes", "t1_bounds",
+                     "t1_ram_end",
+                     "t1_keep", "t1_chain", "t1_branch", "t1_branch_io", "t1_pc0", "t1_retag", "t1_stale",
+                     "t1_stores", "t1_smc", "t1_smc_span", "t1_smc_wide", "t1_pair_neighbor",
+                     "t1_spad_end", "mem_align", "pairs",
+                     "t1_nowrite", "t1_store_slots", "t1_slot_cover", "t1_f3", "t1_f3_align",
+                     "t1_f3_pending", "t1_f3_link", "t1_f3_join", "t1_f3_cut", "t1_f3_gte",
+                     "t1_cop2", "t1_f2",
+                     "t1_cop2_smc", "t1_cop2_iso"):
+            for lazy in ("1", "0"):
+                for t1 in ("1", "2"):
+                    with self.subTest(case=case, lazy=lazy, t1=t1):
+                        self.run_case(case, dict(ENV, RV32REC_TEST_LAZY=lazy,
+                                                 RV32REC_TEST_T1=t1))
+
+
+    def test_t1_stores_long_tail_forms(self):
+        for case in ("t1_stores", "t1_smc", "t1_smc_span", "t1_smc_wide", "t1_pair_neighbor",
+                     "t1_spad_end", "mem_align", "pairs",
+                     "t1_nowrite", "t1_store_slots", "t1_slot_cover", "t1_regions", "t1_cop2", "t1_cop2_smc",
+                     "t1_cop2_iso"):
+            for rvc_lazy in ("1", "0"):
+                with self.subTest(case=case, lazy=rvc_lazy):
+                    self.run_case(case, dict(ENV, RV32REC_TEST_LAZY=rvc_lazy,
+                                             RV32REC_TEST_T1="1", RV32REC_TEST_FAR="1"))
+
+    def test_t1_failure_memory(self):
+        self.run_case("t1_tables")
+        self.run_case("t1_window")
+        self.run_case("t1_build_off", dict(ENV, RV32REC_TEST_LAZY="1", RV32REC_TEST_T1="1"))
+        for lazy in ("1", "0"):
+            with self.subTest(case="t1_slow_cap", lazy=lazy):
+                self.run_case("t1_slow_cap", dict(ENV, RV32REC_TEST_LAZY=lazy, RV32REC_TEST_T1="1"))
+        for lazy in ("1", "0"):
+            with self.subTest(lazy=lazy):
+                self.run_case("t1_full_block", dict(ENV, RV32REC_TEST_LAZY=lazy))
+        for t1 in ("1", "2"):
+            with self.subTest(t1=t1):
+                self.run_case("t1_io_run", dict(ENV, RV32REC_TEST_T1=t1))
+
+
+class Rv32JitT1Test(Rv32JitTest):
+    """Every JIT case with T1 guarded loads on"""
+    t1 = "1"
+
+    def run_case(self, case, env=ENV):
+        super().run_case(case, dict(env, RV32REC_TEST_T1=self.t1))
+
+
+class Rv32JitT1FailTest(Rv32JitT1Test):
+    """Every JIT case with each T1 guard failing"""
+    t1 = "2"
+
+
+class Rv32JitSmallRoomTest(Rv32JitTest):
+    """Every JIT case with 96 bytes kept per instruction: many translations
+    pass the output end and are made again with fewer words"""
+    defines = ("RV32REC_INSN_ROOM=96",)
+    step_counts = unittest.skip("counts step blocks, which take 4 x RV32REC_INSN_ROOM")
+    test_compressed_code_on_and_off = step_counts(Rv32JitTest.test_compressed_code_on_and_off)
+    test_gte_commands_match_interpreter = step_counts(
+        Rv32JitTest.test_gte_commands_match_interpreter)
+    test_lwc2_swc2_match_interpreter = step_counts(Rv32JitTest.test_lwc2_swc2_match_interpreter)
+    test_lwc2_swc2_base_fold = step_counts(Rv32JitTest.test_lwc2_swc2_base_fold)
+    test_pending_entry = step_counts(Rv32JitTest.test_pending_entry)
+    test_slow_paths_written_in_full = step_counts(Rv32JitTest.test_slow_paths_written_in_full)
+    test_swl_swr_match_interpreter = step_counts(Rv32JitTest.test_swl_swr_match_interpreter)
+
+
+class Rv32JitSmallSlowTest(unittest.TestCase):
+    """Built slow paths limited to 48 bytes: larger ones run through the
+    dispatcher"""
+    defines = ("RV32REC_SLOW_MAX=48",)
+    setUpClass = classmethod(Rv32JitTest.setUpClass.__func__)
+    run_case = Rv32JitTest.run_case
+
+    def test_slow_paths_past_their_room(self):
+        self.run_case("emit_bound")
+
+    def test_pending_busy_cycle_at_a_stub_without_a_path(self):
+        for case in ("busy_retry", "busy_points", "busy_callback", "busy_exits",
+                     "busy_exits_no_path"):
+            with self.subTest(case=case):
+                self.run_case(case, GTE_ENV)
 
 
 if __name__ == "__main__":

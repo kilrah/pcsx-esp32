@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "rv32rec.h"
+#include "rv32rec_rvc.h"
 #include "rv32rec_site.h"
 
 #define P	0x80010000u
@@ -50,6 +51,7 @@ extern unsigned rv32rec_relax_passes, rv32rec_relax_final, rv32rec_relax_marks;
 extern unsigned rv32rec_relax_changed;
 extern int rv32rec_relax_slow;
 int rv32rec_relax_try(void *out, uint32_t w, int mark, long off);
+size_t rv32rec_emit_try(void *out, uint32_t w);
 static const char *name;
 
 static void fail(const char *what)
@@ -126,7 +128,10 @@ static void check_site(const struct rv32_site *st, unsigned pending,
 	CHECK(st->phase == phase);
 	CHECK(st->bd == bd);
 	CHECK(st->fixed == RV32_FX_HOST);
-	CHECK(st->dirty == 0);
+	/* A dirty pool register holds a guest GPR */
+	CHECK(st->dirty < 1u << RV32REC_POOL);
+	for (unsigned k = 0; k < RV32REC_POOL; k++)
+		CHECK(!(st->dirty >> k & 1) || (st->cached[k] > 0 && st->cached[k] < 32));
 }
 
 /* Blocks of loads and stores with pending loads and many cached
@@ -169,6 +174,86 @@ static void room_check(void)
 		for (unsigned i = room; i < sizeof(out); i++)
 			CHECK(out[i] == 0xa5);
 	}
+}
+
+/* Fused branches with native and store slots, targets without labels,
+   and room cuts that omit forward targets. Check output bounds and
+   branch targets with RVC on/off, long forms and few relaxation marks. */
+static void fused_room_check(void)
+{
+	static uint8_t out[16384 + 1024] __attribute__((aligned(16)));
+	static struct rv32rec_exit exits[RV32REC_MAX_EXITS];
+	uint32_t src[RV32REC_BLOCK_INSNS];
+	unsigned words, covered, nexits, n = 0, passes;
+	size_t len;
+
+	name = "fused room";
+	for (unsigned k = 0; n + 5 <= RV32REC_BLOCK_INSNS - 2; k++) {
+		src[n++] = LW(T0, T1);
+		src[n++] = ADDU(T2, T2, T3);
+		if (k % 4 == 3)		/* back to the block start */
+			src[n] = i_op(0x05, T2, T3, -(int)(n + 1));
+		else if (k % 4 == 2)	/* to the delay slot of the unit before */
+			src[n] = BEQ(T2, T3, -5);
+		else if (k % 4 == 1)	/* to the last word of the unit before */
+			src[n] = BEQ(T2, T3, -4);
+		else
+			src[n] = BEQ(T2, T3, 2);
+		n++;
+		src[n++] = k % 2 ? SW(T4, T1) : ADDU(T4, T4, T3);
+		src[n++] = ADDU(T4, T4, T2);
+	}
+	src[n++] = 0x1000ffff;	/* b . */
+	src[n++] = 0;
+	for (int rvc = 0; rvc < 2; rvc++)
+	for (int mode = 0; mode < 3; mode++) {
+		env.rvc = rvc;
+		rv32rec_relax_long = mode == 1;
+		rv32rec_relax_marks = mode == 2 ? 8 : 1024;
+		passes = rv32rec_relax_passes;
+		len = rv32rec_translate(out, 16384, &env, P, src, n, &words,
+			&covered, exits, &nexits, NULL);
+		/* The tail reservations cut the block before its end. */
+		CHECK(len && words >= 64 && words < n);
+		/* With RVC the slow paths stay within reach of the 32-bit
+		   branches; few marks (mode 2) still relax. */
+		CHECK(mode == 1 || (rvc && mode == 0) || rv32rec_relax_passes > passes);
+		for (unsigned room = 64; room <= 16384; room += 4) {
+			memset(out, 0xa5, sizeof(out));
+			len = rv32rec_translate(out, room, &env, P, src, n, &words,
+				&covered, exits, &nexits, NULL);
+			CHECK(len <= room);
+			for (unsigned i = room; i < sizeof(out); i++)
+				CHECK(out[i] == 0xa5);
+		}
+	}
+	env.rvc = 0;
+	rv32rec_relax_long = 0;
+	rv32rec_relax_marks = 1024;
+}
+
+/* A branch out of the block at its start, then loads with slow paths in
+   the tail: the due exit goes before the slow paths, within reach of the
+   branch's first form, so the block is emitted once. */
+static void due_first_check(void)
+{
+	static uint8_t out[65536] __attribute__((aligned(16)));
+	static struct rv32rec_exit exits[RV32REC_MAX_EXITS];
+	uint32_t src[96];
+	unsigned n = 0, words, covered, nexits, passes = rv32rec_relax_passes;
+
+	src[n++] = BEQ(T2, T3, 0x200);
+	src[n++] = 0;
+	/* 93 words: the last load's slow path stays within a branch's reach */
+	for (; n < 93; n++)
+		src[n] = n % 3 ? ADDU(T4, T4, T3) : LW(T0 + n % 5, T0 + (n + 2) % 5);
+	name = "due first";
+	memset(&meta, 0, sizeof(meta));
+	CHECK(rv32rec_translate(out, sizeof(out), &env, P, src, n, &words,
+		&covered, exits, &nexits, NULL));
+	/* The whole block, with the slow path of its last load */
+	CHECK(words == n && site(RV32_SITE_SLOW, P + 4 * 90));
+	CHECK(rv32rec_relax_passes == passes);
 }
 
 /* The step API writes nothing when it rejects the room or count, and
@@ -311,7 +396,11 @@ static uint32_t gte_handler(uint32_t code)
 /* A block with branches out of range of their first form is translated
    again with longer forms for them: no block-wide long forms, and the same
    records as a translation with every branch in its longest form (records
-   hold no code offsets). A short block is translated once. */
+   hold no code offsets). A short block is translated once. Here TAIL_N
+   loads, which relax once; with more loads the second emission can raise
+   more branches (their long forms move the tails) and is then the final
+   one. */
+#define TAIL_N	32
 static void tail_check(void)
 {
 	static uint8_t a[65536] __attribute__((aligned(16)));
@@ -329,13 +418,14 @@ static void tail_check(void)
 
 	name = "tail relax";
 	memset(&meta, 0, sizeof(meta));
-	la = rv32rec_translate(a, sizeof(a), &env, P, src, RV32REC_BLOCK_INSNS, &words,
+	la = rv32rec_translate(a, sizeof(a), &env, P, src, TAIL_N, &words,
 		&covered, ea, &na, NULL);
-	CHECK(la && rv32rec_relax_passes > passes && rv32rec_relax_passes - passes <= 2);
+	CHECK(la && rv32rec_relax_passes > passes && rv32rec_relax_passes - passes <= 2
+		&& rv32rec_relax_final == final);
 	ma = meta;
 	memset(&meta, 0, sizeof(meta));
 	rv32rec_relax_long = 1;
-	lb = rv32rec_translate(b, sizeof(b), &env, P, src, RV32REC_BLOCK_INSNS, &words,
+	lb = rv32rec_translate(b, sizeof(b), &env, P, src, TAIL_N, &words,
 		&covered, eb, &nb, NULL);
 	rv32rec_relax_long = 0;
 	CHECK(lb > la && na == nb);
@@ -345,6 +435,14 @@ static void tail_check(void)
 	passes = rv32rec_relax_passes;
 	translate("tail near", src, 8);
 	CHECK(rv32rec_relax_passes == passes && rv32rec_relax_final == final);
+
+	/* The whole block with every branch in its longest form */
+	memset(&meta, 0, sizeof(meta));
+	rv32rec_relax_long = 1;
+	lb = rv32rec_translate(b, sizeof(b), &env, P, src, RV32REC_BLOCK_INSNS, &words,
+		&covered, eb, &nb, NULL);
+	rv32rec_relax_long = 0;
+	ma = meta;
 
 	/* Branches without marks out of range: the second emission is the
 	   final one, the same as every branch long from the start. */
@@ -413,25 +511,25 @@ static void room_choice_check(void)
 	CHECK(seen);
 }
 
-/* With compression, the tail's jumps back to 40 loads are farther than
-   c.j reaches; they are jal from the first emission, so the block is
-   emitted once. */
+/* With compression, the tail's jumps back to 24 loads are farther than
+   c.j reaches; they are jal from the first emission, so the block (with
+   its tail within a branch's reach) is emitted once. */
 static void jump_back_check(void)
 {
 	static uint8_t a[65536] __attribute__((aligned(16)));
 	static struct rv32rec_exit ea[RV32REC_MAX_EXITS];
-	uint32_t src[40];
+	uint32_t src[24];
 	unsigned words, covered, na, passes = rv32rec_relax_passes;
 	size_t la;
 
-	for (unsigned i = 0; i < 40; i++)
+	for (unsigned i = 0; i < 24; i++)
 		src[i] = LW(T0 + i % 5, T0 + (i + 2) % 5);
 	name = "jump back";
 	env.rvc = 1;
 	memset(&meta, 0, sizeof(meta));
-	la = rv32rec_translate(a, sizeof(a), &env, P, src, 40, &words, &covered, ea, &na, NULL);
+	la = rv32rec_translate(a, sizeof(a), &env, P, src, 24, &words, &covered, ea, &na, NULL);
 	env.rvc = 0;
-	CHECK(la > 2048 && words > 32 && rv32rec_relax_passes == passes);
+	CHECK(la > 2048 && la < 4096 && words >= 23 && rv32rec_relax_passes == passes);
 }
 
 /* Each form reaches exactly its range from its own pc, and one halfword
@@ -484,6 +582,473 @@ static void relax_range_check(void)
 			== wrap[i].want);
 }
 
+/* A register move as add rd, zero, rs (rv32rec_gen.c move_form()), or w */
+static uint32_t move_form(uint32_t w)
+{
+	uint32_t op = w & 0x7f, rd = w >> 7 & 31, f3 = w >> 12 & 7;
+	uint32_t rs1 = w >> 15 & 31, rs2 = w >> 20 & 31, f7 = w >> 25, rs = 0;
+
+	if (!rd || (f3 != 0 && f3 != 4 && f3 != 6))
+		return w;
+	if (op == 0x13 && !(w >> 20))
+		rs = rs1;
+	else if (op == 0x33 && (!f7 || (f7 == 0x20 && !f3)))
+		rs = !rs2 ? rs1 : !rs1 && !f7 ? rs2 : 0;
+	return rs ? rs << 20 | rd << 7 | 0x33 : w;
+}
+
+/* emit() writes the general compressor's 16-bit form of a word when it
+   has one, else c.mv for a register move, else the word: ALU, shift,
+   load, store and LUI words over their register fields and immediate
+   edges. */
+static void emit_form_check(void)
+{
+	static const uint32_t ops[] = { 0x13, 0x33, 0x03, 0x23, 0x37, 0x73 };
+	static const int32_t imms[] = { 0, 1, 2, 4, 31, 32, -32, -33, 63, 64, 124,
+		128, 252, 255, 256, 508, 512, 1020, 1024, -1, -16, -512, -2048, 2047 };
+	static const uint32_t f7s[] = { 0, 0x20, 0x01, 0x30, 0x04 };
+	uint8_t out[8];
+	unsigned long n = 0;
+
+	name = "emit form";
+	for (unsigned o = 0; o < sizeof(ops) / sizeof(*ops); o++)
+		for (uint32_t f3 = 0; f3 < 8; f3++)
+			for (uint32_t rd = 0; rd < 32; rd++)
+				for (uint32_t rs1 = 0; rs1 < 32; rs1++)
+					for (unsigned k = 0; k < 32 + sizeof(imms) / sizeof(*imms); k++) {
+						uint32_t w, hi;
+						uint16_t c;
+						size_t len;
+
+						/* register rs2 with each funct7, or an immediate */
+						if (k < 32)
+							hi = f7s[k % 5] << 25 | k << 20;
+						else
+							hi = (uint32_t)imms[k - 32] << 20;
+						/* For a store, the rd field holds offset bits. */
+						if (ops[o] == 0x37)
+							w = (uint32_t)imms[k % (sizeof(imms) / sizeof(*imms))] << 12
+								| rd << 7;
+						else
+							w = hi | rs1 << 15 | f3 << 12 | rd << 7;
+						w |= ops[o];
+						if (ops[o] == 0x73 && (rd || rs1 || f3))
+							continue;
+						c = rv32rec_rvc_compress(w);
+						if (!c)
+							c = rv32rec_rvc_compress(move_form(w));
+						len = rv32rec_emit_try(out, w);
+						if (c)
+							CHECK(len == 2 && (out[0] | out[1] << 8) == c);
+						else
+							CHECK(len == 4 && (out[0] | out[1] << 8 | out[2] << 16
+								| (uint32_t)out[3] << 24) == w);
+						n++;
+					}
+	CHECK(n > 1000000);
+}
+
+/* patch() of the 16-bit forms keeps the branch and its register: c.beqz
+   and c.bnez for each of x8-x15 and c.j, at every offset in reach, at both
+   halfword positions. */
+static void relax_short_check(void)
+{
+	static uint8_t buf[8192] __attribute__((aligned(4)));
+
+	name = "relax short";
+	for (unsigned a = 0; a < 4; a += 2) {
+		uint8_t *at = buf + 4096 + a;
+
+		for (uint32_t f3 = 0; f3 < 2; f3++)
+			for (uint32_t r = 8; r < 16; r++)
+				for (long off = -256; off < 256; off += 2) {
+					uint32_t i = (uint32_t)off & 0x1fff;
+
+					CHECK(rv32rec_relax_try(at, f3 << 12 | r << 15 | 0x63, 0, off) == 0);
+					CHECK(rv32rec_rvc_expand(*(uint16_t *)at)
+						== ((i >> 12 & 1) << 31 | (i >> 5 & 63) << 25 | r << 15
+						| f3 << 12 | (i >> 1 & 15) << 8 | (i >> 11 & 1) << 7 | 0x63));
+				}
+		for (long off = -2048; off < 2048; off += 2) {
+			uint32_t i = (uint32_t)off & 0x1fffff;
+
+			CHECK(rv32rec_relax_try(at, 0x6f, 0, off) == 0);
+			CHECK(rv32rec_rvc_expand(*(uint16_t *)at)
+				== ((i >> 20 & 1) << 31 | (i >> 1 & 0x3ff) << 21 | (i >> 11 & 1) << 20
+				| (i >> 12 & 0xff) << 12 | 0x6f));
+		}
+	}
+}
+
+/* T1 with the long tail forms: two guarded loads, then stores that put
+   the guard's tail paths out of branch range */
+static void t1_long_check(void)
+{
+	static uint8_t a[65536] __attribute__((aligned(16)));
+	static struct rv32rec_exit ea[RV32REC_MAX_EXITS];
+	static uint32_t src[122];
+	unsigned words, covered, na;
+
+	src[0] = i_op(0x23, T0 + 4, T0, 0);
+	src[1] = i_op(0x23, T0 + 4, T1, 4);
+	for (unsigned i = 2; i < 120; i++)
+		src[i] = i_op(0x2b, T0 + 6, T0, 4 * i);
+	src[120] = 0x1000ffff;
+	src[121] = 0;
+	name = "t1 long";
+	env.t1 = 1;
+	env.t1_fail = 0x58006000;
+	for (int far = 0; far < 2; far++)
+		for (int rvc = 0; rvc < 2; rvc++) {
+			rv32rec_tail_far = far;
+			env.rvc = rvc;
+			memset(&meta, 0, sizeof(meta));
+			CHECK(rv32rec_translate(a, sizeof(a), &env, P, src, 122, &words, &covered,
+				ea, &na, NULL) && words == 122);
+		}
+	rv32rec_tail_far = 0;
+	env.rvc = 0;
+	env.t1 = 0;
+}
+
+/* A built store slow path with T1 facts live: two hp slots saved, four
+   guest registers reloaded, a pending load, the dirty exit, far calls,
+   RVC off; it fits RV32REC_SLOW_MAX and writes nothing past its size. The
+   same path 4 bytes on in a room of its size has the same bytes; with 4
+   bytes less, nothing is built or written past the room. */
+static void t1_store_build_check(void)
+{
+	static uint8_t stub[64] __attribute__((aligned(4)));
+	static uint8_t out[RV32REC_SLOW_MAX + 64] __attribute__((aligned(4)));
+	uint8_t *d = stub + RV32REC_STUB_BYTES;
+	uint64_t cache = 0;
+	const int8_t tags[8] = { 32 + 4, 32 + 5, -1, -1, 8, 9, 10, 11 };
+	uint32_t pc = P, next = P + 8;
+	size_t n;
+
+	name = "t1 store build";
+	memset(stub, 0, sizeof(stub));
+	memset(out, 0xa5, sizeof(out));
+	for (unsigned k = 0; k < 8; k++)
+		cache |= (uint64_t)(tags[k] + 1) << (6 * k);
+	d[0] = 1 | 2 << 4;		/* RV32_CALL_STORE, SW */
+	d[1] = 0;
+	d[2] = 28 | 1 << 5;		/* value in t3, exit */
+	d[3] = 5;			/* load pending to a1 */
+	d[4] = 255;
+	for (unsigned k = 0; k < 6; k++)
+		d[5 + k] = cache >> (8 * k);
+	d[11] = 0xf0;			/* back to the stub - 32 */
+	d[12] = 0xff;
+	d[13] = 0;
+	memcpy(d + 14, &pc, 4);
+	memcpy(d + 18, &next, 4);
+	env.rvc = 0;
+	/* T1 may be off when the path is built: the same code, two slots
+	   saved to the stack and loaded back. */
+	for (int t1 = 1; t1 >= 0; t1--) {
+		static uint8_t first[RV32REC_SLOW_MAX];
+		unsigned saves = 0, loads = 0;
+
+		env.t1 = t1;
+		memset(out, 0xa5, sizeof(out));
+		n = rv32rec_slow_build(out, sizeof(out), &env, stub);
+		CHECK(n && n <= RV32REC_SLOW_MAX);
+		for (size_t k = n; k < sizeof(out); k++)
+			CHECK(out[k] == 0xa5);
+		for (size_t k = 0; k + 4 <= n; k += 4) {
+			uint32_t w;
+
+			memcpy(&w, out + k, 4);
+			/* sw x, 4j(sp) and lw x, 4j(sp) */
+			saves += (w & 0x000fffff & ~0xf80u) == 0x00012023 && (w >> 25) == 0;
+			loads += (w & 0x000fffff & ~0xf80u) == 0x00012003 && (w >> 20) < 16;
+		}
+		CHECK(saves == 2 && loads == 2);
+		if (t1)
+			memcpy(first, out, n);
+		else
+			CHECK(!memcmp(first, out, n));
+		memset(out, 0xa5, sizeof(out));
+		CHECK(rv32rec_slow_build(out + 4, n, &env, stub) == n);
+		CHECK(!memcmp(out + 4, first, n) && out[n + 4] == 0xa5);
+		memset(out, 0xa5, sizeof(out));
+		CHECK(!rv32rec_slow_build(out, n - 4, &env, stub));
+		for (size_t k = n - 4; k < sizeof(out); k++)
+			CHECK(out[k] == 0xa5);
+	}
+	env.t1 = 0;
+}
+
+/* The largest T1 blocks: a guard on every other load or store of a full
+   window (a guarded store takes two slow entries), all layouts */
+static void t1_max_block_check(void)
+{
+	static uint8_t a[1 << 20] __attribute__((aligned(16)));
+	static struct rv32rec_exit ea[RV32REC_MAX_EXITS];
+	static uint32_t src[RV32REC_BLOCK_INSNS];
+	unsigned words, covered, na;
+
+	name = "t1 max block";
+	env.t1 = 1;
+	env.t1_fail = 0x58006000;
+	env.ram = 0x60000000;
+	for (unsigned pat = 0; pat < 4; pat++) {
+		uint32_t op = pat < 2 ? 0x23 : 0x2b;
+
+		for (unsigned i = 0; i < RV32REC_BLOCK_INSNS; i++)
+			src[i] = pat & 1 ? (i % 2 ? i_op(op, T0, T0, 4) : i_op(op, T0, T1, 0))
+				: i % 3 == 0 ? i_op(op, T0, T1, 0) : i % 3 == 1 ? i_op(op, T0, T2, 4)
+				: i_op(0x09, T0, T0, 8);
+		for (int far = 0; far < 2; far++)
+			for (int rvc = 0; rvc < 2; rvc++)
+				for (int lazy = 0; lazy < 2; lazy++) {
+					rv32rec_tail_far = far;
+					env.rvc = rvc;
+					env.lazy = lazy;
+					memset(&meta, 0, sizeof(meta));
+					CHECK(rv32rec_translate(a, sizeof(a), &env, P, src,
+						RV32REC_BLOCK_INSNS, &words, &covered, ea, &na, NULL)
+						&& words >= RV32REC_BLOCK_INSNS - 1);
+				}
+	}
+	rv32rec_tail_far = 0;
+	env.rvc = env.lazy = 0;
+	env.t1 = 0;
+	env.ram = 0x60000000;
+}
+
+/* JR ra with each slot kind after 0, 4 or 8 words, at 0, 1 and 2 code cache
+   ways, RVC off and on, normal relaxation, a full mark table and all long
+   forms: for every room from 64 to 2048 bytes the output stays inside it. */
+static void jrc_room_check(void)
+{
+    static uint8_t out[2048 + 1024] __attribute__((aligned(16)));
+    static struct rv32rec_exit exits[RV32REC_MAX_EXITS];
+    const uint32_t slots[] = {0, ADDU(T0, T1, T2), SW(T0, T1), LW(T0, T1),
+        RTPS, SWL(T0, T1, 1), SWC2(1, T1), ADD(T0, T1, T2)};
+    uint32_t src[20];
+    unsigned complete = 0;
+
+    env.jrc_site = 0x58008000;
+    for (unsigned ways = 0; ways <= 2; ways++)
+    for (unsigned rvc = 0; rvc < 2; rvc++)
+    for (unsigned mode = 0; mode < 3; mode++)
+    for (unsigned pre = 0; pre <= 8; pre += 4)
+    for (unsigned slot = 0; slot < sizeof(slots) / sizeof(slots[0]); slot++) {
+        unsigned n = 0;
+
+        env.jrc_ways = ways;
+        env.rvc = rvc;
+        rv32rec_relax_long = mode == 2;
+        rv32rec_relax_marks = mode == 1 ? 8 : 1024;
+        for (; n < pre; n++)
+            src[n] = n % 2 ? LW(31, T1) : ADDU(T0, T1, T2);
+        src[n++] = JR(31);
+        src[n++] = slots[slot];
+        for (unsigned room = 64; room <= 2048; room += 4) {
+            unsigned words, covered, nexits;
+            size_t len;
+
+            memset(out, 0xa5, sizeof(out));
+            memset(&meta, 0, sizeof(meta));
+            len = rv32rec_translate(out, room, &env, P, src, n, &words, &covered,
+                exits, &nexits, NULL);
+            CHECK(len <= room);
+            for (unsigned k = room; k < sizeof(out); k++)
+                CHECK(out[k] == 0xa5);
+            complete += words == n;
+        }
+    }
+    CHECK(complete);
+    rv32rec_relax_long = 0;
+    rv32rec_relax_marks = 1024;
+    env.jrc_ways = 0;
+    env.rvc = 0;
+}
+
+/* Bounded emission: env addresses moved by the low bits in eb_add (two-instruction
+   li), the BIOS check pc, stalls, RVC and the emission mode (0 normal, 1 8-mark
+   table, 2 all long forms) */
+static uint32_t eb_add, eb_bios;
+static unsigned eb_stalls, eb_rvc, eb_mode;
+static uint32_t eb_seed = 0x2545f491;
+/* Rooms where a retried emission kept fewer words */
+static unsigned eb_short;
+
+static uint32_t eb_rand(void)
+{
+    eb_seed ^= eb_seed << 13;
+    eb_seed ^= eb_seed >> 17;
+    eb_seed ^= eb_seed << 5;
+    return eb_seed;
+}
+
+static void eb_env(const struct rv32rec_env *base)
+{
+    static uint8_t cycles[64];
+
+    for (unsigned k = 0; k < 64; k++)
+        cycles[k] = k % 3 ? 2 + k * 7 % 40 : 0;
+    env = *base;
+    env.dirty += eb_add;
+    for (unsigned k = 0; k < 5; k++)
+        env.load[k] += eb_add;
+    for (unsigned k = 0; k < 3; k++)
+        env.store[k] += eb_add;
+    for (unsigned k = 0; k < 4; k++)
+        env.cop2[k] += eb_add;
+    env.stall_add += eb_add;
+    env.cop2_mem[0] += eb_add;
+    env.cop2_mem[1] += eb_add;
+    env.store_partial[0] += eb_add;
+    env.store_partial[1] += eb_add;
+    env.page_code += eb_add;
+    env.ram += eb_add;
+    env.budget += eb_add;
+    env.fault += eb_add;
+    env.pend += eb_add;
+    env.blocks += eb_add;
+    env.gte_known = 0x58004000 + eb_add;
+    env.stall = 0x40000600 + eb_add;
+    env.stall_cmd = 0x40000610 + eb_add;
+    for (unsigned k = 0; k < 2; k++) {
+        env.stall_at[k] = 0x40000620 + 16 * k + eb_add;
+        env.stall_cmd_at[k] = 0x40000640 + 16 * k + eb_add;
+    }
+    env.gte_cycles = cycles;
+    env.bios_check = eb_bios;
+    env.stalls = eb_stalls;
+    env.rvc = eb_rvc;
+    rv32rec_relax_long = eb_mode == 2;
+    rv32rec_relax_marks = eb_mode == 1 ? 8 : 1024;
+}
+
+/* Translates src at every room from 64 to 1024 bytes: nothing is written past
+   the room. Returns the rooms that took all words. */
+static unsigned eb_case(const struct rv32rec_env *base, const uint32_t *src, unsigned n)
+{
+    static uint8_t out[1024 + 1024] __attribute__((aligned(16)));
+    static struct rv32rec_exit exits[RV32REC_MAX_EXITS];
+    unsigned complete = 0;
+
+    eb_env(base);
+    for (unsigned room = 64; room <= 1024; room += 4) {
+        unsigned words = 0, covered, nexits, retries = rv32rec_emit_drops;
+        size_t len;
+
+        memset(out, 0xa5, sizeof(out));
+        memset(&meta, 0, sizeof(meta));
+        len = rv32rec_translate(out, room, &env, P, src, n, &words, &covered,
+            exits, &nexits, NULL);
+        CHECK(len <= room);
+        for (unsigned k = room; k < sizeof(out); k++)
+            CHECK(out[k] == 0xa5);
+        CHECK(words <= n);
+        complete += len && words == n;
+        eb_short += rv32rec_emit_drops > retries && len && words < n;
+    }
+    return complete;
+}
+
+/* A branch, its slot and a short tail after pre words. pre_kind 0: ADDU to
+   r8 and up (cached registers), 1: loads (pending). */
+static unsigned eb_src(uint32_t *src, unsigned pre, unsigned pre_kind, uint32_t br,
+    uint32_t slot)
+{
+    unsigned n = 0;
+
+    for (unsigned k = 0; k < pre; k++)
+        src[n++] = pre_kind ? LW(8 + k, 29) : ADDU(8 + k, 16, 17);
+    src[n++] = br;
+    src[n++] = slot;
+    src[n++] = ADDU(T0, T1, T2);
+    src[n++] = JR(31);
+    src[n++] = 0;
+    return n;
+}
+
+/* Emission bounded by the output end, for any env, words and mode:
+   - fixed cases: blocks 0x500004a0 and BIOS check 0x800300c0 with JALR and
+     SWL; SWL 32767(t1) after 0, 4 and 8 cached registers; BEQ with LWL
+     0x800(sp) and JALR with SWL 0x800(sp) after 8 cached registers;
+   - each branch kind with each slot kind, RVC off and on, all modes, after 0
+     or 8 cached registers, env addresses moved by 0xffc;
+   - seeded random cases: env low bits, BIOS pc, stalls, RVC, mode, prefix,
+     branch and a memory slot with a random offset and base.
+   Emissions past the end are dropped and retried with fewer words. */
+static void emit_bound_check(void)
+{
+    const struct rv32rec_env base = env;
+    const uint32_t brs[] = {JR(31), r_op(9, 0, 31, 0x09), BEQ(8, 9, 3), i_op(0x05, 8, 9, 3),
+        BEQ(8, 9, (uint16_t)-40), 0x08000000 | (P + 0x400) >> 2, JAL(P + 0x400),
+        i_op(0x01, 8, 0, 3)};
+    const uint32_t slots[] = {0, ADDU(T0, T1, T2), SW(T0, T1), LW(T0, T1), RTPS,
+        SWL(T0, T1, 1), SWR(T0, T1, 1), SWC2(1, T1), LWC2(1, T1), ADD(T0, T1, T2), MFLO(8),
+        i_op(0x22, T1, T0, 1)};
+    static const uint8_t mops[] = {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x28, 0x29,
+        0x2a, 0x2b, 0x2e, 0x32, 0x3a};
+    const uint32_t jalr = r_op(9, 0, 31, 0x09);
+    uint32_t src[24];
+    unsigned n, complete = 0, retries = rv32rec_emit_drops;
+
+    eb_stalls = 0;
+    eb_rvc = 0;
+    eb_mode = 2;
+    eb_add = 0;
+    eb_bios = 0x800300c0;
+    {
+        struct rv32rec_env b = base;
+
+        b.blocks = 0x500004a0;
+        n = eb_src(src, 0, 0, jalr, SWL(T0, T1, 1));
+        complete += eb_case(&b, src, n);
+        for (unsigned pre = 0; pre <= 8; pre += 4) {
+            n = eb_src(src, pre, 0, jalr, i_op(0x2a, T1, T0, 0x7fff));
+            complete += eb_case(&b, src, n);
+        }
+    }
+    eb_add = 0x4a0;
+    eb_mode = 0;
+    n = eb_src(src, 8, 0, BEQ(8, 9, 3), i_op(0x22, 29, T0, 0x800));
+    complete += eb_case(&base, src, n);
+    eb_mode = 2;
+    n = eb_src(src, 8, 0, jalr, i_op(0x2a, 29, T0, 0x800));
+    complete += eb_case(&base, src, n);
+    CHECK(rv32rec_emit_drops > retries && eb_short);
+
+    eb_add = 0xffc;
+    eb_bios = 0x80030ac0;
+    for (unsigned b = 0; b < sizeof(brs) / sizeof(brs[0]); b++)
+    for (eb_rvc = 0; eb_rvc < 2; eb_rvc++)
+    for (eb_mode = 0; eb_mode < 3; eb_mode++)
+    for (unsigned pre = 0; pre <= 8; pre += 8)
+    for (unsigned slot = 0; slot < sizeof(slots) / sizeof(slots[0]); slot++) {
+        n = eb_src(src, pre, 0, brs[b], slots[slot]);
+        complete += eb_case(&base, src, n);
+    }
+
+    for (unsigned k = 0; k < 300; k++) {
+        unsigned op = mops[eb_rand() % sizeof(mops)], rt = op >= 0x30 ? 1 : T0;
+        uint32_t imm = eb_rand() & 0xffff;
+
+        if (op == 0x21 || op == 0x25 || op == 0x29)
+            imm &= ~1u;
+        eb_add = eb_rand() & 0xffc;
+        eb_bios = eb_rand() & 1 ? ~0u : 0x80000000 | (eb_rand() & 0x1ffffc);
+        eb_stalls = eb_rand() & 1;
+        eb_rvc = eb_rand() & 1;
+        eb_mode = eb_rand() % 3;
+        n = eb_src(src, eb_rand() % 9, eb_rand() & 1, brs[eb_rand() % 8],
+            i_op(op, (const uint8_t[]){T1, 0, 29}[eb_rand() % 3], rt, imm));
+        complete += eb_case(&base, src, n);
+    }
+    CHECK(complete);
+    env = base;
+    rv32rec_relax_long = 0;
+    rv32rec_relax_marks = 1024;
+}
+
 int main(void)
 {
 	const struct rv32_site *st;
@@ -496,9 +1061,7 @@ int main(void)
 		env.store[k] = 0x40000300 + 16 * k;
 	for (unsigned k = 0; k < 4; k++)
 		env.cop2[k] = 0x40000400 + 16 * k;
-	env.hilo[0] = 0x40000500;
-	env.hilo[1] = 0x40000510;
-	env.gte = 0x40000520;
+	env.stall_add = 0x40000500;
 	env.gte_handler = gte_handler;
 	env.cop2_mem[0] = 0x40000530;
 	env.cop2_mem[1] = 0x40000540;
@@ -513,6 +1076,32 @@ int main(void)
 	env.bios_check = ~0u;
 	env.cu2 = 1;
 	rv32rec_meta = &meta;
+
+	/* cpu0-clock-c1 Rule B: a back edge with a newer GTE command than its
+	   header assumed makes the block go again; the second emission's
+	   metadata has no entry left from the first. */
+	{
+		const uint32_t src[] = { 0x48800000 | T0 << 16, ADDU(T2, T3, T4), RTPS,
+			BEQ(T1, T2, 0xfffd), ADDU(T3, T3, T4), ADDU(T2, T2, T4) };
+
+		static const uint8_t cyc[64] = { [0x01] = 15, [0x06] = 8 };
+
+		env.gte_cycles = cyc;
+		env.stalls = 1;
+		env.step = 0x1c000;
+		env.stall = env.stall_cmd = 0x40000510;
+		translate("back edge retry", src, 6);
+		env.stalls = 0;
+		env.step = 0;
+		env.stall = env.stall_cmd = 0;
+		env.gte_cycles = NULL;
+		for (unsigned i = 0; i < meta.nsite; i++)
+			for (unsigned j = i + 1; j < meta.nsite; j++)
+				CHECK(memcmp(&meta.site[i], &meta.site[j], sizeof(meta.site[i])));
+		for (unsigned i = 0; i < meta.nleave; i++)
+			for (unsigned j = i + 1; j < meta.nleave; j++)
+				CHECK(memcmp(&meta.leave[i], &meta.leave[j], sizeof(meta.leave[i])));
+	}
 
 	/* A slow load counts the instructions before it and runs during its
 	   own; the address register is cached there. */
@@ -663,7 +1252,7 @@ int main(void)
 		request(RET(SLOT, 0), P + 4);
 	}
 
-	/* MFLO in a delay slot: the stall helper runs in the slot. */
+	/* MFLO in a delay slot: the stall routine runs in the slot. */
 	{
 		const uint32_t src[] = { ADDU(T2, T3, T4), BEQ(T1, T2, 0x10), MFLO(T0) };
 
@@ -809,9 +1398,15 @@ int main(void)
 	}
 	room_check();
 	tail_check();
+	due_first_check();
+	fused_room_check();
 	room_choice_check();
 	jump_back_check();
 	relax_range_check();
+	relax_short_check();
+	jrc_room_check();
+	emit_bound_check();
+	emit_form_check();
 	step_check();
 	step_room_check();
 	/* The room bounds hold with every branch in its longest form. */
@@ -820,5 +1415,8 @@ int main(void)
 	step_room_check();
 	rv32rec_relax_long = 0;
 	plan_check();
+	t1_long_check();
+	t1_store_build_check();
+	t1_max_block_check();
 	return 0;
 }

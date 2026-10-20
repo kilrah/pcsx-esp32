@@ -18,10 +18,8 @@ enum rv32_call {
 	RV32_CALL_PARTIAL,	/* store_partial[] */
 	RV32_CALL_MFC2,		/* cop2[0], cop2[1] */
 	RV32_CALL_MTC2,		/* cop2[2], cop2[3] */
-	RV32_CALL_GTE,		/* gte */
 	RV32_CALL_LWC2,		/* cop2_mem[0] */
 	RV32_CALL_SWC2,		/* cop2_mem[1] */
-	RV32_CALL_HILO,		/* hilo[] */
 	RV32_CALL_FF,		/* ff */
 	/* Generated routines */
 	RV32_CALL_RESIDENT,	/* resident */
@@ -29,7 +27,10 @@ enum rv32_call {
 	RV32_CALL_SPAD_STORE,	/* spad_store[] */
 	RV32_CALL_STALL,	/* stall */
 	RV32_CALL_STALL_CMD,	/* stall_cmd */
+	RV32_CALL_STALL_ADD,	/* stall_add */
+	RV32_CALL_NCLIP,	/* nclip */
 	RV32_CALL_GTE_H,	/* the handler of a GTE command (gte_handler) */
+	RV32_CALL_RTPS,		/* rtps */
 	RV32_CALL_COUNT
 };
 
@@ -67,7 +68,6 @@ enum {
 	/* At a hit, returns to ra with a0 = the load value, or 0 after a
 	   store; otherwise to ra + 4 */
 	RV32_RES_HIT,
-	RV32_RES_STALL,		/* t1 nonzero: the caller runs the helper */
 };
 
 /* The instruction count passed in count */
@@ -88,6 +88,9 @@ enum {
 	RV32_CF_HOMES = 1 << 2,
 	/* Called with no load pending in generated code */
 	RV32_CF_EMPTY = 1 << 3,
+	/* After moving the cycle count, the callee sets s4 and *env->budget
+	   to the new budget */
+	RV32_CF_SETS_BUDGET = 1 << 4,
 };
 
 /* Host registers */
@@ -113,11 +116,11 @@ static const struct rv32_contract rv32_contract[RV32_CALL_COUNT] = {
 		RV32_N_TOTAL, 12, RV32_ST_ACCESS, RV32_ST_ACCESS, RV32_CLOBBER_C },
 	[RV32_CALL_STORE] = {
 		RV32_CC_T, RV32_CF_REGS | RV32_CF_BUDGET, RV32_RES_EXIT,
-		RV32_N_TOTAL, 13, RV32_ST_ACCESS, RV32_ST_ACCESS | RV32_ST_CODE,
+		RV32_N_TOTAL, 13, RV32_ST_ACCESS, RV32_ST_ACCESS | RV32_ST_CODE | RV32_ST_BUSY,
 		RV32_CLOBBER_C },
 	[RV32_CALL_PARTIAL] = {
 		RV32_CC_T, RV32_CF_REGS | RV32_CF_BUDGET, RV32_RES_EXIT,
-		RV32_N_TOTAL, 13, RV32_ST_ACCESS, RV32_ST_ACCESS | RV32_ST_CODE,
+		RV32_N_TOTAL, 13, RV32_ST_ACCESS, RV32_ST_ACCESS | RV32_ST_CODE | RV32_ST_BUSY,
 		RV32_CLOBBER_C },
 	[RV32_CALL_MFC2] = {
 		RV32_CC_T, RV32_CF_REGS | RV32_CF_BUDGET, RV32_RES_VALUE,
@@ -127,11 +130,6 @@ static const struct rv32_contract rv32_contract[RV32_CALL_COUNT] = {
 		RV32_CC_T, RV32_CF_REGS | RV32_CF_BUDGET, RV32_RES_NONE,
 		RV32_N_TOTAL, 13, RV32_ST_CP2 | RV32_ST_BUSY | RV32_ST_CYCLE | RV32_ST_EVENT,
 		RV32_ST_CP2 | RV32_ST_BUSY | RV32_ST_CYCLE, RV32_CLOBBER_C },
-	/* a1 = the command, a3 = its handler */
-	[RV32_CALL_GTE] = {
-		RV32_CC_T, RV32_CF_REGS | RV32_CF_BUDGET, RV32_RES_NONE,
-		RV32_N_TOTAL, 12, RV32_ST_CP2 | RV32_ST_BUSY | RV32_ST_CYCLE | RV32_ST_EVENT,
-		RV32_ST_CP2 | RV32_ST_BUSY | RV32_ST_CYCLE, RV32_CLOBBER_C },
 	[RV32_CALL_LWC2] = {
 		RV32_CC_T, RV32_CF_REGS | RV32_CF_BUDGET, RV32_RES_NONE,
 		RV32_N_TOTAL, 13, RV32_ST_ACCESS | RV32_ST_CP2 | RV32_ST_BUSY,
@@ -140,10 +138,6 @@ static const struct rv32_contract rv32_contract[RV32_CALL_COUNT] = {
 		RV32_CC_T, RV32_CF_REGS | RV32_CF_BUDGET, RV32_RES_EXIT,
 		RV32_N_TOTAL, 13, RV32_ST_ACCESS | RV32_ST_CP2 | RV32_ST_BUSY,
 		RV32_ST_ACCESS | RV32_ST_CODE | RV32_ST_CP2 | RV32_ST_BUSY, RV32_CLOBBER_C },
-	[RV32_CALL_HILO] = {
-		RV32_CC_T, RV32_CF_REGS | RV32_CF_BUDGET, RV32_RES_VALUE,
-		RV32_N_TOTAL, 12, RV32_ST_HILO | RV32_ST_BUSY | RV32_ST_CYCLE | RV32_ST_EVENT,
-		RV32_ST_CYCLE, RV32_CLOBBER_C },
 	/* a1 = the pass descriptor, a2 = s3, a3 = s4. Skipped passes go to
 	   the count, not the cycle. */
 	[RV32_CALL_FF] = {
@@ -157,28 +151,43 @@ static const struct rv32_contract rv32_contract[RV32_CALL_COUNT] = {
 		RV32_ST_GPR | RV32_ST_HILO | RV32_ST_CP0 | RV32_ST_CPU | RV32_ST_ACCESS,
 		RV32_ST_GPR | RV32_ST_CP0 | RV32_ST_CPU | RV32_ST_MEM | RV32_ST_CYCLE
 		| RV32_ST_EVENT,
-		RV32_CLOBBER_C | RV32_X(19) | RV32_X(20) | RV32_X(21) },
+		RV32_CLOBBER_C | RV32_X(19) | RV32_X(20) | RV32_X(9) },
 	/* a1 = the address, a2 = the store value; kept */
 	[RV32_CALL_SPAD_LOAD] = {
 		RV32_CC_U, 0, RV32_RES_HIT, RV32_N_NONE, 0, RV32_ST_MEM, 0,
-		RV32_X(1) | RV32_X(5) | RV32_X(6) | RV32_X(10) },
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(10) },
 	/* Also RAM through the write LUT, by page_code */
 	[RV32_CALL_SPAD_STORE] = {
 		RV32_CC_U, 0, RV32_RES_HIT, RV32_N_NONE, 0, RV32_ST_MEM | RV32_ST_CODE,
-		RV32_ST_MEM, RV32_X(1) | RV32_X(5) | RV32_X(6) | RV32_X(10) },
-	/* t0 = n; with no stall, sets gteBusyCycle to the cycle */
+		RV32_ST_MEM, RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(10) },
+	/* t0 (x14) = n; a stall adds its cycles to the cycle count; then sets
+	   gteBusyCycle to the cycle */
 	[RV32_CALL_STALL] = {
-		RV32_CC_T, 0, RV32_RES_STALL, RV32_N_PENDING, 5,
-		RV32_ST_BUSY | RV32_ST_CYCLE, RV32_ST_BUSY,
-		RV32_X(1) | RV32_X(5) | RV32_X(6) | RV32_X(7) },
-	/* t0 = n, a2 = the command's cycles; with no stall, sets gteBusyCycle
-	   to the cycle plus a2 */
+		RV32_CC_T, RV32_CF_SETS_BUDGET, RV32_RES_NONE, RV32_N_PENDING, 14,
+		RV32_ST_BUSY | RV32_ST_CYCLE | RV32_ST_EVENT, RV32_ST_BUSY | RV32_ST_CYCLE,
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(7) | RV32_X(20) },
+	/* t0 (x14) = n, a2 = the command's cycles; a stall adds its cycles to the
+	   cycle count; then sets gteBusyCycle to the cycle plus a2 */
 	[RV32_CALL_STALL_CMD] = {
-		RV32_CC_T, 0, RV32_RES_STALL, RV32_N_PENDING, 5,
-		RV32_ST_BUSY | RV32_ST_CYCLE, RV32_ST_BUSY,
-		RV32_X(1) | RV32_X(5) | RV32_X(6) | RV32_X(7) },
+		RV32_CC_T, RV32_CF_SETS_BUDGET, RV32_RES_NONE, RV32_N_PENDING, 14,
+		RV32_ST_BUSY | RV32_ST_CYCLE | RV32_ST_EVENT, RV32_ST_BUSY | RV32_ST_CYCLE,
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(7) | RV32_X(20) },
+	/* t1 (x15) = the cycles to add */
+	[RV32_CALL_STALL_ADD] = {
+		RV32_CC_T, RV32_CF_SETS_BUDGET, RV32_RES_NONE, RV32_N_NONE, 0,
+		RV32_ST_CYCLE | RV32_ST_EVENT, RV32_ST_CYCLE,
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(7) | RV32_X(20) },
+	/* NCLIP: MAC0 and FLAG; the pool registers stay */
+	[RV32_CALL_NCLIP] = {
+		RV32_CC_U, 0, RV32_RES_NONE, RV32_N_NONE, 0, RV32_ST_CP2, RV32_ST_CP2,
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(7) | RV32_X(10) | RV32_X(11)
+		| RV32_X(12) | RV32_X(13) },
 	/* a0 = &regs->CP2, a1 = the command */
 	[RV32_CALL_GTE_H] = {
+		RV32_CC_U, 0, RV32_RES_NONE, RV32_N_NONE, 0, RV32_ST_CP2, RV32_ST_CP2,
+		RV32_CLOBBER_C },
+	/* RTPS with sf = 1, lm = 0; clobbers as the handler it may call */
+	[RV32_CALL_RTPS] = {
 		RV32_CC_U, 0, RV32_RES_NONE, RV32_N_NONE, 0, RV32_ST_CP2, RV32_ST_CP2,
 		RV32_CLOBBER_C },
 };

@@ -540,9 +540,11 @@ esp_err_t pcsx_frontend_run(const char *path)
                 }
                 pcsx_profile_record(PCSX_PROFILE_WAIT, yield_us > start ? yield_us - start : 0);
 #if CONFIG_PCSX_RV32REC
-                uint32_t code_used, code_size, code_flushes, code_compiles;
-                rv32rec_code_usage(&code_used, &code_size, &code_flushes, &code_compiles);
-                pcsx_profile_code_cache(code_used, code_size, code_flushes, code_compiles);
+                uint32_t code_used, code_size, code_flushes, code_drops, code_compiles;
+                rv32rec_code_usage(&code_used, &code_size, &code_flushes, &code_drops,
+                        &code_compiles);
+                pcsx_profile_code_cache(code_used, code_size, code_flushes, code_drops,
+                        code_compiles);
 #endif
                 if (output_result == ESP_OK)
                     output_result = pcsx_profile_frame();

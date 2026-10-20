@@ -28,8 +28,11 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
     core memory functions.
   - RAM stores call the core memory functions for misaligned addresses,
     4 KiB pages with translated code, or cache isolation.
-  - `SWL` and `SWR` use C memory helpers in non-precise mode, including
-    branch delay slots. The helpers preserve partial-write order.
+  - In non-precise mode, including branch delay slots, `SWL` and `SWR`
+    merge their bytes into the aligned word in generated code: in the
+    first 2 MiB of KSEG0 on pages without translated code, and in the
+    KUSEG scratchpad in the block tail. Other addresses use C memory
+    helpers, which keep the order of the partial writes.
   - Loads, `LWL`, `LWR`, `MFC2`, and `CFC2` become RV32 code. When the
     next instruction uses the loaded register, the load stays pending in
     generated code for it, as in the interpreter's load delay. At exits,
@@ -43,20 +46,27 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
     branch in the interpreter.
   - `MULT`, `MULTU`, `DIV`, `DIVU`, `MFHI`, `MFLO`,
     `MTHI`, and `MTLO` become RV32 code, including the multiply and divide
-    stall and branch delay slots. `MFHI` and `MFLO` call a C function only
-    when they stall.
+    stall and branch delay slots. An `MFHI` or `MFLO` stall adds its cycles
+    in a shared routine.
   - In non-precise mode with CU2 enabled, GTE commands check the GTE
-    stall in a shared routine, then call their C handler. A stall uses
-    the C helper.
+    stall in a shared routine, then call their C handler.
     In non-precise mode, `LWC2` and `SWC2` of most GTE data registers
     access the first 2 MiB of KSEG0 and the KUSEG scratchpad in generated
-    code, with the store rules above. GTE stalls, other registers and
-    other addresses use C memory and COP2 helpers. These helpers preserve
-    GTE stalls and register side effects without opcode dispatch.
+    code, with the store rules above. Other registers and other
+    addresses use C memory and COP2 helpers. These helpers preserve GTE
+    stalls and register side effects without opcode dispatch.
+  - Generated code calls RV32-oriented handlers for `RTPS` and `RTPT`
+    with `sf` = 1, and for `MVMVA` with matrix 0-2 and translation `TR`,
+    `BK` or none. Registers and `FLAG` match the core's GTE. With every
+    matrix entry in [-2^14, 2^14) and the translation in [-2^30, 2^30),
+    a row of three products sums in 32 bits and no MAC overflow can
+    occur; other values run the core's handler. The interpreter uses the
+    core's GTE.
   - In non-precise mode with CU2 enabled, `MTC2` to `LZCS` and `MFC2`
-    from `LZCR` run in generated code. A GTE stall uses the C transfer
-    helper. Other COP2 register transfers use C helpers.
+    from `LZCR` run in generated code. Other COP2 register transfers use
+    C helpers.
   - Generated COP2 transfers check the GTE stall in a shared routine.
+    A stall adds its cycles to the cycle count there.
     A transfer skips the check where translation shows that it cannot
     stall: after another transfer, or at least the command's cycles in
     instructions after a GTE command on the same path. A skipped check
@@ -80,7 +90,8 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
     If a block starts with a request, the dispatcher runs that request
     without entering generated code, except for the guarded critical
     calls above. Linked arrivals still enter it.
-    Generated code calls C only for memory, COP2/GTE, and HI/LO stall helpers.
+    Generated code calls C only for memory and COP2 helpers and GTE
+    handlers.
   - With `PreciseExceptions`, loads, stores, COP2 instructions, `JR`, and
     `JALR` run in the interpreter. In this mode, enabled DCIC execution
     breakpoints also send all code to the interpreter; generated code
@@ -91,8 +102,9 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
     when `s3` reaches `s4`, the instruction count to the next event.
   - The count goes to `cycle` and `subCycle` at block exits and before
     operand helper calls, so I/O sees exact cycles.
-  - The next-event count is recomputed at generated-code entry, or when
-    a memory helper changes the cycle count or next event.
+  - The next-event count is recomputed at generated-code entry, when a
+    memory helper changes the cycle count or next event, and after a
+    GTE or `HI`/`LO` stall in the shared routines.
   - The GTE stall routines compute the cycle in 32 bits up to a
     `subCycleStep` of 2^22, and in 64 bits above it.
 - Generated code layout:
@@ -106,14 +118,21 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
     enters the next one at the body.
   - Exits with a constant target use 8-byte link slots: `jal` when near,
     `lui` and `jalr` when far. `JR` and `JALR` look up the block table.
+  - Each code region starts with a copy of the shared stall and
+    scratchpad routines. Blocks call the copy in their region with `jal`.
+  - Each block and step block starts with its size, so a region can be
+    walked when it is dropped.
 - Code outside RAM runs in the interpreter.
 - HLE callbacks use translated RAM blocks until the first guest branch or
   HLE op completes. Requests run one interpreter instruction, then JIT
   execution continues if that instruction did not complete the step.
   Pending loads use step blocks or one interpreter instruction.
   Precise mode, DCIC bit 23, and non-HLE callers use the interpreter.
-- The code cache is 12 MiB of PSRAM by default, configurable with
-  `CONFIG_PCSX_RV32REC_CODE_KB`. When it is full, all blocks are dropped.
+- The code cache is 13 MiB of PSRAM by default, configurable with
+  `CONFIG_PCSX_RV32REC_CODE_KB`. It is split into regions of up to 1 MiB.
+  Blocks fill one region after another; when the cache is full, the
+  next region is dropped whole (its blocks, step blocks, and the links
+  into them) and filled again. A cache of one region is flushed instead.
 - RAM writes drop the translated blocks of the written 4 KiB page and the
   links into them. Dependencies include load lookahead, requested
   instructions, and slots that determine a request.
@@ -131,6 +150,8 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
     interpreter inside the JIT callback loop. Calls excluded by its entry
     checks are not counted.
   - Word counts sum block spans since the last flush; overlaps count again.
+  - `GTE commands passed to gte.c`: commands whose RV32-oriented handler
+    found values outside its range and ran the core's handler.
 - At start, a self-test runs generated code and compares random ALU and
   branch programs with the interpreter. On failure, the interpreter is used.
 - Instruction cache emulation is off, as the interpreter and generated
