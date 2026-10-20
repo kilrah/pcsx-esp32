@@ -164,7 +164,13 @@ int  vout_flip_is_async(struct psx_gpu *gpu);
 void vout_set_config(const struct rearmed_cbs *config);
 
 // helpers
-#define VRAM_MEM_XY(vram_, x, y) &vram_[(y) * 1024 + (x)]
+#ifdef PCSX_VRAM_STRIDE
+// Port: VRAM rows PCSX_VRAM_STRIDE halfwords apart in memory
+#define VRAM_STRIDE PCSX_VRAM_STRIDE
+#else
+#define VRAM_STRIDE 1024
+#endif
+#define VRAM_MEM_XY(vram_, x, y) &vram_[(y) * VRAM_STRIDE + (x)]
 
 int  do_vram_copy_pre(struct psx_gpu *gpu, const uint32_t *params, int *cpu_cycles);
 int  do_vram_copy(uint16_t *vram, const uint32_t *ex_regs, const uint32_t *params);
@@ -178,6 +184,18 @@ static inline void do_vram_line(uint16_t *vram_, int x, int y,
     uint16_t *mem, int l, int is_read, uint32_t r6)
 {
   uint16_t *vram = VRAM_MEM_XY(vram_, x, y);
+#ifdef PCSX_VRAM_STRIDE
+  /* Port: columns from 1024 on are in the next row, as in unpadded VRAM */
+  if (unlikely(x + l > 1024)) {
+    if (x >= 1024)
+      do_vram_line(vram_, x - 1024, y + 1, mem, l, is_read, r6);
+    else {
+      do_vram_line(vram_, x, y, mem, 1024 - x, is_read, r6);
+      do_vram_line(vram_, 0, y + 1, mem + 1024 - x, x + l - 1024, is_read, r6);
+    }
+    return;
+  }
+#endif
   if (unlikely(is_read))
     memcpy(mem, vram, l * 2);
   else if (unlikely(r6))

@@ -303,7 +303,7 @@ static noinline void get_gpu_info(struct psx_gpu *gpu, uint32_t data)
 #endif
 
 // double, for overdraw/overscan guard + at least 1 page before
-#define VRAM_SIZE ((1024 * 512 * 2 * 2) + max(VRAM_ALIGN, 4096))
+#define VRAM_SIZE ((VRAM_STRIDE * 512 * 2 * 2) + max(VRAM_ALIGN, 4096))
 
 // vram ptr received from mmap/malloc/alloc (will deallocate using this)
 static uint16_t *vram_ptr_orig = NULL;
@@ -591,6 +591,11 @@ static noinline void start_vram_transfer(struct psx_gpu *gpu, uint32_t pos_word,
     gpu->status |= PSX_GPU_STATUS_IMG;
     // XXX: wrong for width 1
     gpu->gp0 = LE16TOH(mem[0]) | ((uint32_t)LE16TOH(mem[1]) << 16);
+#ifdef PCSX_VRAM_STRIDE
+    // Port: x 1024 is the start of the next row, as in unpadded VRAM
+    if (gpu->dma.x == 1023)
+      gpu->gp0 = LE16TOH(mem[0]) | ((uint32_t)LE16TOH(mem[VRAM_STRIDE - 1023]) << 16);
+#endif
     gpu->state.last_vram_read_frame = *gpu->state.frame_count;
   }
 

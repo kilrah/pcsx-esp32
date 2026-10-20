@@ -172,6 +172,22 @@ static inline int vertIdxOfHighestYCoord3(const T *Tptr)
 //   or 1 for second triangle of a quad (idx 1,2,3 of vbuf[]).
 //  Returns true if triangle should be rendered, false if not.
 ///////////////////////////////////////////////////////////////////////////////
+#ifdef PCSX_VRAM_STRIDE
+// Port: the span driver for the texels of the vertices, one wider each way
+// for the interpolation: the logical span when they pass column 1023
+static inline PP polyLogicalDriver(PP driver, const PolyVertex *vbuf, int n)
+{
+	s32 u0 = vbuf[0].tex.u, u1 = u0, v0 = vbuf[0].tex.v, v1 = v0;
+	for (int i = 1; i < n; i++) {
+		if (vbuf[i].tex.u < u0) u0 = vbuf[i].tex.u;
+		if (vbuf[i].tex.u > u1) u1 = vbuf[i].tex.u;
+		if (vbuf[i].tex.v < v0) v0 = vbuf[i].tex.v;
+		if (vbuf[i].tex.v > v1) v1 = vbuf[i].tex.v;
+	}
+	return logicalPolyDriver(driver, u0 - 1, u1 + 1, v0 - 1, v1 + 1);
+}
+#endif
+
 static bool polyUseTriangle(const PolyVertex *vbuf, int tri_num, const PolyVertex **vert_ptrs, s32 &x_off, s32 &y_off)
 {
 	// Using verts 0,1,2 or is this the 2nd pass of a quad (verts 1,2,3)?
@@ -380,7 +396,7 @@ void gpuDrawPolyF(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad
 /*----------------------------------------------------------------------
 gpuDrawPolyFT - Flat-shaded, textured poly
 ----------------------------------------------------------------------*/
-void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad,
+void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_quad,
 	PolyType ptype = POLYTYPE_FT)
 {
 	// r8/g8/b8 used if texture-blending & dithering is applied (24-bit light)
@@ -390,6 +406,11 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_qua
 
 	PolyVertex vbuf[4];
 	polyInitVertexBuffer(vbuf, packet, ptype, is_quad);
+#ifdef PCSX_VRAM_STRIDE
+	const PP gpuPolySpanDriver = polyLogicalDriver(gpuPolySpanDriverIn, vbuf, is_quad ? 4 : 3);
+#else
+	const PP gpuPolySpanDriver = gpuPolySpanDriverIn;
+#endif
 
 	int total_passes = is_quad ? 2 : 1;
 	int cur_pass = 0;
@@ -1060,10 +1081,15 @@ void gpuDrawPolyG(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad
 /*----------------------------------------------------------------------
 gpuDrawPolyGT - Gouraud-shaded, textured poly
 ----------------------------------------------------------------------*/
-void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad)
+void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_quad)
 {
 	PolyVertex vbuf[4];
 	polyInitVertexBuffer(vbuf, packet, POLYTYPE_GT, is_quad);
+#ifdef PCSX_VRAM_STRIDE
+	const PP gpuPolySpanDriver = polyLogicalDriver(gpuPolySpanDriverIn, vbuf, is_quad ? 4 : 3);
+#else
+	const PP gpuPolySpanDriver = gpuPolySpanDriverIn;
+#endif
 
 	int total_passes = is_quad ? 2 : 1;
 	int cur_pass = 0;

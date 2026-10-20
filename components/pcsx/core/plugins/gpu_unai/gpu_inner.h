@@ -310,7 +310,7 @@ static noinline void gpuTileDriverFn(le16_t *pDst, u16 data, u32 count,
 	// Plain fills may go to other hardware
 	if (!CF_MASKCHECK && !CF_BLEND && unai_fill && !ProgressiveInterlaceEnabled() &&
 	    gpu_unai.inn.ilace_mask <= 1 &&
-	    unai_fill((uint16_t *)gpu_unai.vram, (pDst - gpu_unai.vram) & 1023, inn.y0, count,
+	    unai_fill((uint16_t *)gpu_unai.vram, pDst - gpu_unai.vram - FRAME_OFFSET(0, inn.y0), inn.y0, count,
 	      inn.y1 - inn.y0, CF_MASKSET ? data | 0x8000 : data, gpu_unai.inn.ilace_mask + 1))
 		return;
 #endif
@@ -418,7 +418,7 @@ static noinline void gpuSpriteDriverFn(le16_t *pPixel, u32 count, const u8 *pTxt
 	for (; y0 < y1; ++y0, pPixel += FRAME_WIDTH, ++v0)
 	{
 	  if (y0 & li) continue;
-	  const u8 *pTxt = pTxt_base + ((v0 & v0_mask) * 2048);
+	  const u8 *pTxt = pTxt_base + ((v0 & v0_mask) * FRAME_BYTE_STRIDE);
 	  le16_t *pDst = pPixel;
 	  u32 u0 = u0_;
 	  u32 count1 = count;
@@ -468,7 +468,7 @@ static void SpriteMaybeAsm(le16_t *pPixel, u32 count, const u8 *pTxt_base,
   s32 lines = inn.y1 - inn.y0;
   u32 u1m = inn.u + count - 1, v1m = inn.v + lines - 1;
   if (u1m == (u1m & (inn.mask_v00u & 0xff)) && v1m == (v1m & (inn.mask_v00u >> 24))) {
-    const u8 *pTxt = pTxt_base + inn.v * 2048;
+    const u8 *pTxt = pTxt_base + inn.v * FRAME_BYTE_STRIDE;
     switch (CF) {
     case 0x20: sprite_driver_4bpp_asm (pPixel, pTxt + inn.u / 2, count, &inn); return;
     case 0x40: sprite_driver_8bpp_asm (pPixel, pTxt + inn.u,     count, &inn); return;
@@ -476,7 +476,7 @@ static void SpriteMaybeAsm(le16_t *pPixel, u32 count, const u8 *pTxt_base,
     }
   }
   if (v1m == (v1m & (inn.mask_v00u >> 24))) {
-    const u8 *pTxt = pTxt_base + inn.v * 2048;
+    const u8 *pTxt = pTxt_base + inn.v * FRAME_BYTE_STRIDE;
     switch (CF) {
     case 0x20: sprite_driver_4bpp_l0_std_asm(pPixel, pTxt, count, &inn); return;
     case 0x22: sprite_driver_4bpp_l0_st0_asm(pPixel, pTxt, count, &inn); return;
@@ -711,20 +711,20 @@ endpolynotextgou:
 			//           (UNAI originally used 16.16)
 			if (CF_TEXTMODE==1) {  //  4bpp (CLUT)
 				u32 tu = (l_u >> 10) & mask_v00u;
-				u32 tv =  l_v & (mask_v00u >> 13);
+				u32 tv =  TEXEL_ROW(l_v & (mask_v00u >> 13));
 				u8 rgb=((u8*)TBA_)[tv+(tu>>1)];
 				uSrc=le16_to_u16(CBA_[(rgb>>((tu&1)<<2))&0xf]);
 				if (!uSrc) goto endpolytext;
 			}
 			if (CF_TEXTMODE==2) {  //  8bpp (CLUT)
 				u32 tu = (l_u >> 10) & mask_v00u;
-				u32 tv =  l_v & (mask_v00u >> 13);
+				u32 tv =  TEXEL_ROW(l_v & (mask_v00u >> 13));
 				uSrc = le16_to_u16(CBA_[((u8*)TBA_)[tv+tu]]);
 				if (!uSrc) goto endpolytext;
 			}
 			if (CF_TEXTMODE==3) {  // 16bpp
 				u32 tu = (l_u >> 10) & mask_v00u;
-				u32 tv = (l_v >> 1) & (mask_v00u >> 14);
+				u32 tv = TEXEL_ROW((l_v >> 1) & (mask_v00u >> 14));
 				uSrc = le16_to_u16(TBA_[tv+tu]);
 				if (!uSrc) goto endpolytext;
 			}
@@ -911,5 +911,210 @@ const PP gpuPolySpanDrivers[1024] = {
 #undef TIBLOCK
 #undef TA
 #undef TA6
+
+#ifdef PCSX_VRAM_STRIDE
+///////////////////////////////////////////////////////////////////////////////
+// Port: spans for textured primitives whose texels or CLUT entries lie past
+// column 1023 of their row. They read VRAM by logical address: from column
+// 1024 on, the start of the next row, as in unpadded VRAM. Same steps as
+// gpuPolySpanFn and gpuSpriteDriverFn, with CF at run time.
+
+static struct {
+	int cf;
+	s32 tx, ty, cx, cy;  // texture page and CLUT in logical VRAM
+} logical;
+
+static inline uint_fast16_t logicalPixel(s32 x, s32 y)
+{
+	if (x >= 1024) { x -= 1024; y++; }
+	return le16_to_u16(gpu_unai.vram[FRAME_OFFSET(x, y)]);
+}
+
+// The texel of row v, texel column u (masked), through the CLUT for 4/8 bpp
+static inline uint_fast16_t logicalTexel(int textmode, u32 u, u32 v)
+{
+	s32 y = logical.ty + v;
+	if (textmode == 3)
+		return logicalPixel(logical.tx + u, y);
+	u32 b = textmode == 1 ? u >> 1 : u;  // byte column in the page
+	uint_fast16_t h = logicalPixel(logical.tx + (b >> 1), y);
+	u32 i = b & 1 ? h >> 8 : h & 0xff;
+	if (textmode == 1)
+		i = (i >> ((u & 1) << 2)) & 0xf;
+	return logicalPixel(logical.cx + i, logical.cy);
+}
+
+static inline uint_fast16_t logicalBlend(int mode, uint_fast16_t uSrc, uint_fast16_t uDst)
+{
+	switch (mode) {
+	case 0: return gpuBlending<0, false>(uSrc, uDst);
+	case 1: return gpuBlending<1, false>(uSrc, uDst);
+	case 2: return gpuBlending<2, false>(uSrc, uDst);
+	default: return gpuBlending<3, false>(uSrc, uDst);
+	}
+}
+
+static noinline void gpuPolySpanLogical(const gpu_unai_t &gpu_unai, le16_t *pDst, u32 count, s32 y)
+{
+	const int CF = logical.cf;
+	bool should_blend;
+	s16 DitherLut16[4];
+	// set for every CF: the compiler cannot see which ones it uses
+	uint_fast16_t uDst = 0, uSrc;
+	u32 l_u = gpu_unai.inn.u;         u32 l_v = gpu_unai.inn.v;
+	s32 l_u_inc = gpu_unai.inn.u_inc; s32 l_v_inc = gpu_unai.inn.v_inc;
+	u32 umask = gpu_unai.inn.mask_v00u & 0xff, vmask = gpu_unai.inn.mask_v00u >> 24;
+	u32 bgr0888 = gpu_unai.inn.bgr0888;
+	gcol_t l_gInc = gpu_unai.inn.gInc, l_gCol = gpu_unai.inn.gCol;
+	int pcounter = count - 1; // "repeat while positive" counter
+
+	if (CF_DITHER)
+		memcpy(DitherLut16, &gpu_unai.DitherLut16[y & 3][0], sizeof(DitherLut16));
+	if (CF_LIGHT && CF_GOURAUD) {
+		l_gInc.set_counter(-1);
+		l_gCol.set_counter(pcounter);
+	}
+	do
+	{
+		if (CF_MASKCHECK || CF_BLEND) { uDst = le16_to_u16(*pDst); }
+		if (CF_MASKCHECK) if (uDst&0x8000) { goto endpolytext; }
+
+		uSrc = logicalTexel(CF_TEXTMODE, (l_u >> 10) & umask, (l_v >> 10) & vmask);
+		if (!uSrc) goto endpolytext;
+
+		if (CF_DITHER && CF_LIGHT) {
+			int_fast16_t dv = DITHER_LKUP(DitherLut16, pDst);
+			if (CF_GOURAUD)
+				uSrc = gpuLightingTXTGouraudDither(uSrc, l_gCol, dv);
+			else
+				uSrc = gpuLightingTXTDither(uSrc, bgr0888, dv);
+		} else if (CF_LIGHT) {
+			if (CF_GOURAUD)
+				uSrc = gpuLightingTXTGouraud(uSrc, l_gCol);
+			else
+				uSrc = gpuLightingTXT(uSrc, bgr0888);
+		}
+		should_blend = uSrc & 0x8000;
+		if (CF_BLEND && should_blend)
+			uSrc = logicalBlend(CF_BLENDMODE, uSrc, uDst) | 0x8000;
+
+		if (CF_MASKSET) { *pDst = u16_to_le16(uSrc | 0x8000); }
+		else            { *pDst = u16_to_le16(uSrc);          }
+endpolytext:
+		pDst++;
+		l_u += l_u_inc;
+		l_v += l_v_inc;
+		if (CF_LIGHT && CF_GOURAUD) {
+			l_gCol += l_gInc;
+			l_gCol.get_counter(pcounter);
+		}
+		pcounter--;
+	}
+	while (pcounter >= 0);
+}
+
+static noinline void gpuSpriteDriverLogical(le16_t *pPixel, u32 count, const u8 *pTxt_base,
+	const gpu_unai_inner_t &inn)
+{
+	const int CF = logical.cf;
+	// set for every CF: the compiler cannot see which ones it uses
+	uint_fast16_t uSrc, uDst = 0;
+	bool should_blend;
+	u32 umask = inn.mask_v00u & 0xff, vmask = inn.mask_v00u >> 24;
+	u32 bgr0888 = gpu_unai.inn.bgr0888;
+	s32 y0 = inn.y0, y1 = inn.y1, li = inn.ilace_mask;
+	u32 v0 = inn.v;
+
+	for (; y0 < y1; ++y0, pPixel += FRAME_WIDTH, ++v0)
+	{
+	  if (y0 & li) continue;
+	  le16_t *pDst = pPixel;
+	  u32 u0 = inn.u;
+	  u32 count1 = count;
+	  do
+	  {
+		if (CF_MASKCHECK || CF_BLEND) { uDst = le16_to_u16(*pDst); }
+		if (CF_MASKCHECK) if (uDst&0x8000) { goto endsprite; }
+
+		uSrc = logicalTexel(CF_TEXTMODE, u0 & umask, v0 & vmask);
+		if (!uSrc) goto endsprite;
+
+		if (CF_LIGHT)
+			uSrc = gpuLightingTXT(uSrc, bgr0888);
+
+		should_blend = uSrc & 0x8000;
+		if (CF_BLEND && should_blend)
+			uSrc = logicalBlend(CF_BLENDMODE, uSrc, uDst) | 0x8000;
+
+		if (CF_MASKSET) { *pDst = u16_to_le16(uSrc | 0x8000); }
+		else            { *pDst = u16_to_le16(uSrc);          }
+endsprite:
+		u0++;
+		pDst++;
+	  }
+	  while (--count1);
+	}
+}
+
+// The texel columns u0 .. u1 and rows v0 .. v1 after the window masks: the
+// masked ends, or all of the mask when the range wraps
+static inline void logicalMasked(s32 &lo, s32 &hi, s32 mask)
+{
+	if (lo < 0 || (lo & ~mask) != (hi & ~mask)) {
+		lo = 0;
+		hi = mask;
+	} else {
+		lo &= mask;
+		hi &= mask;
+	}
+}
+
+// Whether the textured primitive with texels u0 .. u1 and v0 .. v1 (before the
+// masks) reads past column 1023; if so, the span state for the logical spans
+static bool logicalReads(s32 u0, s32 u1, s32 v0, s32 v1)
+{
+	int tmode = (gpu_unai.TEXT_MODE >> 5) - 1;  // 0: 4bpp, 1: 8bpp, 2: 16bpp
+	// as gpuSetTexture(): the window offset can move the page past 1023
+	s32 tx = ((gpu_unai.GPU_GP1 & 0x0F) << 6) + (gpu_unai.TextureWindow[0] >> (2 - tmode));
+	s32 coff = gpu_unai.inn.CBA - gpu_unai.vram;
+
+	logicalMasked(u0, u1, gpu_unai.TextureWindow[2]);
+	logicalMasked(v0, v1, gpu_unai.TextureWindow[3]);
+	if (tx + (u1 >> (2 - tmode)) <= 1023 &&
+	    (tmode == 2 || coff % FRAME_WIDTH + (tmode ? 256 : 16) <= 1024))
+		return false;
+	logical.tx = tx;
+	logical.ty = ((gpu_unai.GPU_GP1 & 0x10) << 4) + gpu_unai.TextureWindow[1];
+	logical.cx = coff % FRAME_WIDTH;
+	logical.cy = coff / FRAME_WIDTH;
+	return true;
+}
+
+// The logical span for a polygon, with CF from the span table; else driver
+static PP logicalPolyDriver(PP driver, s32 u0, s32 u1, s32 v0, s32 v1)
+{
+	if (!logicalReads(u0, u1, v0, v1))
+		return driver;
+	for (int i = 0; i < 1024; i++)
+		if (gpuPolySpanDrivers[i] == driver) {
+			logical.cf = i;
+			return gpuPolySpanLogical;
+		}
+	return driver;
+}
+
+// The logical span for a sprite; the sprite table holds CF bit 8 at bit 7
+static PS logicalSpriteDriver(PS driver, s32 u0, s32 u1, s32 v0, s32 v1)
+{
+	if (!logicalReads(u0, u1, v0, v1))
+		return driver;
+	for (int i = 0; i < 256; i++)
+		if (gpuSpriteDrivers[i] == driver) {
+			logical.cf = (i & 0x7f) | (i & 0x80) << 1;
+			return gpuSpriteDriverLogical;
+		}
+	return driver;
+}
+#endif
 
 #endif /* __GPU_UNAI_GPU_INNER_H__ */

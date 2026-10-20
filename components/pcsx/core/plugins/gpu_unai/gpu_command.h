@@ -51,7 +51,7 @@ void gpuSetTexture(u16 tpage)
 ///////////////////////////////////////////////////////////////////////////////
 INLINE void gpuSetCLUT(u16 clut)
 {
-	gpu_unai.inn.CBA = &gpu_unai.vram[(clut & 0x7FFF) << 4];
+	gpu_unai.inn.CBA = &gpu_unai.vram[FRAME_OFFSET((clut & 0x3F) << 4, (clut >> 6) & 0x1FF)];
 }
 
 #ifdef  ENABLE_GPU_NULL_SUPPORT

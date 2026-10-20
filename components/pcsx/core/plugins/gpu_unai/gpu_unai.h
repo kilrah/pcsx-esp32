@@ -220,11 +220,26 @@ static inline T Max3 (const T a, const T b, const T c)
 #define CHKMAX_X 1024
 #define CHKMAX_Y 512
 
+#ifdef PCSX_VRAM_STRIDE
+// Port: VRAM rows PCSX_VRAM_STRIDE halfwords apart (1056: 1024 + one cache line)
+#if PCSX_VRAM_STRIDE != 1056
+#error "TEXEL_ROW() is for 1056-halfword rows"
+#endif
+#define	FRAME_BUFFER_SIZE	(PCSX_VRAM_STRIDE*512*2)
+#define	FRAME_WIDTH			  PCSX_VRAM_STRIDE
+#define	FRAME_HEIGHT		  512
+#define	FRAME_OFFSET(x,y)	((y)*PCSX_VRAM_STRIDE+(x))
+#define FRAME_BYTE_STRIDE     (PCSX_VRAM_STRIDE*2)
+// Texel row offset from a row offset in 1024-halfword (2048-byte) rows
+#define TEXEL_ROW(b)          ((b) + ((b) >> 5))
+#else
 #define	FRAME_BUFFER_SIZE	(1024*512*2)
 #define	FRAME_WIDTH			  1024
 #define	FRAME_HEIGHT		  512
 #define	FRAME_OFFSET(x,y)	(((y)<<10)+(x))
 #define FRAME_BYTE_STRIDE     2048
+#define TEXEL_ROW(b)          (b)
+#endif
 #define FRAME_BYTES_PER_PIXEL 2
 
 static inline s32 GPU_DIV(s32 rs, s32 rt)

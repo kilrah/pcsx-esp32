@@ -73,7 +73,13 @@ void gpuDrawS(PtrUnion packet, const PS gpuSpriteDriver, s32 *w_out, s32 *h_out)
 	gpu_unai.inn.v = v0;
 	gpu_unai.inn.y0 = y0;
 	gpu_unai.inn.y1 = y1;
+#ifdef PCSX_VRAM_STRIDE
+	// Port: the logical span when the texels pass column 1023
+	logicalSpriteDriver(gpuSpriteDriver, u0, u0 + x1 - 1, v0, v0 + y1 - y0 - 1)
+		(Pixel, x1, (u8 *)gpu_unai.inn.TBA, gpu_unai.inn);
+#else
 	gpuSpriteDriver(Pixel, x1, (u8 *)gpu_unai.inn.TBA, gpu_unai.inn);
+#endif
 }
 
 void gpuDrawT(PtrUnion packet, const PT gpuTileDriver, s32 *w_out, s32 *h_out)

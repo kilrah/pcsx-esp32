@@ -42,7 +42,7 @@ void gpuLoadImage(PtrUnion packet)
 	gpu_unai.dma.py = 0;
 	gpu_unai.dma.x_end = w0;
 	gpu_unai.dma.y_end = h0;
-	gpu_unai.dma.pvram = &gpu_unai.vram[x0+(y0*1024)];
+	gpu_unai.dma.pvram = &gpu_unai.vram[FRAME_OFFSET(x0, y0)];
 
 	gpu_unai.GPU_GP1 |= 0x08000000;
 }
@@ -68,7 +68,7 @@ void gpuStoreImage(PtrUnion packet)
 	gpu_unai.dma.py = 0;
 	gpu_unai.dma.x_end = w0;
 	gpu_unai.dma.y_end = h0;
-	gpu_unai.dma.pvram = &gpu_unai.vram[x0+(y0*1024)];
+	gpu_unai.dma.pvram = &gpu_unai.vram[FRAME_OFFSET(x0, y0)];
 	
 	gpu_unai.GPU_GP1 |= 0x08000000;
 }
@@ -98,8 +98,8 @@ void gpuMoveImage(PtrUnion packet)
 		s32 i,j;
 	    for(j=0;j<h0;j++)
 		 for(i=0;i<w0;i++)
-		  psxVuw [(1024*((y1+j)&511))+((x1+i)&0x3ff)]=
-		   psxVuw[(1024*((y0+j)&511))+((x0+i)&0x3ff)];
+		  psxVuw [FRAME_OFFSET((x1+i)&0x3ff, (y1+j)&511)]=
+		   psxVuw[FRAME_OFFSET((x0+i)&0x3ff, (y0+j)&511)];
 	}
 	else if ((x0&1)||(x1&1))
 	{
@@ -167,7 +167,7 @@ void gpuClearImage(PtrUnion packet)
 
 	w0 += x0;
 	if (x0 < 0) x0 = 0;
-	if (w0 > FRAME_WIDTH) w0 = FRAME_WIDTH;
+	if (w0 > 1024) w0 = 1024;	// logical VRAM width
 	w0 -= x0;
 	if (w0 <= 0) return;
 	h0 += y0;

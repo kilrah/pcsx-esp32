@@ -413,6 +413,32 @@ static void CrosshairDimensions(int port, struct CrosshairInfo *info) {
    info->size_y = psx_h * (pl_rearmed_cbs.gpu_neon.enhancement_enable ? 2 : 1) * (4.0f / 3.0f) / 40.0f;
 }
 
+#ifdef PCSX_VRAM_STRIDE
+#if __has_include("esp_attr.h")
+#include "esp_attr.h"
+#endif
+#ifndef EXT_RAM_BSS_ATTR
+#define EXT_RAM_BSS_ATTR
+#endif
+
+// port: bytes of one line from ofs; past the end of its row the line goes on
+// at the start of the next row, as in unpadded VRAM. The buffer is in PSRAM.
+static const unsigned char *vram_line(const unsigned char *vram, int ofs, int bytes)
+{
+   static EXT_RAM_BSS_ATTR unsigned char line[3 * 1024];
+   const int row_b = PCSX_VRAM_STRIDE * 2;
+   int first = 2048 - ofs % row_b;
+
+   if (first >= bytes)
+      return vram + ofs;
+   if (bytes > (int)sizeof(line))
+      bytes = sizeof(line);
+   memcpy(line, vram + ofs, first);
+   memcpy(line + first, vram + ofs - ofs % row_b + row_b, bytes - first);
+   return line;
+}
+#endif
+
 static void vout_flip(const void *vram_, int vram_ofs, int bgr24,
       int x, int y, int w, int h, int dims_changed)
 {
@@ -442,6 +468,44 @@ static void vout_flip(const void *vram_, int vram_ofs, int bgr24,
          goto out;
    }
 
+#ifdef PCSX_VRAM_STRIDE
+   /* port: rows PCSX_VRAM_STRIDE halfwords apart; offsets wrap at 512 rows */
+   const int row_b = PCSX_VRAM_STRIDE * 2, vram_b = 512 * row_b;
+   sstride = row_b;
+   (void)vram_mask;
+   if (h >= vout_height * 3 / 2) {
+      sstride = 2 * row_b;
+      h /= 2;
+   }
+   h = min(h, vout_height);
+   dest += x * bytes_pp + y * dstride;
+
+   for (h1 = h; h1-- > 0; dest += dstride) {
+      bgr_to_fb(dest, enhres ? vram + vram_ofs : vram_line(vram, vram_ofs, w_blit * bytes_pp_s),
+         w_blit);
+      vram_ofs += sstride;
+      if (!enhres && vram_ofs >= vram_b)
+         vram_ofs -= vram_b;
+   }
+
+   hwrapped = vram_ofs % row_b + w * bytes_pp_s - 2048;
+   if (!enhres && hwrapped > 0) {
+      // this is super-rare so just fix-up
+      w_blit = hwrapped / bytes_pp_s;
+      vram_ofs -= h * sstride;
+      if (vram_ofs < 0)
+         vram_ofs += vram_b;
+      vram_ofs -= vram_ofs % row_b;
+      dest -= dstride * h;
+      dest += (w - hwrapped / bytes_pp_s) * bytes_pp;
+      for (h1 = h; h1-- > 0; dest += dstride) {
+         bgr_to_fb(dest, vram + vram_ofs, w_blit);
+         vram_ofs += sstride;
+         if (vram_ofs >= vram_b)
+            vram_ofs -= vram_b;
+      }
+   }
+#else
    if (h >= vout_height * 3 / 2) {
       sstride = 4096;
       h /= 2;
@@ -466,6 +530,7 @@ static void vout_flip(const void *vram_, int vram_ofs, int bgr24,
          vram_ofs = (vram_ofs + sstride) & 0xfffff;
       }
    }
+#endif
 
    if (current_fmt == RETRO_PIXEL_FORMAT_RGB565)
    for (port = 0; port < 2; port++) {

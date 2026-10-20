@@ -848,7 +848,13 @@ int SaveState(const char *file) {
 	memset(u.gpu_hdr.ulControl, 0, sizeof(u.gpu_hdr.ulControl));
 	GPU_freeze(1, &u.gpu_hdr, &vram);
 	SaveFuncs.write(f, &u.gpu_hdr, sizeof(u.gpu_hdr));
+#ifdef PCSX_VRAM_STRIDE
+	// port: the file keeps 1024-halfword rows
+	for (int y = 0; y < 512; y++)
+		SaveFuncs.write(f, vram + y * PCSX_VRAM_STRIDE, 1024*2);
+#else
 	SaveFuncs.write(f, vram, 1024*512*2);
+#endif
 
 	// spu
 	SPU_freeze(1, &u.spu_hdr, &spuram, u.spu_part2, psxRegs.cycle);
@@ -960,7 +966,12 @@ int LoadState(const char *file) {
 	SaveFuncs.read(f, &u.gpu_hdr, sizeof(u.gpu_hdr));
 	GPU_freeze(0, &u.gpu_hdr, &vram);
 	assert(vram);
+#ifdef PCSX_VRAM_STRIDE
+	for (int y = 0; y < 512; y++)
+		SaveFuncs.read(f, vram + y * PCSX_VRAM_STRIDE, 1024*2);
+#else
 	SaveFuncs.read(f, vram, 1024*512*2);
+#endif
 	gpuSyncPluginSR();
 
 	// spu

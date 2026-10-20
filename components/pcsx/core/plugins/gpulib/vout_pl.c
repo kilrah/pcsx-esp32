@@ -105,7 +105,7 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
   if (h > 256 && gpu->state.downscale_enable && (src_y & 1))
     src_y++;
 
-  offset = (src_y * 1024 + src_x) * 2;
+  offset = (src_y * VRAM_STRIDE + src_x) * 2;
   offset += src_x2 * bpp / 8;
 
   if (vout_flip_is_async(gpu)) {
