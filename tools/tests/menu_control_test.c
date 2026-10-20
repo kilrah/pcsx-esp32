@@ -73,37 +73,37 @@ void heap_caps_free(void *p)
     free(p);
 }
 
-bool p4_nano_audio_volume(int steps, int *db)
+bool p4_audio_volume(int steps, int *db)
 {
     return false;
 }
 
-bool p4_nano_audio_state(bool *on, const char **stretch)
+bool p4_audio_state(bool *on, const char **stretch)
 {
     return false;
 }
 
-int p4_nano_game_folders(char (*names)[P4_NANO_GAME_NAME], int max)
+int p4_game_folders(char (*names)[P4_GAME_NAME], int max)
 {
     return 0;
 }
 
-const char *p4_nano_game_path(void)
+const char *p4_game_path(void)
 {
     return "/sdcard/roms/Game/Game.cue";
 }
 
 /* Every slot holds a state. */
-long p4_nano_state_size(unsigned slot)
+long p4_state_size(unsigned slot)
 {
     return 1000;
 }
 
-void p4_nano_game(const char *folder)
+void p4_game(const char *folder)
 {
 }
 
-bool p4_nano_sd_ready(void)
+bool p4_sd_ready(void)
 {
     return true;
 }
@@ -112,28 +112,28 @@ void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
 {
 }
 
-bool p4_nano_setting_get(const char *key, char *value, size_t size)
+bool p4_setting_get(const char *key, char *value, size_t size)
 {
     return false;
 }
 
-bool p4_nano_setting_set(const char *key, const char *value)
+bool p4_setting_set(const char *key, const char *value)
 {
     return true;
 }
 
-esp_err_t p4_nano_lcd_menu_open(uint16_t *saved)
+esp_err_t p4_lcd_menu_open(uint16_t *saved)
 {
     memset(saved, 0, 320 * 240 * 2);
     return ESP_OK;
 }
 
-esp_err_t p4_nano_lcd_menu_present(const uint16_t *picture)
+esp_err_t p4_lcd_menu_present(const uint16_t *picture)
 {
     return ESP_OK;
 }
 
-void p4_nano_lcd_menu_close(const uint16_t *saved)
+void p4_lcd_menu_close(const uint16_t *saved)
 {
 }
 
@@ -163,21 +163,21 @@ static uint32_t menu_request(bool load, unsigned slot, bool keep)
 }
 
 #define pcsx_control_request_state menu_request
-#include "p4_nano_menu.c"
+#include "p4_menu.c"
 #undef pcsx_control_request_state
 
 /* Opens the menu and loads slot 0. */
 static void menu_load(void)
 {
-    assert(p4_nano_menu_toggle(0));
+    assert(p4_menu_toggle(0));
     for (int i = 0; i < 3; i++)
     {
-        assert(p4_nano_menu_input(PCSX_SERIAL_DOWN));
-        p4_nano_menu_input(0);
+        assert(p4_menu_input(PCSX_SERIAL_DOWN));
+        p4_menu_input(0);
     }
     assert(menu.items[menu.cursor] == ITEM_LOAD);
-    assert(p4_nano_menu_input(PCSX_SERIAL_A));
-    p4_nano_menu_input(0);
+    assert(p4_menu_input(PCSX_SERIAL_A));
+    p4_menu_input(0);
     assert(menu.pending == PENDING_LOAD);
 }
 
@@ -201,12 +201,12 @@ int main(int argc, char **argv)
         finish_prior = true;
     }
     menu_load();
-    p4_nano_menu_tick();
+    p4_menu_tick();
     assert(menu.pending == PENDING_LOAD && !pcsx_control_running());
     if (order == 1)
     {
         complete_current(ESP_OK);
-        p4_nano_menu_tick();
+        p4_menu_tick();
         assert(!menu.open && pcsx_control_running());
         puts("menu control 1 OK");
         return 0;
@@ -217,7 +217,7 @@ int main(int argc, char **argv)
         /* A console save finishes after the failed menu load. */
         assert(pcsx_control_request_state(false, 9, false));
         complete_current(ESP_OK);
-        p4_nano_menu_tick();
+        p4_menu_tick();
         assert(menu.open && menu.pending == PENDING_NONE && !pcsx_control_running());
         assert(!strcmp(menu.message, "Load slot 0 failed"));
         puts("menu control 2 OK");
@@ -230,7 +230,7 @@ int main(int argc, char **argv)
 
     pcsx_serial_parser_init(&parser);
     pcsx_serial_parse(&parser, (const uint8_t *)chunk, sizeof(chunk) - 1, &handler);
-    p4_nano_menu_tick();
+    p4_menu_tick();
     assert(menu.open && menu.pending == PENDING_NONE && !pcsx_control_running());
     assert(!strcmp(menu.message, "Load slot 0 failed"));
     puts("menu control 3 OK");

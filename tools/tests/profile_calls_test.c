@@ -222,8 +222,8 @@ static void locked_table(void)
 }
 
 static int running = 1;
-/* Loops each writer finished */
-static unsigned rounds[CORES];
+/* The epoch each writer read at the start of its last finished loop */
+static uint32_t done_epoch[CORES];
 
 static void *writer(void *arg)
 {
@@ -233,23 +233,24 @@ static void *writer(void *arg)
     mock_core = core;
     while (__atomic_load_n(&running, __ATOMIC_ACQUIRE))
     {
+        uint32_t e = __atomic_load_n(&epoch, __ATOMIC_ACQUIRE);
+
         site_a(buf, 16);
         site_c(copy, buf, 8);
-        __atomic_fetch_add(&rounds[core], 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&done_epoch[core], e, __ATOMIC_RELEASE);
     }
     return NULL;
 }
 
-/* Waits until every writer finished a loop that began after this call, so
-   each range holds calls also when the threads run late. */
+/* Waits until every writer finished a loop that began in this range's epoch,
+   so each range holds calls also when the threads run late. A count of loops
+   can include a loop that read the epoch from before the range. */
 static void wait_for_writers(void)
 {
-    unsigned start[CORES];
+    uint32_t e = __atomic_load_n(&epoch, __ATOMIC_RELAXED);
 
     for (unsigned core = 0; core < CORES; core++)
-        start[core] = __atomic_load_n(&rounds[core], __ATOMIC_ACQUIRE);
-    for (unsigned core = 0; core < CORES; core++)
-        while (__atomic_load_n(&rounds[core], __ATOMIC_ACQUIRE) - start[core] < 2)
+        while (__atomic_load_n(&done_epoch[core], __ATOMIC_ACQUIRE) != e)
             sched_yield();
 }
 

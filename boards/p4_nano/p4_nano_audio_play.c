@@ -29,7 +29,7 @@
 /* Samples needed past the last segment's end for a block, as the level
    below which play stops */
 #define WSOLA_NEED (AUDIO_BLOCK + SEEK + 1)
-#define COARSE 4
+#define COARSE AUDIO_WSOLA_COARSE
 
 void audio_queue_init(struct audio_queue *queue, int16_t *samples)
 {
@@ -94,6 +94,7 @@ float audio_queue_fill(struct audio_queue *queue)
 void audio_player_init(struct audio_player *player, enum audio_stretch stretch)
 {
     memset(player, 0, sizeof(*player));
+    player->dot = audio_dot;
     player->stretch = stretch;
     player->on = true;
     player->ratio = RATIO_ONE;
@@ -160,6 +161,15 @@ static uint32_t wsola_ratio(const struct audio_player *player, unsigned smooth)
     return target;
 }
 
+int32_t audio_dot(const int16_t *a, const int16_t *b, unsigned n)
+{
+    int32_t sum = 0;
+
+    for (unsigned i = 0; i < n; i++)
+        sum += a[i] * b[i];
+    return sum;
+}
+
 /* Normalized match of the template, larger is better: c * |c| / e. */
 static float score(int32_t c, int32_t e)
 {
@@ -168,14 +178,18 @@ static float score(int32_t c, int32_t e)
 
 /* The start in player->range, from first to last, that matches
    player->match best: a search on 4x decimated samples, then +-3 around
-   the best at full rate. Ties keep the one nearest to nominal. */
-static unsigned best_start(const struct audio_player *player, unsigned first, unsigned last,
+   the best at full rate. Ties keep the one nearest to nominal. Each
+   start's energy comes from the last one's: the sample entering is added,
+   the one leaving taken off. */
+static unsigned best_start(struct audio_player *player, unsigned first, unsigned last,
         unsigned nominal)
 {
-    int16_t match4[OVERLAP / COARSE], range4[(2 * SEEK + OVERLAP) / COARSE];
+    int16_t *match4 = player->match4, *range4 = player->range4;
     const int16_t *match = player->match, *range = player->range;
     unsigned best = nominal, count = (last + OVERLAP) / COARSE;
+    unsigned k = (first + COARSE - 1) / COARSE;
     float top = -1e30f;
+    int32_t e = 0;
 
     for (unsigned i = 0; i < OVERLAP / COARSE; i++)
         match4[i] = (int16_t)((match[4 * i] + match[4 * i + 1] + match[4 * i + 2]
@@ -183,15 +197,12 @@ static unsigned best_start(const struct audio_player *player, unsigned first, un
     for (unsigned i = 0; i < count; i++)
         range4[i] = (int16_t)((range[4 * i] + range[4 * i + 1] + range[4 * i + 2]
                 + range[4 * i + 3]) >> 2);
-    for (unsigned k = (first + COARSE - 1) / COARSE; k * COARSE <= last; k++)
-    {
-        int32_t c = 0, e = 0;
+    if (k * COARSE <= last)
         for (unsigned i = 0; i < OVERLAP / COARSE; i++)
-        {
-            c += match4[i] * range4[k + i];
             e += range4[k + i] * range4[k + i];
-        }
-        float value = score(c, e);
+    for (; k * COARSE <= last; k++)
+    {
+        float value = score(player->dot(match4, range4 + k, OVERLAP / COARSE), e);
         unsigned start = k * COARSE;
         if (value > top || (value == top
                 && (start > nominal ? start - nominal : nominal - start)
@@ -200,19 +211,18 @@ static unsigned best_start(const struct audio_player *player, unsigned first, un
             top = value;
             best = start;
         }
+        if ((k + 1) * COARSE <= last)
+            e += range4[k + OVERLAP / COARSE] * range4[k + OVERLAP / COARSE]
+                    - range4[k] * range4[k];
     }
-    unsigned center = best;
+    unsigned center = best, start = center > first + 3 ? center - 3 : first;
     top = -1e30f;
-    for (unsigned start = center > first + 3 ? center - 3 : first;
-            start <= center + 3 && start <= last; start++)
+    e = 0;
+    for (unsigned i = 0; i < OVERLAP; i++)
+        e += range[start + i] * range[start + i];
+    for (; start <= center + 3 && start <= last; start++)
     {
-        int32_t c = 0, e = 0;
-        for (unsigned i = 0; i < OVERLAP; i++)
-        {
-            c += match[i] * range[start + i];
-            e += range[start + i] * range[start + i];
-        }
-        float value = score(c, e);
+        float value = score(player->dot(match, range + start, OVERLAP), e);
         if (value > top || (value == top
                 && (start > nominal ? start - nominal : nominal - start)
                 < (best > nominal ? best - nominal : nominal - best)))
@@ -220,6 +230,8 @@ static unsigned best_start(const struct audio_player *player, unsigned first, un
             top = value;
             best = start;
         }
+        if (start + 1 <= center + 3 && start + 1 <= last)
+            e += range[start + OVERLAP] * range[start + OVERLAP] - range[start] * range[start];
     }
     return best;
 }

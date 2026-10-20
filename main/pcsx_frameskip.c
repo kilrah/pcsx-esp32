@@ -18,7 +18,7 @@ const char *pcsx_frameskip_option(struct pcsx_frameskip *state, const char *key,
     {
         /* The core reads the other two right after the type. */
         state->changes = changes;
-        state->quiet = quiet;
+        state->frames = frames;
         return !frames ? "disabled" : frames < 0 ? "auto_threshold" : "fixed_interval";
     }
     if (!strcmp(key, "pcsx_rearmed_frameskip_threshold"))
@@ -30,9 +30,10 @@ const char *pcsx_frameskip_option(struct pcsx_frameskip *state, const char *key,
     return state->text;
 }
 
-bool pcsx_frameskip_update(const struct pcsx_frameskip *state, uint32_t changes, bool quiet)
+bool pcsx_frameskip_update(const struct pcsx_frameskip *state, int frames, uint32_t changes,
+        bool quiet)
 {
-    return changes != state->changes || quiet != state->quiet;
+    return changes != state->changes || (quiet ? 0 : frames) != state->frames;
 }
 
 unsigned pcsx_frameskip_occupancy(float fill, float stretch)

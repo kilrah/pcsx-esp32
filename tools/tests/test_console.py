@@ -72,6 +72,7 @@ class ConsoleTest(unittest.TestCase):
                     "-fsanitize=address,undefined", "-g", "-I" + str(root),
                     "-I" + str(REPO / "boards/p4_nano"),
                     "-I" + str(REPO / "boards/p4_nano/include"),
+                    "-I" + str(REPO / "components/p4_shared/include"),
                     "-I" + str(REPO / "components/pcsx_platform/include"),
                     str(REPO / "tools/tests/console_test.c"), str(root / "mutex.c"),
                     str(REPO / "components/pcsx_platform/pcsx_serial.c"),

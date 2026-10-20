@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-#include "p4_nano_settings.h"
-#include "p4_nano_board.h"
+#include "p4_settings.h"
+#include "p4_board.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -41,10 +41,10 @@ static bool read_line(FILE *file, char *line, size_t size, bool *long_line)
     return true;
 }
 
-bool p4_nano_setting_get(const char *key, char *value, size_t size)
+bool p4_setting_get(const char *key, char *value, size_t size)
 {
     /* Only on a mounted card: some failed mounts leave the path registered. */
-    FILE *file = p4_nano_sd_ready() ? fopen(SETTINGS_PATH, "r") : NULL;
+    FILE *file = p4_sd_ready() ? fopen(SETTINGS_PATH, "r") : NULL;
     size_t length = strlen(key);
     char line[LINE_BYTES];
     bool found = false, long_line;
@@ -126,9 +126,9 @@ static bool copy(FILE *in, FILE *out, const char *key, const char *value)
     return !ferror(out) && (!in || !ferror(in));
 }
 
-bool p4_nano_setting_set(const char *key, const char *value)
+bool p4_setting_set(const char *key, const char *value)
 {
-    if (!p4_nano_sd_ready())
+    if (!p4_sd_ready())
         return false;
     FILE *in = fopen(SETTINGS_PATH, "r");
     bool had_file = in != NULL;

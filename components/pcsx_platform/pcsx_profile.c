@@ -86,6 +86,27 @@ static struct output_stat outputs[PCSX_PROFILE_OUTPUTS];
 static portMUX_TYPE output_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t output_clock;
 
+/* Frame times of a range: the distribution in FRAME_BIN_US steps (the last
+   bin holds all longer frames), the worst frames and the worst run of
+   FRAME_RUN frames. */
+#define FRAME_BIN_US 250
+#define FRAME_BINS 512
+#define FRAME_RUN 30
+#define FRAME_WORST 5
+/* What one frame spent: retro_run time and its I/O waits, GPU waits, the
+   wait after the frame (pacing and yields), and code blocks translated */
+struct frame_cause
+{
+    uint32_t run_us, io_us, gpu_wait_us, wait_us, compiles;
+};
+struct frame_times
+{
+    uint32_t budget_us, max_us, max_frame, p99_us, p999_us, over, run;
+    uint32_t worst_run_us, worst_run_frame;
+    uint32_t worst_us[FRAME_WORST], worst_frame[FRAME_WORST];
+    struct frame_cause worst_cause[FRAME_WORST];
+};
+
 /* Frame ranges from CONFIG_PCSX_PROFILE_FRAMES; see measure_frame(). */
 #define RANGES 8
 static struct range
@@ -108,7 +129,15 @@ static struct range
     /* State after the range, from the check hook. */
     bool checked;
     struct pcsx_profile_state state;
+    struct frame_times frames;
 } ranges[RANGES];
+/* The active range's frame times so far */
+static uint32_t frame_bins[FRAME_BINS], frame_last[FRAME_RUN], frame_run_sum, frame_count,
+        frame_over_run;
+static int64_t frame_end_us;
+/* Window totals and the compile count at the end of the last frame */
+static uint64_t frame_mark_us[PCSX_PROFILE_PHASES];
+static uint32_t frame_mark_compiles;
 static unsigned range_count, range_next;
 /* Orders marks from other tasks with the end of a range. */
 static portMUX_TYPE range_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -556,6 +585,28 @@ static void log_ranges(void)
         if (r->skipped_logs)
             ESP_LOGI("pcsx_profile", "%sskipped %u logs", tag, r->skipped_logs);
         log_window(tag, &r->window, r->elapsed, r->cpu);
+        const struct frame_times *f = &r->frames;
+        if (f->max_us)
+        {
+            char worst[96], why[224];
+            int len = 0, why_len = 0;
+            for (unsigned w = 0; w < FRAME_WORST && f->worst_us[w]; w++)
+            {
+                const struct frame_cause *c = &f->worst_cause[w];
+                len += snprintf(worst + len, sizeof(worst) - len, "%s%"PRIu32":%.2f",
+                        w ? "," : "", f->worst_frame[w], f->worst_us[w] / 1000.0);
+                why_len += snprintf(why + why_len, sizeof(why) - why_len,
+                        "%s%.2f:%.2f:%.2f:%.2f:%"PRIu32, w ? "," : "", c->run_us / 1000.0,
+                        c->io_us / 1000.0, c->gpu_wait_us / 1000.0, c->wait_us / 1000.0,
+                        c->compiles);
+            }
+            ESP_LOGI("pcsx_profile", "%sFRAMES budget=%.2f max=%.2f max_frame=%"PRIu32
+                    " p99=%.2f p999=%.2f over=%"PRIu32" run=%"PRIu32" worst30=%.2f"
+                    " worst30_frame=%"PRIu32" worst=%s worst_why=%s", tag,
+                    f->budget_us / 1000.0, f->max_us / 1000.0, f->max_frame, f->p99_us / 1000.0,
+                    f->p999_us / 1000.0, f->over, f->run, f->worst_run_us / 1000.0,
+                    f->worst_run_frame, len ? worst : "-", why_len ? why : "-");
+        }
         if (r->window.frames && r->elapsed)
             log_tasks(tag, r);
         if (code_size)
@@ -576,6 +627,21 @@ static void log_ranges(void)
         if (yield->count)
             ESP_LOGI("pcsx_profile", "%sGPU_YIELD %"PRIu32" %"PRIu32"/%"PRIu32"us", tag,
                     yield->count, yield->total / yield->count, yield->max);
+        const struct output_stat *window = &r->outputs[PCSX_PROFILE_OUT_VRAM_WINDOW];
+        const struct output_stat *change = &r->outputs[PCSX_PROFILE_OUT_VRAM_CHANGE];
+        const struct output_stat *trial = &r->outputs[PCSX_PROFILE_OUT_VRAM_TRIAL];
+        const struct output_stat *off_wait = &r->outputs[PCSX_PROFILE_OUT_VRAM_OFF_WAIT];
+        if (window->total || change->count)
+            ESP_LOGI("pcsx_profile", "%sVRAM_PREFETCH windows=%"PRIu32" on=%"PRIu32
+                    " changes=%"PRIu32" %"PRIu32"/%"PRIu32"us trials=%"PRIu32" changed=%"PRIu32
+                    " off_wait=%"PRIu32"/%"PRIu32"us", tag, window->count, window->total,
+                    change->count, change->count ? change->total / change->count : 0, change->max,
+                    trial->count, trial->total,
+                    off_wait->count ? off_wait->total / off_wait->count : 0, off_wait->max);
+        const struct output_stat *hw = &r->outputs[PCSX_PROFILE_OUT_CONVERT_HW];
+        if (hw->total)
+            ESP_LOGI("pcsx_profile", "%sCONVERT_HW %"PRIu32" of %"PRIu32" frames", tag,
+                    hw->total, hw->count);
     }
 }
 
@@ -644,6 +710,74 @@ static void reset_window(void)
         idle[core] = ulTaskGetIdleRunTimeCounterForCore(core);
 }
 
+static void frames_begin(struct frame_times *f)
+{
+    memset(frame_bins, 0, sizeof(frame_bins));
+    memset(frame_last, 0, sizeof(frame_last));
+    frame_run_sum = frame_count = frame_over_run = 0;
+    memset(f, 0, sizeof(*f));
+    uint32_t rate = __atomic_load_n(&fps_millihz, __ATOMIC_RELAXED);
+    f->budget_us = rate ? 1000000000u / rate : 16683;
+}
+
+/* One frame of us ending the frame numbered frame */
+static void frames_add(struct frame_times *f, uint32_t us, uint32_t frame,
+        const struct frame_cause *cause)
+{
+    unsigned bin = us / FRAME_BIN_US;
+    frame_bins[bin < FRAME_BINS ? bin : FRAME_BINS - 1]++;
+    if (us > f->max_us)
+    {
+        f->max_us = us;
+        f->max_frame = frame;
+    }
+    frame_over_run = us > f->budget_us ? frame_over_run + 1 : 0;
+    f->over += us > f->budget_us;
+    if (frame_over_run > f->run)
+        f->run = frame_over_run;
+    unsigned slot = frame_count % FRAME_RUN;
+    frame_run_sum += us - frame_last[slot];
+    frame_last[slot] = us;
+    if (++frame_count >= FRAME_RUN && frame_run_sum > f->worst_run_us)
+    {
+        f->worst_run_us = frame_run_sum;
+        f->worst_run_frame = frame - (FRAME_RUN - 1);
+    }
+    for (unsigned i = 0; i < FRAME_WORST; i++)
+        if (us > f->worst_us[i])
+        {
+            memmove(&f->worst_us[i + 1], &f->worst_us[i],
+                    (FRAME_WORST - 1 - i) * sizeof(f->worst_us[0]));
+            memmove(&f->worst_frame[i + 1], &f->worst_frame[i],
+                    (FRAME_WORST - 1 - i) * sizeof(f->worst_frame[0]));
+            memmove(&f->worst_cause[i + 1], &f->worst_cause[i],
+                    (FRAME_WORST - 1 - i) * sizeof(f->worst_cause[0]));
+            f->worst_us[i] = us;
+            f->worst_frame[i] = frame;
+            f->worst_cause[i] = *cause;
+            break;
+        }
+}
+
+/* The upper edge of the bin holding the given share (per mille) of frames;
+   the longest frame when that is the last bin */
+static uint32_t frames_share(const struct frame_times *f, unsigned per_mille)
+{
+    uint32_t need = ((uint64_t)frame_count * per_mille + 999) / 1000, seen = 0;
+
+    for (unsigned bin = 0; bin < FRAME_BINS - 1; bin++)
+        if ((seen += frame_bins[bin]) >= need)
+            return (bin + 1) * FRAME_BIN_US < f->max_us ? (bin + 1) * FRAME_BIN_US : f->max_us;
+    return f->max_us;
+}
+
+static void frames_end(struct frame_times *f)
+{
+    f->p99_us = frames_share(f, 990);
+    f->p999_us = frames_share(f, 999);
+    f->worst_run_us = frame_count >= FRAME_RUN ? f->worst_run_us / FRAME_RUN : 0;
+}
+
 /* Earlier output is sent first; logs stop until the range ends. */
 static void begin_range(void)
 {
@@ -674,6 +808,10 @@ static void begin_range(void)
     if (begun)
         pcsx_profile_pc_begin(range_next);
     reset_window();
+    frames_begin(&ranges[range_next].frames);
+    memset(frame_mark_us, 0, sizeof(frame_mark_us));
+    frame_mark_compiles = code_compiles;
+    frame_end_us = esp_timer_get_time();
 }
 
 /* Takes a requested range between frames; the next frame is the first one
@@ -698,6 +836,26 @@ static void start_measure(void)
         begin_range();
 }
 
+/* The cause values of the frame that just ended; moves the marks */
+static void frame_cause(struct frame_cause *cause)
+{
+    uint64_t now[PCSX_PROFILE_PHASES];
+
+    for (unsigned i = 0; i < PCSX_PROFILE_PHASES; i++)
+        now[i] = window.phase[i].total_us;
+    uint32_t run = now[PCSX_PROFILE_RUN] - frame_mark_us[PCSX_PROFILE_RUN];
+    uint32_t core = now[PCSX_PROFILE_CORE] - frame_mark_us[PCSX_PROFILE_CORE];
+    *cause = (struct frame_cause){
+        .run_us = run,
+        .io_us = run - core,
+        .gpu_wait_us = now[PCSX_PROFILE_GPU_WAIT] - frame_mark_us[PCSX_PROFILE_GPU_WAIT],
+        .wait_us = now[PCSX_PROFILE_WAIT] - frame_mark_us[PCSX_PROFILE_WAIT],
+        .compiles = code_compiles - frame_mark_compiles,
+    };
+    memcpy(frame_mark_us, now, sizeof(now));
+    frame_mark_compiles = code_compiles;
+}
+
 /* Keeps one window per range and logs nothing until the last range ends,
    then stops the game or takes a waiting request. Frames after start, up to
    end, are counted. */
@@ -705,8 +863,16 @@ static void measure_frame(int64_t now)
 {
     struct range *r = &ranges[range_next];
 
+    if (active_range < RANGES)
+    {
+        struct frame_cause cause;
+        frame_cause(&cause);
+        frames_add(&ranges[active_range].frames, now - frame_end_us, total_frames, &cause);
+    }
+    frame_end_us = now;
     if (total_frames == r->end)
     {
+        frames_end(&r->frames);
         pcsx_profile_pc_end();
         portENTER_CRITICAL(&range_lock);
         active_range = RANGES;

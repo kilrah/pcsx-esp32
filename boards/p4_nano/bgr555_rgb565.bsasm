@@ -1,0 +1,20 @@
+# Copyright (C) 2026 Midworld Kim
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# BGR555 to RGB565, two pixels per 32-bit word. The mask bits are dropped
+# and the low green bits are 0.
+
+cfg eof_on upstream
+cfg trailing_bytes 8	# empty the 64 prefetched bits after the input ends
+cfg prefetch true
+
+loop:
+	set 0..4 10..14,
+	set 6..10 5..9,
+	set 11..15 0..4,
+	set 16..20 26..30,
+	set 22..26 21..25,
+	set 27..31 16..20,
+	write 32,
+	read 32,
+	jmp loop

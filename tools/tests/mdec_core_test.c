@@ -43,6 +43,19 @@ static int save_write(void *file, const void *buf, u32 len)
 
 struct PcsxSaveFuncs SaveFuncs = {.write = save_write};
 
+/* CFG per thread, as per core on the chip; the kernel below leaves it. */
+static _Thread_local uint32_t cfg;
+
+uint32_t pie_cfg_read(void)
+{
+    return cfg;
+}
+
+void pie_cfg_write(uint32_t v)
+{
+    cfg = v;
+}
+
 /* The RGB24 kernel as C, for builds without PIE; see mdec_rgb24_test.c. */
 int mdec_rgb24_esp_pie(unsigned char *image, const int32_t *y, const int32_t *k)
 {

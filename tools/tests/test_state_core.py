@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from pathlib import Path
+import importlib.util
 import re
 import shutil
 import subprocess
@@ -20,6 +21,16 @@ SECTIONS = (
     ("libpcsxcore/misc.c", "static const char PcsxHeader", "int SaveState("),
     ("frontend/libretro.c", "size_t retro_serialize_size(void)", "bool retro_serialize(void *"),
     ("libpcsxcore/misc.c", "int LoadState(", "int CheckState("),
+    ("frontend/libretro.c", "bool retro_unserialize(const void *", "/* cheats */"),
+)
+# state_stream_core_test.c: saves too
+STREAM_SECTIONS = (
+    ("libpcsxcore/misc.c", "static const char PcsxHeader", "int SaveState("),
+    ("libpcsxcore/misc.c", "int SaveState(", "int LoadState("),
+    ("libpcsxcore/misc.c", "int LoadState(", "int CheckState("),
+    ("frontend/libretro.c", "size_t retro_serialize_size(void)", "bool retro_serialize(void *"),
+    ("frontend/libretro.c", "bool retro_serialize(void *",
+     "static bool disk_set_image_index(unsigned int index);"),
     ("frontend/libretro.c", "bool retro_unserialize(const void *", "/* cheats */"),
 )
 
@@ -72,6 +83,44 @@ class StateCoreTest(unittest.TestCase):
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, f"{build.stdout}{build.stderr}\n{RECHECK}")
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, f"{result.stdout}{result.stderr}\n{RECHECK}")
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_stream_with_the_core(self):
+        try:
+            code = "".join(extract(*section) for section in STREAM_SECTIONS)
+        except LookupError as error:
+            self.fail(f"{error}. {RECHECK}")
+        spec = importlib.util.spec_from_file_location("test_state", REPO / "tools/tests/test_state.py")
+        state = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(state)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in state.HEADERS.items():
+                if name != "libretro.h":
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text("#pragma once\n" + text)
+            (root / "core_state.inc").write_text(code)
+            # psxcommon.h declares struct PcsxSaveFuncs (test_state.py checks they match).
+            source = (REPO / "main/pcsx_state.c").read_text()
+            source, n = re.subn(r"struct PcsxSaveFuncs\s*\{[^}]*\};", "", source)
+            self.assertEqual(n, 1)
+            (root / "pcsx_state.inc").write_text(source)
+            binary = root / "state_stream_core_test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                "-Wno-unused-variable", "-ftrivial-auto-var-init=pattern",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
+                "-DHAVE_LIBRETRO", "-I" + str(root), "-I" + str(REPO / "main"),
+                "-I" + str(CORE / "libpcsxcore"), "-I" + str(CORE / "include"),
+                "-I" + str(CORE / "frontend"), "-I" + str(CORE / "deps/libretro-common/include"),
+                str(REPO / "tools/tests/state_stream_core_test.c"), "-o", str(binary),
+            ], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, f"{build.stdout}{build.stderr}\n{RECHECK}")
+            files = root / "files"
+            files.mkdir()
+            result = subprocess.run([str(binary), str(files)], capture_output=True, text=True,
+                                    timeout=60)
             self.assertEqual(result.returncode, 0, f"{result.stdout}{result.stderr}\n{RECHECK}")
 
 

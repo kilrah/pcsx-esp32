@@ -22,6 +22,7 @@
 #include "esp_cpu.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "pie_cfg.h"
 #define NOW() esp_cpu_get_cycle_count()
 #define LOGI(...) ESP_LOGI("unai_poly", __VA_ARGS__)
 #define LOGE(...) ESP_LOGE("unai_poly", __VA_ARGS__)
@@ -122,7 +123,7 @@ static inline uint32_t blend(int mode, uint32_t src, uint32_t dst)
 }
 
 #define PIX(row) do { \
-	uint32_t t_ = tba[((u >> 11) & umask) + (v & vmask)] >> ((u >> 8) & 4) & 15; \
+	uint32_t t_ = tba[((u >> 11) & umask) + UNAI_TEXEL_ROW(v & vmask)] >> ((u >> 8) & 4) & 15; \
 	int32_t e_ = (row)[t_]; \
 	if (__builtin_expect(e_ >= 0, 0)) \
 		e_ = e_ ? e_ : lit_fill(row, t_); \
@@ -354,19 +355,42 @@ static void pie_rows(void)
 	row_set(gd_st.konst[2], -8);
 }
 
-/* Lights of pixels 0-7 from c and the step s, and the rows of 8 steps */
-static void pie_light(uint16_t *light, int16_t *up, int16_t *down, uint32_t c, int32_t s)
+/* Two lanes per word: the per-span rows are stored as four words */
+static inline uint32_t lanes(uint32_t lo, uint32_t hi)
 {
-	uint16_t step = (uint16_t)(8 * s);
+	return (lo & 0xffff) | hi << 16;
+}
 
-	for (int i = 0; i < 8; i++)
-		light[i] = (uint16_t)(c + (uint32_t)(i * s));
-	row_set(up, (int16_t)(s < 0 ? 0 : step));
-	row_set(down, (int16_t)(s < 0 ? (uint16_t)-step : 0));
+static inline void row_words(int16_t *row, uint32_t w01, uint32_t w23)
+{
+	u32a *w = (u32a *)row;
+
+	w[0] = w[2] = w01;
+	w[1] = w[3] = w23;
+}
+
+/* Lights of pixels 0-7 from c and the step s, and the rows of 8 steps.
+   The lights stay in 0..0x82ff, so with s < 0 every step of the low lane
+   carries into the high lane: its step is one less. */
+static inline void pie_light(uint16_t *light, int16_t *up, int16_t *down, uint32_t c,
+	int32_t s)
+{
+	u32a *w = (u32a *)light;
+	uint32_t p = lanes(c, c + (uint32_t)s);
+	uint32_t step = lanes(2 * (uint32_t)s, 2 * (uint32_t)s - (s < 0));
+	uint32_t s8 = (uint16_t)(8 * s) * 0x10001u, n8 = (uint16_t)(-8 * s) * 0x10001u;
+
+	w[0] = p;
+	w[1] = p += step;
+	w[2] = p += step;
+	w[3] = p + step;
+	row_words(up, s < 0 ? 0 : s8, s < 0 ? 0 : s8);
+	row_words(down, s < 0 ? n8 : 0, s < 0 ? n8 : 0);
 }
 
 /* Nonzero when the count pixels at dst may hold the CLUT or a texel of
-   the span: bytes 0..umask of the rows r * 2048 <= vmask from tba. The
+   the span: bytes 0..umask of the rows r * UNAI_ROW_BYTES from tba, r * 2048
+   <= vmask. The
    vector pass reads the sources of eight pixels before it writes them; the
    C loop reads each source after the writes before it. */
 static int pie_overlap(const uint16_t *dst, uint32_t count, const uint8_t *tba,
@@ -377,14 +401,15 @@ static int pie_overlap(const uint16_t *dst, uint32_t count, const uint8_t *tba,
 
 	if (d0 < (uintptr_t)(cba + 16) && (uintptr_t)cba < d1)
 		return 1;
-	if (d1 <= t || d0 > t + vmask + umask)
+	if (d1 <= t || d0 > t + UNAI_TEXEL_ROW(vmask) + umask)
 		return 0;
 	if (d0 <= t)
 		return 1;
-	/* columns col.. of row off / 2048, then from 0 in the next row */
+	/* columns col.. of row off / UNAI_ROW_BYTES, then from 0 in the next row */
 	off = d0 - t;
-	col = off % 2048;
-	return col <= umask || (col + 2 * count > 2048 && off / 2048 * 2048 + 2048 <= vmask);
+	col = off % UNAI_ROW_BYTES;
+	return col <= umask || (col + 2 * count > UNAI_ROW_BYTES &&
+		off / UNAI_ROW_BYTES * UNAI_ROW_BYTES + UNAI_ROW_BYTES <= UNAI_TEXEL_ROW(vmask));
 }
 
 /* Pixels the vector pass draws from dst (4-byte aligned), a multiple of 8 */
@@ -396,11 +421,15 @@ static uint32_t gd_pie(uint16_t *dst, uint32_t count, const uint8_t *tba,
 	struct gd_pie *st = &gd_st;
 	int32_t sr = (int16_t)i0, sg = (int16_t)((i0 >> 16) + (sr < 0)), sb = (int16_t)i1;
 
-	for (int i = 0; i < 8; i++) {
-		int16_t d = (int8_t)(dw >> 8 * (i & 3));
-		st->row[ROW_R + 2][i] = st->row[ROW_G + 3][i] = st->row[ROW_B + 3][i] = d;
-	}
-	row_set(st->row[ROW_MASK], (int16_t)mask);
+	uint32_t d01 = lanes((uint32_t)(int8_t)dw, (uint32_t)(int8_t)(dw >> 8));
+	uint32_t d23 = lanes((uint32_t)(int8_t)(dw >> 16), (uint32_t)(int8_t)(dw >> 24));
+	uint32_t m = (mask & 0xffff) * 0x10001u;
+
+	row_words(st->row[ROW_R + 2], d01, d23);
+	row_words(st->row[ROW_G + 3], d01, d23);
+	row_words(st->row[ROW_B + 3], d01, d23);
+	if (*(u32a *)st->row[ROW_MASK] != m)
+		row_words(st->row[ROW_MASK], m, m);
 	pie_light(st->light[0], st->row[ROW_R], st->row[ROW_R + 1], c0 & 0xffff, sr);
 	pie_light(st->light[1], st->row[ROW_G + 1], st->row[ROW_G + 2], c0 >> 16, sg);
 	pie_light(st->light[2], st->row[ROW_B + 1], st->row[ROW_B + 2], c1 & 0xffff, sb);
@@ -436,7 +465,7 @@ int unai_poly_4bpp_gd(uint16_t *dst, uint32_t count, const struct unai_poly_inn 
 		return 0;
 #define GD_PIXEL() do { \
 	/* gpuLightingTXTGouraudDither() on each component scaled to 0..31 */ \
-	uint32_t s = cba[tba[((u >> 11) & umask) + (v & vmask)] >> ((u >> 8) & 4) & 15]; \
+	uint32_t s = cba[tba[((u >> 11) & umask) + UNAI_TEXEL_ROW(v & vmask)] >> ((u >> 8) & 4) & 15]; \
 	int32_t d = (int8_t)dw; \
 	if (s) { \
 		int32_t r = (int32_t)((s & 0x1f) * ((c0 >> 8) & 0xff)) + d; \
@@ -584,11 +613,16 @@ static int check_once(unsigned spans)
 	for (unsigned n = 0; n < spans; n++) {
 		uint32_t dummy = 0;
 		int c_done = check_span(n, tex, clut, c_out, 0, &cycles[0], &pixels);
+		/* Each rounding mode in turn: the pass selects its own. */
+		uint32_t cfg = pie_cfg_check_begin(n % 8);
 		int pie_done = check_span(n, tex, clut, pie_out, 1, &cycles[1], &dummy);
+		int kept = pie_cfg_check_end(cfg, n % 8);
 
 		drawn += c_done;
-		if (!passed || (c_done == pie_done && !memcmp(c_out, pie_out, sizeof(c_out))))
+		if (!passed || (kept && c_done == pie_done && !memcmp(c_out, pie_out, sizeof(c_out))))
 			continue;
+		if (!kept)
+			LOGE("PIE check failed: span %u: CFG changed", n);
 		for (unsigned i = 0; i < CHECK_PIXELS + 8; i++)
 			if (c_out[i] != pie_out[i]) {
 				LOGE("PIE check failed: span %u halfword %u: %04x, expected %04x (done %d/%d)",
@@ -602,8 +636,8 @@ static int check_once(unsigned spans)
 		LOGE("PIE check: %u of %u spans drawn", (unsigned)drawn, spans);
 		return 0;
 	}
-	LOGI("PIE check: %u spans, %u pixels in %u us; cycles per pixel C %u.%02u, vector %u.%02u "
-		"(%s)", spans, (unsigned)pixels, (unsigned)(esp_timer_get_time() - start),
+	LOGI("PIE check: %u spans, %u pixels in %u us; cycles per pixel C %u.%02u, vector %u.%02u; "
+		"8 rounding modes (%s)", spans, (unsigned)pixels, (unsigned)(esp_timer_get_time() - start),
 		(unsigned)(cycles[0] / pixels), (unsigned)(cycles[0] * 100 / pixels % 100),
 		(unsigned)(cycles[1] / pixels), (unsigned)(cycles[1] * 100 / pixels % 100),
 		passed ? "passed" : "failed");

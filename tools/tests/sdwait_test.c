@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* p4_nano_sd_ready(), p4_nano_sd_command() and wait_for_card() as cut out of
+/* p4_sd_ready(), p4_nano_sd_command() and wait_for_card() as cut out of
    boards/p4_nano/p4_nano_board.c by test_sdread.py: the LCD's second line and
    the mounts for each order of mount errors, also with a retry asked for
    during an attempt. */

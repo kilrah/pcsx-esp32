@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "p4_deflate.h"
 #include "p4_nano_console.h"
-#include "p4_nano_deflate.h"
 #include "p4_nano_file.h"
 #include "pcsx_control.h"
 
@@ -31,7 +31,7 @@ static char path[PATH_BYTES], entry[PATH_BYTES + 64];
 
 static void error(const char *reason)
 {
-    p4_nano_console_printf("FILE_ERROR %s\n", reason);
+    p4_console_printf("FILE_ERROR %s\n", reason);
 }
 
 /* name is absolute under the root or relative to it, without "..". */
@@ -74,7 +74,7 @@ static void list(const char *name)
         error("not found");
         return;
     }
-    p4_nano_console_printf("FILE_LS path=%s\n", path);
+    p4_console_printf("FILE_LS path=%s\n", path);
     for (struct dirent *e; (e = readdir(dir));)
     {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
@@ -83,13 +83,13 @@ static void list(const char *name)
         if (n < 0 || (size_t)n >= sizeof(entry) || stat(entry, &info))
             continue;
         if (S_ISDIR(info.st_mode))
-            p4_nano_console_printf("FL - %s/\n", e->d_name);
+            p4_console_printf("FL - %s/\n", e->d_name);
         else
-            p4_nano_console_printf("FL %ld %s\n", (long)info.st_size, e->d_name);
+            p4_console_printf("FL %ld %s\n", (long)info.st_size, e->d_name);
         count++;
     }
     closedir(dir);
-    p4_nano_console_printf("FILE_LS_END count=%u\n", count);
+    p4_console_printf("FILE_LS_END count=%u\n", count);
 }
 
 /* A chunk as read, and its deflated copy. */
@@ -101,7 +101,7 @@ struct chunk
 
 /* Reads chunk index of the file; the deflater, if any, starts on it. */
 static bool read_chunk(FILE *file, uint32_t file_size, uint32_t index, struct chunk *c,
-        struct p4_nano_deflater *deflater)
+        struct p4_deflater *deflater)
 {
     uint32_t offset = index * CHUNK_BYTES;
 
@@ -110,7 +110,7 @@ static bool read_chunk(FILE *file, uint32_t file_size, uint32_t index, struct ch
     if (fseek(file, offset, SEEK_SET) || fread(c->data, 1, c->size, file) != c->size)
         return false;
     if (deflater)
-        p4_nano_deflater_run(deflater, c->data, c->size, c->packed);
+        p4_deflater_run(deflater, c->data, c->size, c->packed);
     return true;
 }
 
@@ -121,7 +121,7 @@ static bool read_chunk(FILE *file, uint32_t file_size, uint32_t index, struct ch
 static void send(uint32_t first, uint32_t count, bool whole, bool deflate)
 {
     struct stat info;
-    struct p4_nano_deflater *deflater;
+    struct p4_deflater *deflater;
     bool ok;
     uint32_t crc = 0;
     FILE *file;
@@ -145,11 +145,11 @@ static void send(uint32_t first, uint32_t count, bool whole, bool deflate)
     }
     /* Deflating takes two chunks and their deflated copies; without the
        memory or a deflater the chunks go as is, one at a time. */
-    deflater = deflate ? p4_nano_deflater_start() : NULL;
+    deflater = deflate ? p4_deflater_start() : NULL;
     buffer = deflater ? heap_caps_malloc(4 * CHUNK_BYTES, MALLOC_CAP_SPIRAM) : NULL;
     if (!buffer)
     {
-        p4_nano_deflater_stop(deflater);
+        p4_deflater_stop(deflater);
         deflater = NULL;
         buffer = heap_caps_malloc(CHUNK_BYTES, MALLOC_CAP_SPIRAM);
     }
@@ -170,7 +170,7 @@ static void send(uint32_t first, uint32_t count, bool whole, bool deflate)
     if (!pcsx_control_hold(STOP_WAIT_MS))
     {
         free(buffer);
-        p4_nano_deflater_stop(deflater);
+        p4_deflater_stop(deflater);
         error("busy");
         return;
     }
@@ -179,7 +179,7 @@ static void send(uint32_t first, uint32_t count, bool whole, bool deflate)
         error("open");
     else
     {
-        p4_nano_console_printf("FILE_BEGIN size=%"PRIu32" chunk=%u chunks=%"PRIu32" path=%s\n",
+        p4_console_printf("FILE_BEGIN size=%"PRIu32" chunk=%u chunks=%"PRIu32" path=%s\n",
                 size, CHUNK_BYTES, chunks, path);
         /* Start the next compression before sending this chunk. */
         ok = !deflater || !count || read_chunk(file, size, first, &two[0], deflater);
@@ -191,7 +191,7 @@ static void send(uint32_t first, uint32_t count, bool whole, bool deflate)
 
             if (deflater)
             {
-                z = p4_nano_deflater_wait(deflater);
+                z = p4_deflater_wait(deflater);
                 ok = i + 1 == count || read_chunk(file, size, first + i + 1, &two[(i + 1) & 1],
                         deflater);
             }
@@ -203,21 +203,21 @@ static void send(uint32_t first, uint32_t count, bool whole, bool deflate)
             crc = esp_rom_crc32_le(crc, c->data, c->size);
             if (z)
                 snprintf(extra, sizeof(extra), " deflate=%zu", z);
-            p4_nano_console_printf("FILE_CHUNK index=%"PRIu32" offset=%"PRIu32" size=%"PRIu32
+            p4_console_printf("FILE_CHUNK index=%"PRIu32" offset=%"PRIu32" size=%"PRIu32
                     " crc=%08"PRIx32"%s\n", c->index, c->index * CHUNK_BYTES, c->size,
                     esp_rom_crc32_le(0, c->data, c->size), extra);
-            p4_nano_console_base64("FD", z ? c->packed : c->data, z ? z : c->size);
+            p4_console_base64("FD", z ? c->packed : c->data, z ? z : c->size);
         }
         if (!ok)
             error("read");
         else if (whole)
-            p4_nano_console_printf("FILE_END crc=%08"PRIx32"\n", crc);
+            p4_console_printf("FILE_END crc=%08"PRIx32"\n", crc);
         else
-            p4_nano_console_printf("FILE_END\n");
+            p4_console_printf("FILE_END\n");
         fclose(file);
     }
     free(buffer);
-    p4_nano_deflater_stop(deflater);
+    p4_deflater_stop(deflater);
     pcsx_control_release();
 }
 

@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,17 +18,25 @@
 
 #define STATE_BYTES 0x440000
 static uint8_t core[STATE_BYTES];
-static unsigned saves, loads, allocations, live, peak, yields;
-static unsigned fail_alloc, fail_save, fail_load, fail_rename, rename_calls;
-static bool fail_write, fail_sync;
+static unsigned saves, loads, allocations, live, peak, yields, writes;
+static unsigned fail_alloc, fail_save, fail_load, fail_rename, rename_calls, fail_write_at;
+static bool fail_write, fail_sync, save_past_end, load_past_end, reject_past_end, seek_in_save;
+/* While the core restores: a read error, or one changed byte. */
+static bool in_restore, fail_restore_read, change_restore_read, change_rereads, reread_first;
+static bool change_always, read_on;
+static long restore_end;
+static void *last_alloc;
+static unsigned restarts, restore_opens;
+static jmp_buf restarted;
 
+/* Only a load takes memory: one 64 KiB buffer and the chunk CRCs. */
 void *heap_caps_malloc(size_t size, unsigned caps)
 {
-    assert(caps == 3 && size == STATE_BYTES);
+    assert(caps == 3 && size == 65536 + STATE_BYTES / 65536 * 4);
     allocations++;
     if (fail_alloc == allocations)
         return NULL;
-    void *p = malloc(size);
+    void *p = last_alloc = malloc(size);
     if (p && ++live > peak)
         peak = live;
     return p;
@@ -44,48 +53,71 @@ void heap_caps_free(void *p)
 }
 
 void vTaskDelay(unsigned ticks) { assert(ticks == 1); yields++; }
+void mock_log(const char *format, ...) { (void)format; }
 
+/* The board restarts: the test goes on after the load, which leaves the
+   core and its buffer as they are. */
+void esp_restart(void)
+{
+    restarts++;
+    longjmp(restarted, 1);
+}
+/* The caller resets after a partly restored load (pcsx_control_wait()). */
+void retro_reset(void) { abort(); }
+
+/* CRC-32 as the ROM's, by table: loads take it twice over 4.25 MiB. */
 uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *p, uint32_t n)
 {
+    static uint32_t table[256];
+
+    if (!table[1])
+        for (uint32_t i = 0; i < 256; i++)
+        {
+            uint32_t c = i;
+            for (unsigned k = 0; k < 8; k++)
+                c = (c >> 1) ^ (0xedb88320u & -(c & 1));
+            table[i] = c;
+        }
     crc = ~crc;
     while (n--)
-    {
-        crc ^= *p++;
-        for (unsigned i = 0; i < 8; i++)
-            crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
-    }
+        crc = table[(crc ^ *p++) & 0xff] ^ crc >> 8;
     return ~crc;
-}
-
-size_t retro_serialize_size(void) { return sizeof(core); }
-bool retro_serialize(void *data, size_t size)
-{
-    assert(size == sizeof(core));
-    saves++;
-    if (fail_save == saves)
-        return false;
-    memcpy(data, core, size);
-    return true;
-}
-
-/* A rejected state leaves the guest state unchanged. */
-bool retro_unserialize(const void *data, size_t size)
-{
-    assert(size == sizeof(core));
-    if (fail_load == ++loads)
-        return false;
-    memcpy(core, data, size);
-    return true;
 }
 
 static size_t test_write(const void *p, size_t size, size_t count, FILE *f)
 {
-    if (fail_write)
+    if (fail_write || ++writes == fail_write_at)
     {
         errno = ENOSPC;
         return 0;
     }
     return fwrite(p, size, count, f);
+}
+
+static size_t test_read(void *p, size_t size, size_t count, FILE *f)
+{
+    if (in_restore && fail_restore_read)
+        return 0;
+    long at = ftell(f);
+    size_t n = fread(p, size, count, f);
+    /* Bytes read from the file again while restoring differ, or every read
+       does. */
+    if (in_restore && n && ((change_rereads && at < restore_end) || change_always))
+        ((uint8_t *)p)[0] ^= 1;
+    if (in_restore && at + (long)(n * size) > restore_end)
+        restore_end = at + (long)(n * size);
+    if (in_restore && change_restore_read && n)
+    {
+        ((uint8_t *)p)[0] ^= 1;
+        change_restore_read = false;
+    }
+    return n;
+}
+
+static FILE *test_fopen(const char *path, const char *mode)
+{
+    restore_opens += in_restore;
+    return fopen(path, mode);
 }
 
 static int test_sync(int fd)
@@ -119,33 +151,222 @@ static int test_mkdir(const char *path, mode_t mode)
 }
 
 #define fwrite test_write
+#define fread test_read
+#define fopen test_fopen
 #define fsync test_sync
 #define rename test_rename
 #define mkdir test_mkdir
 #include "pcsx_state.c"
 #undef fwrite
+#undef fread
+#undef fopen
 #undef fsync
 #undef rename
 #undef mkdir
 #include "board_path.h"
 
-/* A load takes one buffer and does not serialize the running state. */
-static void load_fill(unsigned slot, uint8_t fill)
+/* The core's buffer functions and its state size (frontend/libretro.c) */
+typedef uint32_t u32;
+#define LogErr(...) abort()
+#include "core_save.inc"
+
+/* The core's state code: writes and reads through SaveFuncs in steps that
+   end on, start on and cross 64 KiB, and leaves the rest to the close. */
+static const uint32_t steps[] = {32, 4, 1, 36864, 0x200000, 0x80000, 0x10000, 7, 65529,
+                                 65536, 65535, 2, 0x100000, 196613};
+#define STEPS (sizeof(steps) / sizeof(steps[0]))
+static size_t used;
+
+bool retro_serialize(void *data, size_t size)
+{
+    assert(size == sizeof(core));
+    saves++;
+    if (fail_save == saves)
+        return false;
+    void *f = SaveFuncs.open(data, "wb");
+    const uint8_t *p = core;
+    for (unsigned i = 0; i < STEPS; i++)
+    {
+        int n = SaveFuncs.write(f, p, steps[i]);
+        assert(n == (int)steps[i] || (n == -1 && fail_write_at));
+        p += steps[i];
+    }
+    if (save_past_end)
+        assert(SaveFuncs.write(f, core, size) == -1);
+    if (seek_in_save)
+        assert(SaveFuncs.seek(f, 0, SEEK_CUR) == -1);
+    SaveFuncs.close(f);
+    return true;
+}
+
+/* A rejected state leaves the guest state unchanged: the core rejects only
+   before it restores. */
+bool retro_unserialize(const void *data, size_t size)
+{
+    uint8_t probe[8];
+
+    assert(size == sizeof(core));
+    void *f = SaveFuncs.open(data, "rb");
+    if (reject_past_end)
+    {
+        assert(SaveFuncs.seek(f, size, SEEK_SET) == (long)size);
+        SaveFuncs.read(f, probe, 1);
+        read_on = true;
+    }
+    if (fail_load == ++loads || reject_past_end)
+    {
+        SaveFuncs.close(f);
+        return false;
+    }
+    in_restore = true;
+    restore_end = 0;
+    /* A read that cannot be checked does not come back. */
+    if (fail_restore_read || change_always)
+    {
+        SaveFuncs.read(f, core, 8);
+        read_on = true;
+    }
+    long pos = 0;
+    for (unsigned i = 0; i < STEPS; i++)
+    {
+        /* A read ahead and a seek back, a skip and a seek to the place */
+        assert(SaveFuncs.read(f, probe, sizeof(probe)) == sizeof(probe));
+        assert(SaveFuncs.seek(f, -(long)sizeof(probe), SEEK_CUR) == pos);
+        assert(SaveFuncs.seek(f, steps[i], SEEK_CUR) == pos + (long)steps[i]);
+        assert(SaveFuncs.seek(f, pos, SEEK_SET) == pos);
+        assert(SaveFuncs.read(f, core + pos, steps[i]) == (int)steps[i]);
+        pos += steps[i];
+    }
+    uint8_t *rest = malloc(size - used);
+    assert(rest && SaveFuncs.read(f, rest, size - used) == (int)(size - used));
+    for (size_t i = 0; i < size - used; i++)
+        assert(!rest[i]);
+    free(rest);
+    if (load_past_end)
+    {
+        SaveFuncs.read(f, probe, 1);
+        read_on = true;
+    }
+    /* Back to the first chunk: read and checked again */
+    if (reread_first)
+    {
+        assert(SaveFuncs.seek(f, 0, SEEK_SET) == 0 && SaveFuncs.read(f, probe, 8) == 8);
+        assert(!memcmp(probe, core, 8));
+    }
+    SaveFuncs.close(f);
+    in_restore = false;
+    return true;
+}
+
+static struct PcsxSaveFuncs core_funcs;
+
+/* Saves and loads give back the core's SaveFuncs and all memory. */
+static esp_err_t save(unsigned slot)
+{
+    unsigned before = allocations, yielded = yields;
+    esp_err_t result = pcsx_state_save(slot);
+    assert(!memcmp(&SaveFuncs, &core_funcs, sizeof(SaveFuncs)) && !live && allocations == before);
+    /* Other tasks run once per 64 KiB written. */
+    assert(result != ESP_OK || yields - yielded >= STATE_BYTES / 65536);
+    return result;
+}
+
+static esp_err_t load(unsigned slot)
+{
+    esp_err_t result = pcsx_state_load(slot);
+    assert(!memcmp(&SaveFuncs, &core_funcs, sizeof(SaveFuncs)) && !live && !in_restore);
+    return result;
+}
+
+static uint8_t pattern(size_t i, uint8_t seed)
+{
+    return (uint8_t)((i * 0x9e3779b1u) >> 24) ^ seed;
+}
+
+static void fill(uint8_t seed)
+{
+    for (size_t i = 0; i < sizeof(core); i++)
+        core[i] = pattern(i, seed);
+}
+
+/* A load takes one buffer, restores the state part of the guest state and
+   does not serialize the running state. */
+static void load_fill(unsigned slot, uint8_t seed)
 {
     unsigned before = allocations, saved = saves;
 
     memset(core, 0xab, sizeof(core));
     peak = 0;
-    assert(pcsx_state_load(slot) == ESP_OK);
-    for (unsigned i = 0; i < sizeof(core); i++)
-        assert(core[i] == fill);
-    assert(!live && peak == 1 && allocations == before + 1 && saves == saved);
+    assert(load(slot) == ESP_OK);
+    for (size_t i = 0; i < sizeof(core); i++)
+        assert(core[i] == (i < used ? pattern(i, seed) : 0xab));
+    assert(peak == 1 && allocations == before + 1 && saves == saved);
+}
+
+/* What the core's buffer functions make of the state, as a slot file:
+   header, game path, state. */
+static size_t slot_file(uint8_t *out, uint8_t seed)
+{
+    static uint8_t flat[STATE_BYTES];
+    size_t name_size = strlen(game_path);
+
+    fill(seed);
+    memset(flat, 0xee, sizeof(flat));
+    assert(retro_serialize(flat, sizeof(flat)));
+    memset(out, 0, HEADER_BYTES);
+    memcpy(out, magic, sizeof(magic));
+    put32(out + 8, 1);
+    put32(out + 12, sizeof(flat));
+    put32(out + 16, name_size);
+    put32(out + 20, esp_rom_crc32_le(0, flat, sizeof(flat)));
+    memcpy(out + HEADER_BYTES, game_path, name_size);
+    memcpy(out + HEADER_BYTES + name_size, flat, sizeof(flat));
+    return HEADER_BYTES + name_size + sizeof(flat);
+}
+
+static bool file_is(const char *path, const uint8_t *data, size_t size)
+{
+    static uint8_t buf[HEADER_BYTES + 512 + STATE_BYTES + 1];
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(buf, 1, sizeof(buf), f) : 0;
+
+    if (f)
+        fclose(f);
+    return n == size && !memcmp(buf, data, size);
+}
+
+/* Back from the restart stand-in: the load's buffer, the core's SaveFuncs. */
+static void after_restart(void)
+{
+    free(last_alloc);
+    live--;
+    in_restore = false;
+    SaveFuncs = core_funcs;
+}
+
+/* The load does not come back to its caller (nor to the core's code after
+   the read), and the next boot learns why, once. */
+static void expect_restart(const char *reason)
+{
+    unsigned before = restarts;
+
+    read_on = false;
+    if (!setjmp(restarted))
+    {
+        pcsx_state_load(0);
+        assert(!"the load came back");
+    }
+    assert(restarts == before + 1 && !read_on);
+    after_restart();
+    const char *why = pcsx_state_restarted();
+    assert(why && !strcmp(why, reason) && !pcsx_state_restarted());
 }
 
 int main(int argc, char **argv)
 {
+    static uint8_t expected[HEADER_BYTES + 512 + STATE_BYTES];
     assert(argc == 2);
-    char path[PCSX_STATE_PATH_BYTES], bak[PCSX_STATE_PATH_BYTES + 4];
+    char path[PCSX_STATE_PATH_BYTES], bak[PCSX_STATE_PATH_BYTES + 4], slot7[sizeof(path) + 1];
     assert(pcsx_board_state_path("/sdcard/roms/MR/MR.cue", path, sizeof(path)) == ESP_OK);
     assert(!strcmp(path, "/sdcard/states/ps1/MR/MR.state"));
     assert(pcsx_board_state_path("/sdcard/roms/GT2.CUE", path, sizeof(path)) == ESP_OK);
@@ -156,77 +377,157 @@ int main(int argc, char **argv)
     assert(pcsx_board_state_path("/host/game.cue", path, sizeof(path)) != ESP_OK);
     assert(pcsx_board_state_path("/sdcard/roms/a.cue", path, 5) != ESP_OK);
 
+    core_funcs = SaveFuncs;
+    assert(!pcsx_state_restarted());
+    for (unsigned i = 0; i < STEPS; i++)
+        used += steps[i];
+    assert(used < sizeof(core) - 8);
+
     snprintf(path, sizeof(path), "%s/states/MR/MR.state", argv[1]);
     snprintf(bak, sizeof(bak), "%s.bak", path);
-    assert(pcsx_state_save(0) == ESP_ERR_NOT_SUPPORTED);
+    snprintf(slot7, sizeof(slot7), "%s7", path);
+    assert(save(0) == ESP_ERR_NOT_SUPPORTED);
     assert(pcsx_state_init("/sdcard/roms/MR/MR.cue", path) == ESP_OK);
-    assert(pcsx_state_save(10) == ESP_ERR_INVALID_ARG);
-    assert(pcsx_state_load(0) == ESP_ERR_NOT_FOUND);
-    memset(core, 0x12, sizeof(core));
-    assert(pcsx_state_save(0) == ESP_OK && !live);
+    assert(save(10) == ESP_ERR_INVALID_ARG);
+    assert(load(0) == ESP_ERR_NOT_FOUND);
+    fill(0x12);
+    assert(save(0) == ESP_OK);
     load_fill(0, 0x12);
-    memset(core, 0x34, sizeof(core));
-    assert(pcsx_state_save(9) == ESP_OK && !live);
+    fill(0x34);
+    assert(save(9) == ESP_OK);
     load_fill(9, 0x34);
     load_fill(0, 0x12);
 
-    /* I/O failures keep the old slot. */
-    memset(core, 0x56, sizeof(core));
+    /* The file is as from one buffer of the whole size, and such a file
+       loads and saves again byte for byte. */
+    size_t size = slot_file(expected, 0x5c);
+    assert(save(7) == ESP_OK && file_is(slot7, expected, size));
+    size = slot_file(expected, 0x6d);
+    FILE *f = fopen(slot7, "wb");
+    assert(f && fwrite(expected, 1, size, f) == size && fclose(f) == 0);
+    load_fill(7, 0x6d);
+    assert(save(7) == ESP_OK && file_is(slot7, expected, size));
+
+    /* I/O failures keep the old slot and leave no temporary file. */
+    char temp[sizeof(path) + 4];
+    snprintf(temp, sizeof(temp), "%s.tmp", path);
+    fill(0x56);
     fail_write = true;
-    assert(pcsx_state_save(0) != ESP_OK && !live);
+    assert(save(0) != ESP_OK && !exists(temp));
     fail_write = false;
     load_fill(0, 0x12);
+    /* A write that fails in the middle of the state, and in the zeros */
+    for (unsigned at = 5; at <= 60; at += 55)
+    {
+        fill(0x57);
+        fail_write_at = writes + at;
+        assert(save(0) == ESP_FAIL && !exists(temp));
+        fail_write_at = 0;
+        load_fill(0, 0x12);
+    }
+    /* A seek while saving */
+    seek_in_save = true;
+    assert(save(0) == ESP_FAIL && !exists(temp));
+    seek_in_save = false;
+    load_fill(0, 0x12);
     fail_sync = true;
-    assert(pcsx_state_save(0) != ESP_OK && !live);
+    assert(save(0) != ESP_OK);
     fail_sync = false;
     load_fill(0, 0x12);
     for (unsigned step = 1; step <= 2; step++)
     {
         fail_rename = rename_calls + step;
-        assert(pcsx_state_save(0) != ESP_OK && !live);
+        assert(save(0) != ESP_OK);
         fail_rename = 0;
         load_fill(0, 0x12);
     }
     assert(rename(path, bak) == 0);
     load_fill(0, 0x12);
-    memset(core, 0x78, sizeof(core));
-    assert(pcsx_state_save(0) == ESP_OK && !exists(bak));
+    fill(0x78);
+    assert(save(0) == ESP_OK && !exists(bak));
     load_fill(0, 0x78);
 
     unsigned before = loads;
     assert(pcsx_state_init("/sdcard/roms/other.cue", path) == ESP_OK);
-    assert(pcsx_state_load(0) == ESP_ERR_INVALID_RESPONSE && loads == before);
+    assert(load(0) == ESP_ERR_INVALID_RESPONSE && loads == before);
     assert(pcsx_state_init("/sdcard/roms/MR/MR.cue", path) == ESP_OK);
-    FILE *f = fopen(path, "r+b");
+    f = fopen(path, "r+b");
     assert(f && fseek(f, -1, SEEK_END) == 0);
     fputc(0xff, f);
     assert(fclose(f) == 0);
-    assert(pcsx_state_load(0) == ESP_ERR_INVALID_RESPONSE && loads == before && !live);
-    assert(pcsx_state_save(0) == ESP_OK);
+    assert(load(0) == ESP_ERR_INVALID_RESPONSE && loads == before);
+    assert(save(0) == ESP_OK);
     f = fopen(path, "ab");
     assert(f);
     fputc(0, f);
     fclose(f);
-    assert(pcsx_state_load(0) == ESP_ERR_INVALID_RESPONSE && loads == before && !live);
-    assert(pcsx_state_save(0) == ESP_OK);
+    assert(load(0) == ESP_ERR_INVALID_RESPONSE && loads == before);
+    assert(save(0) == ESP_OK);
     assert(truncate(path, 30) == 0);
-    assert(pcsx_state_load(0) == ESP_ERR_INVALID_RESPONSE && loads == before && !live);
-    assert(pcsx_state_save(0) == ESP_OK);
+    assert(load(0) == ESP_ERR_INVALID_RESPONSE && loads == before);
+    assert(save(0) == ESP_OK);
 
+    /* No buffer for a load: nothing read, nothing restored. */
     fail_alloc = allocations + 1;
-    assert(pcsx_state_save(0) == ESP_ERR_NO_MEM && !live);
-    fail_alloc = allocations + 1;
-    assert(pcsx_state_load(0) == ESP_ERR_NO_MEM && loads == before && !live);
+    assert(load(0) == ESP_ERR_NO_MEM && loads == before);
     fail_alloc = 0;
+    load_fill(0, 0x78);
     fail_save = saves + 1;
-    assert(pcsx_state_save(0) == ESP_FAIL && !live);
+    assert(save(0) == ESP_FAIL);
     fail_save = 0;
+    /* A state past the size: the save fails and the old slot stays. */
+    fill(0x89);
+    save_past_end = true;
+    assert(save(0) == ESP_FAIL);
+    save_past_end = false;
+    load_fill(0, 0x78);
     /* The core rejects the state: the running game stays as it was. */
     memset(core, 0x9a, sizeof(core));
+    before = loads;
     fail_load = loads + 1;
-    assert(pcsx_state_load(0) == ESP_FAIL && loads == before + 1 && !live);
+    assert(load(0) == ESP_FAIL && loads == before + 1);
     for (unsigned i = 0; i < sizeof(core); i++)
         assert(core[i] == 0x9a);
+    /* A read past the size, also before a rejection: the board restarts. */
+    reject_past_end = true;
+    expect_restart("a read past the state size");
+    reject_past_end = false;
+    load_past_end = true;
+    expect_restart("a read past the state size");
+    load_past_end = false;
+    /* A byte that differs from the first pass once: read again, loads. */
+    change_restore_read = true;
+    load_fill(0, 0x78);
+    assert(!change_restore_read);
+    /* A read error, or a chunk that keeps differing, while the core
+       restores: three tries, the last two with the file opened again, then
+       the board restarts and the core gets nothing more. */
+    for (int k = 0; k < 2; k++)
+    {
+        restore_opens = 0;
+        fail_restore_read = !k;
+        change_always = k;
+        expect_restart("a chunk was unreadable");
+        assert(restore_opens == 2);
+        fail_restore_read = change_always = false;
+    }
+    /* Bytes read again: from the checked chunk, or after a check again. A
+       file that changes at those reads restarts or loads as saved. */
+    reread_first = true;
+    load_fill(0, 0x78);
+    reread_first = false;
+    unsigned before_restarts = restarts;
+    change_rereads = true;
+    if (!setjmp(restarted))
+        load_fill(0, 0x78);
+    else
+    {
+        assert(restarts == before_restarts + 1);
+        after_restart();
+        assert(!strcmp(pcsx_state_restarted(), "a chunk was unreadable"));
+    }
+    change_rereads = false;
+    assert(!pcsx_state_restarted());
     load_fill(0, 0x78);
     assert(yields > 100);
     puts("state files OK");

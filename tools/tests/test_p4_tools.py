@@ -105,17 +105,19 @@ class ToolsTest(unittest.TestCase):
             build = subprocess.run([
                 shutil.which("cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-                "-I" + str(root), "-I" + str(REPO / "boards/p4_nano/include"),
+                "-I" + str(root), "-I" + str(REPO / "components/p4_shared/include"),
                 str(REPO / "tools/tests/screen_crc_test.c"),
-                str(REPO / "boards/p4_nano/p4_nano_crc.c"), "-lz", "-o", str(binary),
+                str(REPO / "components/p4_shared/p4_crc.c"), "-lz", "-o", str(binary),
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary), str(root / "picture")], capture_output=True,
                                     text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            game, full = result.stdout.split()
+            game, full, wide = result.stdout.split()
             self.assertEqual(int(game, 16), expected)
             self.assertEqual(int(full, 16), zlib.crc32(b"".join(r[1:] for r in rows)))
+            # The same bytes in longer rows give the same CRC.
+            self.assertEqual(wide, full)
 
     def test_screen_crc_line(self):
         lines = ["\x00\xff garbled ROM line", "I (5) pcsx: other",

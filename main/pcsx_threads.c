@@ -9,6 +9,7 @@
 #if CONFIG_PCSX_GPU_THREAD
 
 #include "pcsx_profile.h"
+#include "pcsx_threads.h"
 #include "pcsxr-threads.h"
 
 #include <pthread.h>
@@ -27,7 +28,11 @@
 #define THREAD_PRIO 4
 #define THREAD_STACK (16 * 1024)
 /* The task watchdog needs the idle task of CPU1 to run. */
-#define YIELD_INTERVAL_US 100000
+#define YIELD_INTERVAL_US 1000000
+#if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1
+_Static_assert(YIELD_INTERVAL_US * 4 <= CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000000LL,
+        "the GPU thread yields well within the task watchdog timeout");
+#endif
 
 struct sthread
 {
@@ -49,6 +54,7 @@ int pcsxr_sthread_core_count = portNUM_PROCESSORS;
 static TaskHandle_t gpu_task;
 static int64_t yield_us;
 static uint32_t idle_us;
+static uint32_t wait_us;
 
 void pcsxr_sthread_init(void)
 {
@@ -172,8 +178,14 @@ static void record_wait(const void *caller, bool cond, int64_t start)
 {
     uint32_t duration = esp_timer_get_time() - start;
 
+    __atomic_fetch_add(&wait_us, duration, __ATOMIC_RELAXED);
     pcsx_profile_record(PCSX_PROFILE_GPU_WAIT, duration);
     pcsx_profile_gpu_wait(caller, cond, duration);
+}
+
+uint32_t pcsx_threads_wait_us(void)
+{
+    return __atomic_load_n(&wait_us, __ATOMIC_RELAXED);
 }
 
 void slock_lock(struct slock *lock)

@@ -78,6 +78,10 @@ void pcsx_control_set_running(bool value)
 {
     running = value;
 }
+static int rule_pins[PCSX_RULES] = {-1, -1};
+void pcsx_control_pin_rule(enum pcsx_control_rule rule, int pin) { rule_pins[rule] = pin; }
+int pcsx_control_rule_pin(enum pcsx_control_rule rule) { return rule_pins[rule]; }
+
 void pcsx_control_status(void)
 {
     statuses++;
@@ -103,7 +107,7 @@ void p4_nano_info(void)
 {
     infos++;
 }
-void p4_nano_game(const char *folder)
+void p4_game(const char *folder)
 {
     games++;
     snprintf(game_arg, sizeof(game_arg), "%s", folder ? folder : "(null)");
@@ -111,7 +115,7 @@ void p4_nano_game(const char *folder)
 /* The SD card; tests clear it to check the commands that need it. */
 static bool sd_ready = true;
 static char sd_args[64];
-bool p4_nano_sd_ready(void)
+bool p4_sd_ready(void)
 {
     return sd_ready;
 }
@@ -185,7 +189,7 @@ void p4_nano_file_command(const char *args)
 static bool menu_open, menu_busy;
 static unsigned menu_closes, menu_statuses;
 static uint16_t menu_buttons;
-bool p4_nano_menu_toggle(uint16_t buttons)
+bool p4_menu_toggle(uint16_t buttons)
 {
     if (menu_busy)
         return false;
@@ -193,25 +197,25 @@ bool p4_nano_menu_toggle(uint16_t buttons)
     menu_buttons = buttons;
     return true;
 }
-bool p4_nano_menu_input(uint16_t buttons)
+bool p4_menu_input(uint16_t buttons)
 {
     if (menu_open)
         menu_buttons = buttons;
     return menu_open;
 }
-void p4_nano_menu_close(void)
+void p4_menu_close(void)
 {
     menu_closes++;
     menu_open = false;
 }
-bool p4_nano_menu_active(void)
+bool p4_menu_active(void)
 {
     return menu_open;
 }
-void p4_nano_menu_tick(void)
+void p4_menu_tick(void)
 {
 }
-void p4_nano_menu_status(void)
+void p4_menu_status(void)
 {
     menu_statuses++;
 }
@@ -219,7 +223,7 @@ void p4_nano_menu_status(void)
 static bool speaker = true;
 static int volume_db = -6;
 static unsigned volume_calls;
-bool p4_nano_audio_volume(int steps, int *db)
+bool p4_audio_volume(int steps, int *db)
 {
     volume_calls++;
     if (!speaker)
@@ -240,7 +244,7 @@ bool p4_nano_audio_set(int on, int stretch)
     audio_mode = stretch >= 0 ? stretch : audio_mode;
     return true;
 }
-bool p4_nano_audio_state(bool *on, const char **stretch)
+bool p4_audio_state(bool *on, const char **stretch)
 {
     if (!speaker)
         return false;
@@ -444,6 +448,21 @@ static void test_serial(void)
     receive_text("audios\n");
     assert(!logs[0]);
 
+    /* Rule pins for measurements */
+    receive_text("rule\n");
+    assert(!strcmp(logs, "I Rules: prefetch auto, copies auto\n"));
+    receive_text("rule prefetch on\nrule copies off\n");
+    assert(!strcmp(logs, "I Rules: prefetch on, copies auto\nI Rules: prefetch on, copies off\n"));
+    assert(rule_pins[PCSX_RULE_PREFETCH] == 1 && rule_pins[PCSX_RULE_COPIES] == 0);
+    receive_text("rule prefetch auto\n");
+    assert(!strcmp(logs, "I Rules: prefetch auto, copies off\n"));
+    receive_text("rule copies\nrule copies maybe\nrule other on\n");
+    assert(!strcmp(logs, "W Use rule [prefetch|copies on|off|auto]\n"
+            "W Use rule [prefetch|copies on|off|auto]\n"
+            "W Use rule [prefetch|copies on|off|auto]\n") && rule_pins[PCSX_RULE_COPIES] == 0);
+    receive_text("rules\n");
+    assert(!logs[0]);
+
     /* A header with an unsupported field is reported once. */
     uint8_t message[PCSX_SERIAL_MESSAGE_SIZE];
     pcsx_serial_write_input(message, 15, 0, 0, 0);
@@ -507,7 +526,7 @@ int main(void)
     assert(state_command("load") && state_requests == 3);
 
     /* Before start, output goes through stdio. */
-    assert(p4_nano_console_printf("early\n") == 6);
+    assert(p4_console_printf("early\n") == 6);
     assert(!uart_calls);
 
     p4_nano_console_start();
@@ -518,13 +537,13 @@ int main(void)
     log_line("log\n");
     assert(events == PCSX_PROFILE_LOG);
     reset();
-    p4_nano_console_printf("SS\n");
+    p4_console_printf("SS\n");
     assert(events == PCSX_PROFILE_SCREENSHOT);
     reset();
 #if CONFIG_ESP_CONSOLE_SECONDARY_NONE
     char text[LINE_BYTES + 1];
 
-    assert(p4_nano_console_printf("first\nsecond\n") == 13);
+    assert(p4_console_printf("first\nsecond\n") == 13);
     assert(uart_calls == 1 && uart_size == 15);
     assert(!memcmp(uart, "first\r\nsecond\r\n", 15));
 
@@ -533,7 +552,7 @@ int main(void)
     uint8_t data[59];
     for (unsigned i = 0; i < sizeof(data); i++)
         data[i] = i * 7;
-    p4_nano_console_base64("FD", data, sizeof(data));
+    p4_console_base64("FD", data, sizeof(data));
     assert(uart_calls == 2 && uart_size == 81 + 9);
     assert(!memcmp(uart, "FD AAcOFRwjKjE4P0ZNVFtiaXB3foWMk5qhqK+2vcTL0tng5+71/AMKERgfJi00O0JJUFdeZWxzeoGI\r\n", 81));
     assert(!memcmp(uart + 81, "FD j5Y=\r\n", 9));
@@ -543,15 +562,15 @@ int main(void)
     reset();
     tx_waits = 0;
     tx_room = 15 + TX_MARGIN;
-    assert(p4_nano_console_printf("first\nsecond\n") == 13);
+    assert(p4_console_printf("first\nsecond\n") == 13);
     assert(!tx_waits && uart_size == 15);
     reset();
     tx_room = 15 + TX_MARGIN - 1;
-    assert(p4_nano_console_printf("first\nsecond\n") == 13);
+    assert(p4_console_printf("first\nsecond\n") == 13);
     assert(tx_waits == 1 && uart_calls == 1 && uart_size == 15);
     reset();
     tx_waits = tx_room = 0;
-    assert(p4_nano_console_printf("first\nsecond\n") == 13);
+    assert(p4_console_printf("first\nsecond\n") == 13);
     assert(tx_waits == 1 && uart_size == 15);
     tx_room = 4096;
 
@@ -563,7 +582,7 @@ int main(void)
     reset();
     memset(text, '\n', LINE_BYTES - 1);
     text[LINE_BYTES - 1] = '\0';
-    assert(p4_nano_console_printf("%s", text) == LINE_BYTES - 1);
+    assert(p4_console_printf("%s", text) == LINE_BYTES - 1);
     assert(uart_calls == 1 && uart_size == 2 * (LINE_BYTES - 1));
     assert(!memcmp(uart, "\r\n\r\n", 4) && !memcmp(uart + uart_size - 2, "\r\n", 2));
 
@@ -575,7 +594,7 @@ int main(void)
     assert(!uart_calls);
 #else
     reset();
-    assert(p4_nano_console_printf("first\nsecond\n") == 13);
+    assert(p4_console_printf("first\nsecond\n") == 13);
     assert(log_line("%s\n", "line") == 5);
     assert(!uart_calls);
 #endif

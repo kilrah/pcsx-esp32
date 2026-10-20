@@ -13,6 +13,17 @@ esp_err_t pcsx_board_state_path(const char *game_path, char *path, size_t capaci
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+/* The host window shows whole frames. */
+void pcsx_board_panel_info(struct pcsx_panel *panel)
+{
+    *panel = (struct pcsx_panel){
+        .width = 640,
+        .height = 480,
+        .format = PCSX_PANEL_XRGB8888,
+        .align = 4,
+    };
+}
+
 bool pcsx_board_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch)
 {
     return false;

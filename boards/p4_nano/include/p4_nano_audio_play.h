@@ -38,9 +38,20 @@ enum audio_stretch
     AUDIO_STRETCH_WSOLA,
 };
 
-/* WSOLA: the crossfade and match length, and the search range */
+/* WSOLA: the crossfade and match length, the search range, and the
+   decimation of the first search stage */
 #define AUDIO_WSOLA_OVERLAP 256
 #define AUDIO_WSOLA_SEEK 160
+#define AUDIO_WSOLA_COARSE 4
+/* Samples past the search arrays that a dot product may read */
+#define AUDIO_WSOLA_PAD 8
+
+/* Sum of a[i] * b[i] for i < n. Samples are 12-bit and n is a positive
+   multiple of 16 up to 256, so the sum fits in 32 bits. a is 16-byte
+   aligned; the bytes from b rounded down to 16 bytes and AUDIO_WSOLA_PAD
+   samples past b[n - 1] are readable. */
+typedef int32_t audio_dot_fn(const int16_t *a, const int16_t *b, unsigned n);
+int32_t audio_dot(const int16_t *a, const int16_t *b, unsigned n);
 
 struct audio_queue
 {
@@ -74,8 +85,16 @@ struct audio_player
        playing (16.16), and the head at the last block */
     uint32_t input;
     unsigned head_seen;
-    int16_t match[AUDIO_WSOLA_OVERLAP];
-    int16_t range[2 * AUDIO_WSOLA_SEEK + AUDIO_WSOLA_OVERLAP];
+    /* The search's dot product: audio_dot, or a vector one that passed its
+       check */
+    audio_dot_fn *dot;
+    /* 16-byte aligned for the dot product */
+    int16_t match[AUDIO_WSOLA_OVERLAP] __attribute__((aligned(16)));
+    int16_t range[2 * AUDIO_WSOLA_SEEK + AUDIO_WSOLA_OVERLAP + AUDIO_WSOLA_PAD]
+            __attribute__((aligned(16)));
+    int16_t match4[AUDIO_WSOLA_OVERLAP / AUDIO_WSOLA_COARSE] __attribute__((aligned(16)));
+    int16_t range4[(2 * AUDIO_WSOLA_SEEK + AUDIO_WSOLA_OVERLAP) / AUDIO_WSOLA_COARSE
+            + AUDIO_WSOLA_PAD] __attribute__((aligned(16)));
 };
 
 void audio_queue_init(struct audio_queue *queue, int16_t *samples);

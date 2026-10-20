@@ -13,6 +13,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "pie_cfg.h"
 #include "sdkconfig.h"
 
 #define TAG "spu"
@@ -113,9 +114,16 @@ static int check_once(struct check_buffers *b)
         t = esp_cpu_get_cycle_count();
         mix_c(expect, src, count, lv, rv);
         c_cycles += esp_cpu_get_cycle_count() - t;
+        /* Each rounding mode in turn: the kernel selects its own. */
+        uint32_t cfg = pie_cfg_check_begin(n % 8);
         t = esp_cpu_get_cycle_count();
         spu_mix_esp_pie(got, src, count, lv, rv);
         fast_cycles += esp_cpu_get_cycle_count() - t;
+        if (!pie_cfg_check_end(cfg, n % 8))
+        {
+            ESP_LOGE(TAG, "PIE check failed: test %u: CFG changed", n);
+            return 0;
+        }
         samples += count;
         if (memcmp(copy, src, count * sizeof(src[0])))
         {
@@ -150,7 +158,7 @@ static int check_once(struct check_buffers *b)
     }
     checked = 0;
     ESP_LOGI(TAG, "PIE check passed: %u buffers, %u samples in %u us; cycles per sample "
-            "C %u.%02u, PIE %u.%02u", TESTS, (unsigned)samples,
+            "C %u.%02u, PIE %u.%02u; 8 rounding modes, CFG restored", TESTS, (unsigned)samples,
             (unsigned)(esp_timer_get_time() - start), (unsigned)(c_cycles / samples),
             (unsigned)(c_cycles * 100 / samples % 100), (unsigned)(fast_cycles / samples),
             (unsigned)(fast_cycles * 100 / samples % 100));

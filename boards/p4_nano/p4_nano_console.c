@@ -2,12 +2,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "p4_menu.h"
 #include "p4_nano_audio.h"
 #include "p4_nano_board.h"
 #include "p4_nano_console.h"
 #include "p4_nano_file.h"
 #include "p4_nano_lcd.h"
-#include "p4_nano_menu.h"
 #include "pcsx_control.h"
 #include "pcsx_profile.h"
 #include "pcsx_serial.h"
@@ -38,7 +38,7 @@ static SemaphoreHandle_t lock;
 /* File, game and state commands use the SD card. */
 static bool card_ready(void)
 {
-    if (p4_nano_sd_ready())
+    if (p4_sd_ready())
         return true;
     ESP_LOGW(TAG, "SD card unavailable");
     return false;
@@ -98,14 +98,14 @@ static void measure_command(const char *args)
         if (pcsx_board_frameskip(&threshold, NULL))
             ESP_LOGI(TAG, "Frameskip is off for the range");
         /* A game stopped after a load starts the count with its next frame. */
-        p4_nano_menu_close();
+        p4_menu_close();
         pcsx_control_set_running(true);
     }
 }
 
 static void resume(void)
 {
-    p4_nano_menu_close();
+    p4_menu_close();
     pcsx_control_set_running(true);
 }
 
@@ -114,8 +114,8 @@ static void status(void)
     int db;
 
     pcsx_control_status();
-    p4_nano_menu_status();
-    if (p4_nano_audio_volume(0, &db))
+    p4_menu_status();
+    if (p4_audio_volume(0, &db))
         ESP_LOGI(TAG, "Volume: %d dB", db);
     else
         ESP_LOGI(TAG, "Volume: no speaker");
@@ -126,7 +126,7 @@ static bool volume(int steps)
 {
     int db;
 
-    if (!p4_nano_audio_volume(steps, &db))
+    if (!p4_audio_volume(steps, &db))
     {
         ESP_LOGW(TAG, "Volume: no speaker");
         return false;
@@ -148,13 +148,47 @@ static void audio_command(const char *args)
         ESP_LOGW(TAG, "Use audio [on|off|stretch wsola|rate|off]");
         return;
     }
-    if (args[0] ? !p4_nano_audio_set(on, mode) : !p4_nano_audio_state(&enabled, &name))
+    if (args[0] ? !p4_nano_audio_set(on, mode) : !p4_audio_state(&enabled, &name))
     {
         ESP_LOGW(TAG, "Audio: no speaker");
         return;
     }
-    p4_nano_audio_state(&enabled, &name);
+    p4_audio_state(&enabled, &name);
     ESP_LOGI(TAG, "Audio: %s, stretch %s", enabled ? "on" : "off", name);
+}
+
+/* Print or set the requested rule states. */
+static void rule_command(const char *args)
+{
+    static const char *const names[PCSX_RULES] = {"prefetch", "copies"};
+    static const char *const pins[3] = {"auto", "off", "on"};
+
+    if (args[0])
+    {
+        unsigned rule;
+        const char *pin = NULL;
+
+        for (rule = 0; rule < PCSX_RULES; rule++)
+        {
+            size_t n = strlen(names[rule]);
+            if (!strncmp(args, names[rule], n) && args[n] == ' ')
+            {
+                pin = args + n + 1;
+                break;
+            }
+        }
+        int value = !pin ? -2 : !strcmp(pin, "auto") ? -1 : !strcmp(pin, "off") ? 0 :
+                !strcmp(pin, "on") ? 1 : -2;
+        if (value < -1)
+        {
+            ESP_LOGW(TAG, "Use rule [prefetch|copies on|off|auto]");
+            return;
+        }
+        pcsx_control_pin_rule((enum pcsx_control_rule)rule, value);
+    }
+    ESP_LOGI(TAG, "Rules: prefetch %s, copies %s",
+            pins[pcsx_control_rule_pin(PCSX_RULE_PREFETCH) + 1],
+            pins[pcsx_control_rule_pin(PCSX_RULE_COPIES) + 1]);
 }
 
 static void command_line(const char *line)
@@ -179,6 +213,8 @@ static void command_line(const char *line)
         resume();
     else if (strcmp(line, "status") == 0)
         status();
+    else if (strncmp(line, "rule", 4) == 0 && (!line[4] || line[4] == ' '))
+        rule_command(line[4] ? line + 5 : "");
     else if (strncmp(line, "measure", 7) == 0 && (!line[7] || line[7] == ' '))
         measure_command(line[7] ? line + 8 : line + 7);
     else if (strcmp(line, "info") == 0)
@@ -198,7 +234,7 @@ static void command_line(const char *line)
     else if (strcmp(line, "game") == 0 || strncmp(line, "game ", 5) == 0)
     {
         if (card_ready())
-            p4_nano_game(line[4] ? line + 5 : NULL);
+            p4_game(line[4] ? line + 5 : NULL);
     }
     else
         state_command(line);
@@ -237,7 +273,7 @@ static void serial_command(const struct pcsx_serial_input *input)
     case PCSX_SERIAL_COMMAND_LOAD_STATE:
         if (arg > 9)
             result = "invalid";
-        else if (!p4_nano_sd_ready()
+        else if (!p4_sd_ready()
                 || !pcsx_control_request_state(id == PCSX_SERIAL_COMMAND_LOAD_STATE, arg, false))
             result = "busy";
         else
@@ -248,7 +284,7 @@ static void serial_command(const struct pcsx_serial_input *input)
         break;
     case PCSX_SERIAL_COMMAND_HOME:
         /* The menu saves and loads states on the card. */
-        if (!p4_nano_sd_ready() || !p4_nano_menu_toggle(input->buttons))
+        if (!p4_sd_ready() || !p4_menu_toggle(input->buttons))
             result = "busy";
         break;
     case PCSX_SERIAL_COMMAND_SCREENSHOT:
@@ -284,7 +320,7 @@ static void serial_command(const struct pcsx_serial_input *input)
 /* While the menu is open, it takes the buttons and the game gets none. */
 static void serial_input(void *context, const struct pcsx_serial_input *input)
 {
-    pcsx_serial_hold(p4_nano_menu_input(input->buttons) ? 0 : input->buttons);
+    pcsx_serial_hold(p4_menu_input(input->buttons) ? 0 : input->buttons);
     if (input->command)
         serial_command(input);
 }
@@ -328,8 +364,8 @@ static void console_task(void *arg)
     {
         uint8_t data[PCSX_SERIAL_MESSAGE_SIZE];
         size_t more = 0;
-        p4_nano_menu_tick();
-        TickType_t wait = p4_nano_menu_active() ? pdMS_TO_TICKS(20)
+        p4_menu_tick();
+        TickType_t wait = p4_menu_active() ? pdMS_TO_TICKS(20)
                 : pcsx_serial_release_expired() ? pdMS_TO_TICKS(50) : portMAX_DELAY;
 
         if (uart_read_bytes(port, data, 1, wait) != 1)
@@ -404,7 +440,7 @@ static int console_vprintf(const char *format, va_list args)
     return length;
 }
 
-int p4_nano_console_printf(const char *format, ...)
+int p4_console_printf(const char *format, ...)
 {
     va_list args;
     int length;
@@ -417,7 +453,7 @@ int p4_nano_console_printf(const char *format, ...)
     return length;
 }
 
-void p4_nano_console_base64(const char *tag, const uint8_t *data, size_t size)
+void p4_console_base64(const char *tag, const uint8_t *data, size_t size)
 {
     static const char digits[] =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -440,7 +476,7 @@ void p4_nano_console_base64(const char *tag, const uint8_t *data, size_t size)
             line[length++] = i + 2 < count ? digits[bits & 63] : '=';
         }
         line[length] = '\0';
-        p4_nano_console_printf("%s %s\n", tag, line);
+        p4_console_printf("%s %s\n", tag, line);
 #if !CONFIG_ESP_CONSOLE_SECONDARY_NONE
         /* VFS can poll; direct UART writes yield while waiting for room. */
         vTaskDelay(1);

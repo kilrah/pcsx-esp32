@@ -2,14 +2,15 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "p4_crc.h"
 #include "p4_nano_cache.h"
-#include "p4_nano_deflate.h"
-#include "p4_nano_console.h"
-#include "p4_nano_crc.h"
 #include "p4_nano_frames.h"
 #include "p4_nano_lcd.h"
-#include "p4_nano_osd.h"
 #include "p4_nano_ppa.h"
+#include "p4_osd.h"
+#include "p4_screen.h"
+#include "p4_ui.h"
+#include "pcsx_board.h"
 #include "pcsx_profile.h"
 
 #include <stdatomic.h>
@@ -45,12 +46,12 @@
 #define LCD_WIDTH 320
 #define LCD_HEIGHT 240
 #define LCD_BYTES (LCD_WIDTH * LCD_HEIGHT * 2)
+/* The first row of the bottom status bar */
+#define OSD_BOTTOM (LCD_HEIGHT - P4_OSD_ROWS)
 /* One buffer written by the PPA, one ready and one on the SPI. */
 #define LCD_BUFFERS 3
 /* PPA output buffers must cover whole L1 and L2 cache lines. */
 #define LCD_ALIGN 128
-/* The core retains pixels outside its active display area. */
-#define SOURCE_BYTES (640 * 512 * 2)
 /* LCD buffers not from a converted frame. */
 #define NO_FRAME UINT32_MAX
 /* The source index of menu pictures; frontend frames use -1. */
@@ -101,10 +102,12 @@ static struct geometry drawn[LCD_BUFFERS];
 /* Status bars on black, top then bottom, covering rows the buffers also
    hold. Only the LCD task draws and sends them; they are drawn only
    between sends. Dirty until both are sent after the last draw. */
-#define BAR_BYTES (P4_NANO_OSD_ROWS * LCD_WIDTH * 2)
+#define BAR_BYTES (P4_OSD_ROWS * LCD_WIDTH * 2)
 _Static_assert(BAR_BYTES == 9600 && BAR_BYTES % LCD_ALIGN == 0, "status bar size");
-_Static_assert((P4_NANO_OSD_BOTTOM - P4_NANO_OSD_ROWS) * LCD_WIDTH * 2 == 134400,
+_Static_assert((OSD_BOTTOM - P4_OSD_ROWS) * LCD_WIDTH * 2 == 134400,
         "game rows between the bars");
+/* The bars hold status text at a UI scale of 1. */
+_Static_assert(LCD_WIDTH < 640 || LCD_HEIGHT < 480, "status bar scale");
 static uint16_t *bars;
 static bool bars_dirty = true;
 #endif
@@ -249,10 +252,10 @@ static esp_err_t draw(const uint16_t *frame)
 /* Sends both bars; they are clean only when both reached the panel. */
 static esp_err_t send_bars(const uint16_t *pixels)
 {
-    esp_err_t result = send_rows(pixels, 0, P4_NANO_OSD_ROWS);
+    esp_err_t result = send_rows(pixels, 0, P4_OSD_ROWS);
 
     if (result == ESP_OK)
-        result = send_rows(pixels + BAR_BYTES / 2, P4_NANO_OSD_BOTTOM, LCD_HEIGHT);
+        result = send_rows(pixels + BAR_BYTES / 2, OSD_BOTTOM, LCD_HEIGHT);
     if (result == ESP_OK)
         bars_dirty = false;
     else
@@ -283,10 +286,10 @@ static int start_blends(const uint16_t *frame)
             .in_bg = {
                 .buffer = bars,
                 .pic_w = LCD_WIDTH,
-                .pic_h = 2 * P4_NANO_OSD_ROWS,
+                .pic_h = 2 * P4_OSD_ROWS,
                 .block_w = LCD_WIDTH,
-                .block_h = P4_NANO_OSD_ROWS,
-                .block_offset_y = bar * P4_NANO_OSD_ROWS,
+                .block_h = P4_OSD_ROWS,
+                .block_offset_y = bar * P4_OSD_ROWS,
                 .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
             },
             .in_fg = {
@@ -294,16 +297,16 @@ static int start_blends(const uint16_t *frame)
                 .pic_w = LCD_WIDTH,
                 .pic_h = LCD_HEIGHT,
                 .block_w = LCD_WIDTH,
-                .block_h = P4_NANO_OSD_ROWS,
-                .block_offset_y = bar ? P4_NANO_OSD_BOTTOM : 0,
+                .block_h = P4_OSD_ROWS,
+                .block_offset_y = bar ? OSD_BOTTOM : 0,
                 .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
             },
             .out = {
                 .buffer = shown_bars,
                 .buffer_size = 2 * BAR_BYTES,
                 .pic_w = LCD_WIDTH,
-                .pic_h = 2 * P4_NANO_OSD_ROWS,
-                .block_offset_y = bar * P4_NANO_OSD_ROWS,
+                .pic_h = 2 * P4_OSD_ROWS,
+                .block_offset_y = bar * P4_OSD_ROWS,
                 .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
             },
             .bg_alpha_update_mode = PPA_ALPHA_FIX_VALUE,
@@ -352,9 +355,9 @@ static void lcd_task(void *arg)
     {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
 #if CONFIG_PCSX_P4_OSD
-        if (p4_nano_osd_update(sent_frames))
+        if (p4_osd_update(sent_frames))
         {
-            p4_nano_osd_draw(bars, bars + BAR_BYTES / 2);
+            p4_osd_draw(bars, bars + BAR_BYTES / 2);
             bars_dirty = true;
         }
 #endif
@@ -401,7 +404,7 @@ static void lcd_task(void *arg)
         if (index >= 0)
         {
 #if CONFIG_PCSX_P4_OSD
-            result = draw_rows(buffers[index], P4_NANO_OSD_ROWS, P4_NANO_OSD_BOTTOM);
+            result = draw_rows(buffers[index], P4_OSD_ROWS, OSD_BOTTOM);
 #else
             result = draw(buffers[index]);
 #endif
@@ -453,7 +456,7 @@ static void lcd_task(void *arg)
                 memcpy(capture->pixels, buffers[from], LCD_BYTES);
 #if CONFIG_PCSX_P4_OSD
                 memcpy(capture->pixels, overlay, BAR_BYTES);
-                memcpy(capture->pixels + P4_NANO_OSD_BOTTOM * LCD_WIDTH * 2,
+                memcpy(capture->pixels + OSD_BOTTOM * LCD_WIDTH * 2,
                         overlay + BAR_BYTES / 2, BAR_BYTES);
 #endif
             }
@@ -505,11 +508,72 @@ static void fit(unsigned size, unsigned panel_size, bool stretch,
     *scale = factor;
 }
 
+void p4_nano_lcd_panel(struct pcsx_panel *panel)
+{
+    *panel = (struct pcsx_panel){
+        .width = LCD_WIDTH,
+        .height = LCD_HEIGHT,
+#if CONFIG_PCSX_LCD_ROTATE_180
+        .rotation = 180,
+#endif
+        .format = PCSX_PANEL_RGB565,
+        .align = LCD_ALIGN,
+    };
+}
+
+/* Source buffers hold converted frames or a panel-sized menu picture. */
+static void source_size(unsigned *width, unsigned *height)
+{
+#if CONFIG_PCSX_P4_SOURCE_BUFFER_PANEL
+    pcsx_frame_max(LCD_WIDTH, width, height);
+#elif CONFIG_PCSX_P4_SOURCE_BUFFER_CUSTOM
+    *width = CONFIG_PCSX_P4_SOURCE_BUFFER_WIDTH;
+    *height = CONFIG_PCSX_P4_SOURCE_BUFFER_HEIGHT;
+#else
+    *width = 640;
+    *height = 512;
+#endif
+    if (*width < LCD_WIDTH)
+        *width = LCD_WIDTH;
+    if (*height < LCD_HEIGHT)
+        *height = LCD_HEIGHT;
+}
+
+static size_t source_bytes(void)
+{
+    unsigned width, height;
+
+    source_size(&width, &height);
+    return (size_t)width * height * 2;
+}
+
+/* Allocated to whole LCD_ALIGN blocks: conversions write back and drop
+   cache lines up to the 64-byte boundary after the last row. */
+static size_t source_alloc_bytes(void)
+{
+    return (source_bytes() + LCD_ALIGN - 1) & ~(size_t)(LCD_ALIGN - 1);
+}
+
+/* A frame larger than the source buffers is not shown; each new size is
+   logged with the count so far. */
+static bool too_large(unsigned width, unsigned height)
+{
+    static atomic_uint count, last;
+    unsigned source_w, source_h;
+
+    if ((size_t)width * height * 2 <= source_bytes())
+        return false;
+    source_size(&source_w, &source_h);
+    atomic_fetch_add(&count, 1);
+    if (atomic_exchange(&last, width << 16 | height) != (width << 16 | height))
+        ESP_LOGW(TAG, "Frame %ux%u larger than the source buffers (%ux%u): not shown, %u so far",
+                width, height, source_w, source_h, atomic_load(&count));
+    return true;
+}
+
 bool p4_nano_lcd_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch)
 {
-    size_t bytes = (size_t)width * height * 2;
-
-    if (!task || !width || !height || bytes > SOURCE_BYTES)
+    if (!task || !width || !height || too_large(width, height))
         return false;
     /* Keep partial core updates intact and finish PPA reads before reuse. */
     acquire_scale();
@@ -531,12 +595,22 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
     if (atomic_load(&menu_mode) && !menu_picture)
         return MENU_DROP;
 
-    /* Scale the width in 1/16 steps, allowing cropped edges or side borders.
-       Heights up to 240 lines stay 1:1. */
-    fit(width, LCD_WIDTH, true, &geometry.in_x, &geometry.in_w,
-            &geometry.out_x, &geometry.scale_x);
-    fit(height, LCD_HEIGHT, false, &geometry.in_y, &geometry.in_h,
-            &geometry.out_y, &geometry.scale_y);
+    /* Games fill the 4:3 area of the panel, menu pictures the whole panel.
+       The width scales in 1/16 steps, allowing cropped edges or side
+       borders; 240 lines take a whole number of panel rows. */
+    struct pcsx_panel panel;
+    unsigned area_x = 0, area_y = 0, area_w = LCD_WIDTH, area_h = LCD_HEIGHT;
+    p4_nano_lcd_panel(&panel);
+    if (!menu_picture)
+        pcsx_panel_game_area(&panel, &area_x, &area_y, &area_w, &area_h);
+    unsigned rows = area_h / 240 ? area_h / 240 : 1;
+    fit(width, area_w, true, &geometry.in_x, &geometry.in_w, &geometry.out_x,
+            &geometry.scale_x);
+    fit(height, area_h / rows, false, &geometry.in_y, &geometry.in_h, &geometry.out_y,
+            &geometry.scale_y);
+    geometry.out_x += area_x;
+    geometry.out_y = geometry.out_y * rows + area_y;
+    geometry.scale_y *= rows;
 
     portENTER_CRITICAL(&lock);
     bool waiting = false;
@@ -651,7 +725,7 @@ void *p4_nano_lcd_task(void)
 
 int p4_nano_lcd_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch)
 {
-    if (!output_task || !width || !height || (size_t)width * height * 2 > SOURCE_BYTES)
+    if (!output_task || !width || !height || too_large(width, height))
         return -1;
     for (;;)
     {
@@ -779,22 +853,41 @@ static esp_err_t capture_screen(uint8_t **pixels)
     return result;
 }
 
-esp_err_t p4_nano_lcd_menu_open(uint16_t *saved)
+static unsigned ui_scale(void)
 {
+    struct pcsx_panel panel;
+
+    p4_nano_lcd_panel(&panel);
+    return pcsx_panel_ui_scale(&panel);
+}
+
+esp_err_t p4_lcd_menu_open(uint16_t *saved)
+{
+    unsigned scale = ui_scale();
+    uint8_t *pixels;
+
     atomic_store(&menu_mode, true);
     /* The output task drops the converted frames that wait. */
     if (output_task)
         xTaskNotifyGive(output_task);
-    return capture_into((uint8_t *)saved);
+    if (scale == 1)
+        return capture_into((uint8_t *)saved);
+    esp_err_t result = capture_screen(&pixels);
+    if (result == ESP_OK)
+    {
+        p4_ui_shrink(saved, (const uint16_t *)pixels, scale);
+        free(pixels);
+    }
+    return result;
 }
 
-esp_err_t p4_nano_lcd_menu_present(const uint16_t *picture)
+esp_err_t p4_lcd_menu_present(const uint16_t *picture)
 {
     if (!task)
         return ESP_ERR_INVALID_STATE;
     acquire_scale();
-    esp_err_t result = start_scale(picture, LCD_WIDTH, LCD_HEIGHT, LCD_WIDTH * 2, MENU_SOURCE,
-            NO_FRAME);
+    esp_err_t result = start_scale(picture, p4_ui_width(), p4_ui_height(), p4_ui_width() * 2,
+            MENU_SOURCE, NO_FRAME);
     if (result == ESP_OK)
         /* The caller draws the next picture into the same buffer. */
         acquire_scale();
@@ -802,9 +895,9 @@ esp_err_t p4_nano_lcd_menu_present(const uint16_t *picture)
     return result;
 }
 
-void p4_nano_lcd_menu_close(const uint16_t *saved)
+void p4_lcd_menu_close(const uint16_t *saved)
 {
-    p4_nano_lcd_menu_present(saved);
+    p4_lcd_menu_present(saved);
     atomic_store(&menu_mode, false);
 }
 
@@ -815,19 +908,7 @@ esp_err_t p4_nano_lcd_screenshot(bool deflate)
 
     if (result == ESP_OK)
     {
-        /* Without memory for it the picture goes out as is. */
-        uint8_t *packed = deflate ? heap_caps_malloc(LCD_BYTES, MALLOC_CAP_SPIRAM) : NULL;
-        size_t z = packed ? p4_nano_deflate(pixels, LCD_BYTES, packed) : 0;
-        char extra[24] = "";
-
-        if (z)
-            snprintf(extra, sizeof(extra), " deflate=%zu", z);
-        p4_nano_console_printf("SCREENSHOT_BEGIN %u %u RGB565LE %u %08lx%s\n",
-                LCD_WIDTH, LCD_HEIGHT, LCD_BYTES,
-                (unsigned long)esp_rom_crc32_le(0, pixels, LCD_BYTES), extra);
-        p4_nano_console_base64("SS", z ? packed : pixels, z ? z : LCD_BYTES);
-        p4_nano_console_printf("SCREENSHOT_END\n");
-        free(packed);
+        p4_screen_send(pixels, LCD_WIDTH, LCD_HEIGHT, deflate);
         free(pixels);
     }
     return result;
@@ -842,9 +923,9 @@ esp_err_t p4_nano_lcd_screen_crc(void)
     {
         ESP_LOGI(TAG, "SCREENCRC lcd=%08lx game=%08lx rows=%d-%d",
                 (unsigned long)esp_rom_crc32_le(0, pixels, LCD_BYTES),
-                (unsigned long)p4_nano_rgb_crc((const uint16_t *)pixels, LCD_WIDTH,
-                        P4_NANO_OSD_ROWS, P4_NANO_OSD_BOTTOM),
-                P4_NANO_OSD_ROWS, P4_NANO_OSD_BOTTOM - 1);
+                (unsigned long)p4_rgb_crc((const uint16_t *)pixels, LCD_WIDTH,
+                        P4_OSD_ROWS, OSD_BOTTOM),
+                P4_OSD_ROWS, OSD_BOTTOM - 1);
         free(pixels);
     }
     return result;
@@ -903,7 +984,8 @@ esp_err_t p4_nano_lcd_init(void)
     xSemaphoreGive(scale_idle);
     for (int i = 0; i < SOURCES; i++)
     {
-        sources[i] = heap_caps_aligned_calloc(LCD_ALIGN, 1, SOURCE_BYTES, MALLOC_CAP_SPIRAM);
+        sources[i] = heap_caps_aligned_calloc(LCD_ALIGN, 1, source_alloc_bytes(),
+                MALLOC_CAP_SPIRAM);
         if (!sources[i])
             return ESP_ERR_NO_MEM;
     }
@@ -1002,7 +1084,7 @@ esp_err_t p4_nano_lcd_init(void)
         return result;
     }
 
-    p4_nano_osd_init();
+    p4_osd_init(LCD_WIDTH, ui_scale());
     if (xTaskCreatePinnedToCore(lcd_task, "pcsx_lcd", 3072, NULL,
             tskIDLE_PRIORITY + 5, &task, LCD_TASK_CORE) != pdPASS)
         return ESP_ERR_NO_MEM;
@@ -1016,5 +1098,9 @@ esp_err_t p4_nano_lcd_init(void)
 
     ESP_LOGI(TAG, "ST7789 %ux%u, SPI %u MHz, PPA scaling, status overlay", LCD_WIDTH, LCD_HEIGHT,
             CONFIG_PCSX_LCD_SPI_MHZ);
+    unsigned source_w, source_h;
+    source_size(&source_w, &source_h);
+    ESP_LOGI(TAG, "Frame sources: %d x %ux%u, PSRAM free %zu KiB", SOURCES, source_w, source_h,
+            heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
     return ESP_OK;
 }

@@ -362,6 +362,17 @@ int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
     return 0;
 }
 
+bool pcsx_board_prefetch_vram(bool on)
+{
+    return false;
+}
+
+bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    return false;
+}
+
 void pcsx_board_drain_output(void)
 {
     fflush(stdout);

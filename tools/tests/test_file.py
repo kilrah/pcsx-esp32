@@ -36,6 +36,7 @@ class FileTest(unittest.TestCase):
                 f'-DP4_NANO_FILE_ROOT="{sd}"', "-I" + str(root),
                 "-I" + str(REPO / "boards/p4_nano"),
                 "-I" + str(REPO / "boards/p4_nano/include"),
+                "-I" + str(REPO / "components/p4_shared/include"),
                 "-I" + str(REPO / "components/pcsx_platform/include"),
                 str(REPO / "tools/tests/file_test.c"), "-o", str(binary),
             ], capture_output=True, text=True)

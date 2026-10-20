@@ -7,13 +7,22 @@
 
 /* void spu_mix_esp_pie(int *sum, const int *src, int count, int lv, int rv)
    sum and src are 16-byte aligned; count is a positive multiple of 8; src
-   values are in the 16-bit range; lv and rv are 0-0x3fff. */
+   values are in the 16-bit range; lv and rv are 0-0x3fff. CFG is per core
+   and not saved per task: the rounding mode is cleared (FLOOR) for the
+   scaled products, and the configuration read at entry is written back. */
+
+/* CFG bits 7:4: vxrm, the rounding mode of instructions with rm = DYNAMIC */
+#define CFG_VXRM	0xf0
 	.text
 	.balign 4
 	.global spu_mix_esp_pie
 	.type spu_mix_esp_pie, @function
 spu_mix_esp_pie:
 	addi	sp, sp, -16
+	esp.movx.r.cfg	a5
+	sw	a5, 4(sp)
+	andi	a5, a5, ~CFG_VXRM
+	esp.movx.w.cfg	a5
 	sh	a3, 0(sp)
 	sh	a4, 2(sp)
 	mv	a5, sp
@@ -46,6 +55,8 @@ spu_mix_esp_pie:
 	esp.vst.128.ip	q4, a5, 16
 	addi	a2, a2, -8
 	bnez	a2, 1b
+	lw	a5, 4(sp)
+	esp.movx.w.cfg	a5
 	addi	sp, sp, 16
 	ret
 	.size spu_mix_esp_pie, . - spu_mix_esp_pie

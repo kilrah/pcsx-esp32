@@ -12,16 +12,22 @@
    Each byte is clamp((Y * 1024 + k) >> 20, 0, 255). Returns 0 without
    writing image if a Y value is outside [-2^19, 2^19].
    Clobbers q0-q7 and SAR (caller-saved; the FreeRTOS port saves them per
-   task) and uses a 128-byte stack frame. Calls nothing. */
+   task) and uses a 144-byte stack frame. CFG is per core and not saved per
+   task: the rounding mode is cleared (FLOOR) for the right shifts, and the
+   configuration read at entry is written back. Calls nothing. */
 
 /* Stack frame: three 16-byte channel rows, then 64 bytes of RGBX pixels,
-   then the guard lanes. */
+   the guard lanes and CFG at entry. */
 #define ROW_R 0
 #define ROW_G 16
 #define ROW_B 32
 #define RGBX 48
 #define LANES 112
-#define FRAME 128
+#define SAVED_CFG 128
+#define FRAME 144
+
+/* CFG bits 7:4: vxrm, the rounding mode of instructions with rm = DYNAMIC */
+#define CFG_VXRM 0xf0
 
 /* PIE instructions take x8-x15 only: a0 SAR value, a1 = 0 and a2 = 255
    for saturation, a3 Y, a4 chroma terms, a5 scratch pointer. The other
@@ -67,6 +73,10 @@
 	.type mdec_rgb24_esp_pie, @function
 mdec_rgb24_esp_pie:
 	addi	sp, sp, -FRAME
+	esp.movx.r.cfg	a5
+	sw	a5, SAVED_CFG(sp)
+	andi	a5, a5, ~CFG_VXRM
+	esp.movx.w.cfg	a5
 	mv	t6, a0
 	mv	t5, a1
 	mv	t4, a2
@@ -160,6 +170,8 @@ mdec_rgb24_esp_pie:
 	bne	t3, t0, 1b
 	li	a0, 1
 2:
+	lw	a5, SAVED_CFG(sp)
+	esp.movx.w.cfg	a5
 	addi	sp, sp, FRAME
 	ret
 	.size mdec_rgb24_esp_pie, . - mdec_rgb24_esp_pie

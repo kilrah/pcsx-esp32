@@ -11,18 +11,14 @@
 #include <stdbool.h>
 
 #include "esp_err.h"
+#include "p4_board.h"
 
 /* After the SD card mount, which holds the saved volume. */
 esp_err_t p4_nano_audio_init(void);
-/* Moves the DAC volume by steps of 3 dB, between -60 and 0 dB; 0 steps
-   reads it. False without a speaker. The volume is saved 2 s after the
-   last change. */
-bool p4_nano_audio_volume(int steps, int *db);
 /* Turns the speaker on or off and sets the stretch (enum audio_stretch);
    -1 keeps one. Changes take effect at a flush and are saved like the
    volume. False without a speaker. */
 bool p4_nano_audio_set(int on, int stretch);
-bool p4_nano_audio_state(bool *on, const char **stretch);
 /* The stretch for "off", "rate" or "wsola", or -1 */
 int p4_nano_audio_stretch(const char *name);
 /* Between frames on the frontend task: saves changed settings. */

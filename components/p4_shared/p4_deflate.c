@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-#include "p4_nano_deflate.h"
+#include "p4_deflate.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -15,13 +15,13 @@
 
 /* Greedy parsing, 6 probes. On states, more probes save about 1% of the
    bytes and cost more time than they save on the serial line. */
-#ifndef P4_NANO_DEFLATE_FLAGS
-#define P4_NANO_DEFLATE_FLAGS (TDEFL_GREEDY_PARSING_FLAG | 6)
+#ifndef P4_DEFLATE_FLAGS
+#define P4_DEFLATE_FLAGS (TDEFL_GREEDY_PARSING_FLAG | 6)
 #endif
 /* The task stack is in PSRAM; the ROM compressor uses about 7 KiB. */
 #define STACK_BYTES 10240
 
-struct p4_nano_deflater
+struct p4_deflater
 {
     TaskHandle_t task;
     /* Job request, job completion, shutdown ready. */
@@ -41,7 +41,7 @@ static size_t deflate(tdefl_compressor *state, const uint8_t *data, size_t size,
     size_t in = size, n = size;
 
     /* DONE only when all of the stream fit in out. */
-    if (!size || tdefl_init(state, NULL, NULL, P4_NANO_DEFLATE_FLAGS) != TDEFL_STATUS_OKAY
+    if (!size || tdefl_init(state, NULL, NULL, P4_DEFLATE_FLAGS) != TDEFL_STATUS_OKAY
             || tdefl_compress(state, data, &in, out, &n, TDEFL_FINISH) != TDEFL_STATUS_DONE
             || in != size || n >= size)
         return 0;
@@ -50,7 +50,7 @@ static size_t deflate(tdefl_compressor *state, const uint8_t *data, size_t size,
 
 static void deflater_task(void *arg)
 {
-    struct p4_nano_deflater *d = arg;
+    struct p4_deflater *d = arg;
 
     while (xSemaphoreTake(d->start, portMAX_DELAY) == pdTRUE && !d->quit)
     {
@@ -58,18 +58,18 @@ static void deflater_task(void *arg)
         xSemaphoreGive(d->done);
     }
     xSemaphoreGive(d->ended);
-    /* p4_nano_deflater_stop() deletes the task. */
+    /* p4_deflater_stop() deletes the task. */
     vTaskSuspend(NULL);
 }
 
-void p4_nano_deflater_stop(struct p4_nano_deflater *d)
+void p4_deflater_stop(struct p4_deflater *d)
 {
     if (!d)
         return;
     if (d->task)
     {
         if (d->running)
-            p4_nano_deflater_wait(d);
+            p4_deflater_wait(d);
         d->quit = true;
         xSemaphoreGive(d->start);
         xSemaphoreTake(d->ended, portMAX_DELAY);
@@ -85,9 +85,9 @@ void p4_nano_deflater_stop(struct p4_nano_deflater *d)
     free(d);
 }
 
-struct p4_nano_deflater *p4_nano_deflater_start(void)
+struct p4_deflater *p4_deflater_start(void)
 {
-    struct p4_nano_deflater *d = heap_caps_calloc(1, sizeof(*d), MALLOC_CAP_SPIRAM);
+    struct p4_deflater *d = heap_caps_calloc(1, sizeof(*d), MALLOC_CAP_SPIRAM);
 
     if (!d)
         return NULL;
@@ -100,13 +100,13 @@ struct p4_nano_deflater *p4_nano_deflater_start(void)
                     tskIDLE_PRIORITY + 1, &d->task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS)
     {
         d->task = NULL;
-        p4_nano_deflater_stop(d);
+        p4_deflater_stop(d);
         return NULL;
     }
     return d;
 }
 
-void p4_nano_deflater_run(struct p4_nano_deflater *d, const uint8_t *data, size_t size,
+void p4_deflater_run(struct p4_deflater *d, const uint8_t *data, size_t size,
         uint8_t *out)
 {
     d->data = data;
@@ -116,23 +116,23 @@ void p4_nano_deflater_run(struct p4_nano_deflater *d, const uint8_t *data, size_
     xSemaphoreGive(d->start);
 }
 
-size_t p4_nano_deflater_wait(struct p4_nano_deflater *d)
+size_t p4_deflater_wait(struct p4_deflater *d)
 {
     xSemaphoreTake(d->done, portMAX_DELAY);
     d->running = false;
     return d->result;
 }
 
-size_t p4_nano_deflate(const uint8_t *data, size_t size, uint8_t *out)
+size_t p4_deflate(const uint8_t *data, size_t size, uint8_t *out)
 {
-    struct p4_nano_deflater *d = p4_nano_deflater_start();
+    struct p4_deflater *d = p4_deflater_start();
     size_t n = 0;
 
     if (d)
     {
-        p4_nano_deflater_run(d, data, size, out);
-        n = p4_nano_deflater_wait(d);
+        p4_deflater_run(d, data, size, out);
+        n = p4_deflater_wait(d);
     }
-    p4_nano_deflater_stop(d);
+    p4_deflater_stop(d);
     return n;
 }

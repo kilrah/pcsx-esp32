@@ -33,6 +33,9 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
   - Up to 48 files can be open. The core keeps the CUE and all its BIN files
     open while it reads the CUE, so a CUE can list up to 47 files.
     A CUE with more files does not start.
+  - Files opened for reading keep a map of their clusters (1 KiB each), so a
+    far seek in a disc image reads no FAT sectors. A file in more than 127
+    fragments seeks as before.
 - LCD: ST7789 320x240 on SPI2 (SCLK 20, MOSI 21, CS 5, DC 26, RST 25, BL 32).
   - SPI clock, color order, inversion, and rotation are under
     "PCSX P4 Nano" in menuconfig. The SPI clock defaults to 80 MHz.
@@ -99,10 +102,29 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
     not registered IRAM-safe, and the app writes no flash while it runs, so
     the cache stays on.
   - Without the speaker, sound is dropped and frames run as fast as they can.
+- VRAM rows lie 1056 halfwords apart in memory (`CONFIG_PCSX_VRAM_PAD`,
+  default on), so that frame buffer and texture rows use all cache sets.
+  - Reads and writes past column 1023 go on at the start of the next row, as
+    with 1024-halfword rows. Primitives whose texels or CLUT entries lie
+    there are drawn by slower spans that read VRAM by those addresses.
 - L1 data cache autoload: misses and hits in PSRAM outside VRAM load the next
   cache lines (`CONFIG_PCSX_P4_DCACHE_AUTOLOAD`, default PSRAM except VRAM).
   - Other choices: off, PS1 RAM, PS1 RAM with VRAM, and all PSRAM.
   - `CONFIG_PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY` loads them on misses only.
+  - `CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU` adds VRAM while the GPU limits
+    the frame rate (default on; PS1 RAM or PSRAM except VRAM). The GPU
+    thread checks every 16 frames:
+    - VRAM goes in when CPU0 waits for the GPU 1 ms per frame or more.
+    - It goes out when CPU0 waits less than 0.25 ms and CPU1 idles 2 ms per
+      frame or more.
+    - Each change is a trial over the next 4 checks, in the order new, old,
+      old, new. VRAM stays in only if its frames are 2 % shorter and CPU0
+      waited 0.5 ms per frame or more without it. A trial that keeps the old
+      state makes the next one wait longer. A change that cannot be made,
+      also the one a trial ends with, or a state load, ends the trial without
+      a result.
+    - `CONFIG_PCSX_VRAM_PREFETCH_TRACE` (debug) logs each check after a quiet
+      profile range.
   - DMA writes into a covered area: PPA VRAM fills pause autoload; SD reads
     and screen captures drop the lines loaded during the DMA.
 - `CONFIG_PCSX_P4_PANIC_RECORDS` prints the memory, bus, cache and MSPI error
@@ -112,7 +134,7 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
     such as VRAM reads and display updates.
   - `gpu_wait` measures frontend mutex/condition waits, including wakeup
     scheduling. It is part of `gpu`, not CPU1 execution time.
-  - At the first queue unlock after 100 ms, the GPU thread delays one tick
+  - At the first queue unlock after 1 s, the GPU thread delays one tick
     if the CPU1 idle counter has not advanced. This lets the idle task run.
   - Video output conversion stays on the emulator task, after the drawing
     it shows.
@@ -121,6 +143,13 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
     the drawing before it, into one of two PSRAM source buffers, and
     continues with the next commands.
     - Frames get the same size and halving as in the core.
+    - On panels narrower than 512, 512- and 640-wide frames become 320 wide
+      and frames of more than 256 lines are halved, so frames are at most
+      368x256; wider panels get up to 640x512.
+    - `CONFIG_PCSX_P4_SOURCE_BUFFER` sizes the source buffers: the largest
+      PS1 frame, 640x512 (default); the largest frame for the panel (368x256
+      here, 912 KiB less PSRAM); or a set size. A buffer is never smaller
+      than the panel. A larger frame is not shown and is logged with a count.
     - Two source buffers are allocated only with this option.
     - The emulator waits while two queued frames are not yet converted.
     - The GPU thread starts the PPA scale of the frame when the PPA and a
@@ -128,6 +157,11 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
       that waits for the PPA is replaced by a newer one.
     - `CONFIG_PCSX_P4_OUTPUT_NO_DROP` keeps every frame for checking output.
       Emulation then slows to the panel rate.
+    - `CONFIG_PCSX_P4_CONVERT_DMA` (default on): the rows of 15-bit frames go
+      through the BitScrambler (a GDMA loopback) while the GPU thread waits.
+      24-bit frames, the 640 and 512 to 320 picks, odd widths and rows that
+      wrap at the right edge of VRAM stay on the CPU, and so does every frame
+      when the check against the CPU convert at the first frame fails.
   - CPU1 use includes the renderer, frame conversion, LCD task and other tasks.
 - Status overlay: the PPA shows the game at half brightness in the top and
   bottom 15-row bars. Text has a one-pixel shadow.
@@ -154,6 +188,11 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
   - `screencrc`: report CRC32 for the captured RGB565 image (`lcd=`) and
     RGB8 game rows 15-224 (`game=`, without PNG filter bytes).
   - `measure WARMUP FRAMES`: measure one frame range; see [Profiling](profiling.md).
+  - `rule`: print the requested settings for adaptive rules.
+  - `rule prefetch on|off|auto`: pin VRAM prefetch for a measurement or
+    restore automatic decisions. The GPU thread applies it at the next
+    frame. The setting lasts until changed or the next boot.
+  - `rule copies on|off|auto`: store a setting; it has no effect yet.
   - `game FOLDER`: restart with the game in `/sdcard/roms/FOLDER` for the
     next boot only (`/sdcard/game.txt`, removed when read). `game keep
     FOLDER` keeps it for every boot; `game -` removes it, so
@@ -273,8 +312,17 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     the same CUE path, matching state size and an intact checksum.
   - Writes use a temporary file. The previous slot remains in `.bak`
     during replacement and can be loaded if replacement was interrupted.
-  - Saving and loading each need one temporary 4.25 MiB PSRAM buffer.
-    Rejected states leave the running game unchanged.
+  - Saves stream the core state into the temporary file and write its
+    checksum into the header last. Loads check the whole file and keep a
+    checksum per 64 KiB chunk, then the core reads the state chunk by chunk,
+    each one checked again before use. A load needs one 64 KiB PSRAM buffer
+    and the chunk checksums, a save no state memory; both log PSRAM free and
+    the largest free block first. Rejected states leave the running game
+    unchanged.
+  - Once the core restores, the board restarts instead of going back to it
+    when a chunk cannot be read or checked after three tries (the file
+    opened again), or when the core reads past the state size. The next boot
+    then skips the `CONFIG_PCSX_STATE_LOAD_SLOT` load once and logs why.
   - `CONFIG_PCSX_STATE_LOAD_SLOT` selects a slot to load at boot; `-1`
     disables it. Missing or invalid files are logged and normal boot continues.
   - Boot loads precede profiling. Range frame numbers then count frames

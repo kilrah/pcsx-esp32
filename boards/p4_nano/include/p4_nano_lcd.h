@@ -10,10 +10,15 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "p4_board.h"
 
 esp_err_t p4_nano_lcd_init(void);
 /* Gives the core an RGB565 buffer that the PPA is not reading. */
 bool p4_nano_lcd_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch);
+struct pcsx_panel;
+
+/* The panel as pcsx_board_panel_info gives it. */
+void p4_nano_lcd_panel(struct pcsx_panel *panel);
 /* Scales an RGB565 frame to the panel and queues it for sending. */
 esp_err_t p4_nano_lcd_present(const void *pixels, unsigned width, unsigned height,
         size_t pitch);
@@ -26,14 +31,6 @@ void p4_nano_lcd_frame_submit(int index, unsigned width, unsigned height, size_t
         uint32_t frame);
 /* The task that sends panel buffers. */
 void *p4_nano_lcd_task(void);
-
-/* Menu mode: frames from the game are dropped, also converted ones that
-   wait, so the GPU thread gets its buffers back. Menu pictures (320 x 240
-   RGB565) go to the panel between the status bars. Open copies the screen
-   as sent into saved; close shows saved again and ends the mode. */
-esp_err_t p4_nano_lcd_menu_open(uint16_t *saved);
-esp_err_t p4_nano_lcd_menu_present(const uint16_t *picture);
-void p4_nano_lcd_menu_close(const uint16_t *saved);
 
 /* Captures a completed panel frame and prints it as base64 RGB565; with
    deflate, as a raw deflate stream when that is smaller. */

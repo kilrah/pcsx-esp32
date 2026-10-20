@@ -9,11 +9,12 @@
 #include "p4_nano_cache.h"
 #include "p4_nano_ppa.h"
 #include "pcsx_board.h"
+#include "pcsx_vram.h"
 
 #include "driver/ppa.h"
 #include "esp_log.h"
 
-#define VRAM_W 1024
+#define VRAM_W PCSX_VRAM_ROW	/* halfwords per row in memory */
 #define VRAM_H 512
 
 static const char *TAG = "p4_nano_fill";

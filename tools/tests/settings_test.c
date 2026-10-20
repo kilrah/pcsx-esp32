@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* boards/p4_nano/p4_nano_settings.c on a host file (SETTINGS_PATH): a new
+/* components/p4_shared/p4_settings.c on a host file (SETTINGS_PATH): a new
    file, a changed key with other lines kept, CRLF lines, a last line
    without a line break, long lines, values that do not fit, a failed
    write that keeps the old file, and no access without a mounted card. */
@@ -13,10 +13,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "p4_nano_settings.c"
+#include "p4_settings.c"
 
 static bool card = true;
-bool p4_nano_sd_ready(void)
+bool p4_sd_ready(void)
 {
     return card;
 }
@@ -49,7 +49,7 @@ static const char *get(const char *key)
 {
     static char value[16];
 
-    return p4_nano_setting_get(key, value, sizeof(value)) ? value : NULL;
+    return p4_setting_get(key, value, sizeof(value)) ? value : NULL;
 }
 
 int main(void)
@@ -58,12 +58,12 @@ int main(void)
 
     remove(SETTINGS_PATH);
     assert(!get("volume"));
-    assert(p4_nano_setting_set("volume", "-9"));
+    assert(p4_setting_set("volume", "-9"));
     expect("volume=-9\n");
     assert(!strcmp(get("volume"), "-9"));
     /* Without a mounted card the file is neither read nor written. */
     card = false;
-    assert(!get("volume") && !p4_nano_setting_set("volume", "-3"));
+    assert(!get("volume") && !p4_setting_set("volume", "-3"));
     card = true;
     expect("volume=-9\n");
 
@@ -71,21 +71,21 @@ int main(void)
     put("# speaker\nvolume2=1\n  volume = -3\nother=x\n   volume=-12  \nlast=y\n");
     assert(!strcmp(get("volume"), "-12") && !strcmp(get("volume2"), "1"));
     assert(!get("volum") && !get("last=y"));
-    assert(p4_nano_setting_set("volume", "-15"));
+    assert(p4_setting_set("volume", "-15"));
     expect("# speaker\nvolume2=1\n  volume = -3\nother=x\nvolume=-15\nlast=y\n");
 
     /* CRLF files keep CRLF, also for an added key. */
     put("a=1\r\nvolume=0\r\n");
-    assert(p4_nano_setting_set("volume", "-3") && p4_nano_setting_set("frameskip", "off"));
+    assert(p4_setting_set("volume", "-3") && p4_setting_set("frameskip", "off"));
     expect("a=1\r\nvolume=-3\r\nframeskip=off\r\n");
     assert(!strcmp(get("volume"), "-3") && !strcmp(get("frameskip"), "off"));
 
     /* A last line without a line break gets one before an added key. */
     put("a=1");
-    assert(p4_nano_setting_set("volume", "-6"));
+    assert(p4_setting_set("volume", "-6"));
     expect("a=1\nvolume=-6\n");
     put("volume=-3");
-    assert(p4_nano_setting_set("volume", "-6"));
+    assert(p4_setting_set("volume", "-6"));
     expect("volume=-6");
 
     /* A line longer than the buffer is no setting and is copied whole. */
@@ -96,7 +96,7 @@ int main(void)
     snprintf(text, sizeof(text), "%sb=2\n", long_line);
     put(text);
     assert(!get("volume") && !strcmp(get("b"), "2"));
-    assert(p4_nano_setting_set("volume", "-6"));
+    assert(p4_setting_set("volume", "-6"));
     snprintf(text, sizeof(text), "%sb=2\nvolume=-6\n", long_line);
     expect(text);
 
@@ -105,7 +105,7 @@ int main(void)
     memcpy(text, "other=", 6);
     text[255] = '\0';
     put(text);
-    assert(p4_nano_setting_set("volume", "-9") && !strcmp(get("volume"), "-9"));
+    assert(p4_setting_set("volume", "-9") && !strcmp(get("volume"), "-9"));
     char want[300];
     snprintf(want, sizeof(want), "%s\nvolume=-9\n", text);
     expect(want);
@@ -117,7 +117,7 @@ int main(void)
     /* A temporary file that cannot be made keeps the old file. */
     put("volume=-3\n");
     assert(mkdir(SETTINGS_TEMP, 0700) == 0);
-    assert(!p4_nano_setting_set("volume", "-6"));
+    assert(!p4_setting_set("volume", "-6"));
     /* The cleanup may have removed the empty folder already. */
     rmdir(SETTINGS_TEMP);
     expect("volume=-3\n");

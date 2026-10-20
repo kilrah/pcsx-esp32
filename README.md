@@ -23,8 +23,10 @@
 - `components/pcsx/rv32rec/`: RV32 dynamic recompiler.
 - `components/pcsx/unai/`, `spu/`, `vram/`, `cspace/`, `mdec/`: P4 fast
   paths for polygons, sound mixing, VRAM writes, color conversion and MDEC output.
+- `components/pcsx/pie/`: checks of the vector (PIE) code.
 - `main/`: application and libretro frontend.
 - `components/pcsx_platform/`: board interface and profiling.
+- `components/p4_shared/`: code shared by the P4 boards.
 - `boards/`: `espemu`, `p4_nano`.
 - `tools/`: host tools, run scripts and tests (`tools/tests/`).
 - `docs/`: [P4 boards](docs/p4-boards.md),

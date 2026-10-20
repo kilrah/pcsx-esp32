@@ -129,6 +129,7 @@ class MdecCoreTest(unittest.TestCase):
                 "-fsanitize=" + sanitizer, "-fno-sanitize-recover=all", "-DPCSX_MDEC_RGB24",
                 *defines,
                 "-I" + str(root), "-I" + str(REPO / "components/pcsx/mdec"),
+                "-I" + str(REPO / "components/pcsx/pie"),
                 "-I" + str(CORE / "libpcsxcore"), "-I" + str(CORE / "include"),
                 str(REPO / "tools/tests/mdec_core_test.c"),
                 str(REPO / "tools/tests/mdec_freertos_mock.c"),

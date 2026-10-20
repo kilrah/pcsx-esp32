@@ -339,6 +339,16 @@ int main(void)
     __atomic_store_n(&quit, true, __ATOMIC_SEQ_CST);
     pcsx_control_set_running(true);
     pthread_join(frontend, NULL);
+    /* Rule pins: -1, 0 or 1; other rules are ignored */
+    assert(pcsx_control_rule_pin(PCSX_RULE_PREFETCH) == -1 &&
+            pcsx_control_rule_pin(PCSX_RULE_COPIES) == -1);
+    pcsx_control_pin_rule(PCSX_RULE_COPIES, 5);
+    pcsx_control_pin_rule(PCSX_RULE_PREFETCH, 0);
+    pcsx_control_pin_rule(PCSX_RULES, 1);
+    assert(pcsx_control_rule_pin(PCSX_RULE_COPIES) == 1 &&
+            pcsx_control_rule_pin(PCSX_RULE_PREFETCH) == 0 && pcsx_control_rule_pin(PCSX_RULES) == -1);
+    pcsx_control_pin_rule(PCSX_RULE_COPIES, -3);
+    assert(pcsx_control_rule_pin(PCSX_RULE_COPIES) == -1);
     printf("control hold OK: %u holds, %u frames, %u states, %u resets\n", given, frames,
             states, resets);
     return 0;

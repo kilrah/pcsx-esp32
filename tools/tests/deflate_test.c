@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* p4_nano_deflate.c on the miniz of libchdr, built with TDEFL_LESS_MEMORY as
+/* p4_deflate.c on the miniz of libchdr, built with TDEFL_LESS_MEMORY as
    in the ROM. Tasks and semaphores run on pthreads. */
 
 #include <assert.h>
@@ -18,7 +18,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "miniz.h"
-#include "p4_nano_deflate.h"
+#include "p4_deflate.h"
 
 /* Failures to inject: the compressor state, the deflater, the Nth semaphore
    (from 1), the task. */
@@ -141,14 +141,14 @@ static size_t round_trip(const uint8_t *data, size_t size)
 
     assert(packed && back);
     packed[size] = 0x5a;
-    n = p4_nano_deflate(data, size, packed);
+    n = p4_deflate(data, size, packed);
     assert((size ? n < size : !n) && packed[size] == 0x5a);
     if (n)
     {
         assert(tinfl_decompress_mem_to_mem(back, size + 1, packed, n, 0) == size);
         assert(!memcmp(back, data, size));
         /* The same input gives the same stream. */
-        assert(p4_nano_deflate(data, size, back) == n && !memcmp(back, packed, n));
+        assert(p4_deflate(data, size, back) == n && !memcmp(back, packed, n));
     }
     free(packed);
     free(back);
@@ -184,44 +184,44 @@ int main(void)
     assert(!round_trip(state, 1) && !round_trip(state, 0));
 
     /* One task for several runs; the caller works while one runs. */
-    struct p4_nano_deflater *d = p4_nano_deflater_start();
+    struct p4_deflater *d = p4_deflater_start();
     assert(d && tasks == 1);
-    p4_nano_deflater_run(d, picture, sizeof(picture), out[0]);
+    p4_deflater_run(d, picture, sizeof(picture), out[0]);
     memset(out[1], 0, sizeof(out[1]));
-    assert(p4_nano_deflater_wait(d) == shot);
-    p4_nano_deflater_run(d, noise, sizeof(noise), out[1]);
-    assert(!p4_nano_deflater_wait(d));
-    p4_nano_deflater_run(d, state, sizeof(state), out[1]);
-    assert(p4_nano_deflater_wait(d) == packed);
+    assert(p4_deflater_wait(d) == shot);
+    p4_deflater_run(d, noise, sizeof(noise), out[1]);
+    assert(!p4_deflater_wait(d));
+    p4_deflater_run(d, state, sizeof(state), out[1]);
+    assert(p4_deflater_wait(d) == packed);
     /* A stop with a run still going waits for it, at once or a little later. */
-    p4_nano_deflater_run(d, picture, sizeof(picture), out[0]);
-    p4_nano_deflater_stop(d);
+    p4_deflater_run(d, picture, sizeof(picture), out[0]);
+    p4_deflater_stop(d);
     for (int i = 0; i < 100; i++)
     {
-        d = p4_nano_deflater_start();
+        d = p4_deflater_start();
         assert(d);
-        p4_nano_deflater_run(d, state, sizeof(state), out[i & 1]);
+        p4_deflater_run(d, state, sizeof(state), out[i & 1]);
         usleep(i % 4 * 50);
-        p4_nano_deflater_stop(d);
+        p4_deflater_stop(d);
     }
-    p4_nano_deflater_stop(NULL);
+    p4_deflater_stop(NULL);
     assert(!tasks && !semaphores);
 
     /* Without memory, a semaphore or a task: NULL, nothing left. */
     no_deflater = true;
-    assert(!p4_nano_deflater_start());
+    assert(!p4_deflater_start());
     no_deflater = false;
     no_memory = true;
-    assert(!p4_nano_deflater_start() && !round_trip(state, sizeof(state)));
+    assert(!p4_deflater_start() && !round_trip(state, sizeof(state)));
     no_memory = false;
     for (no_semaphore = 1; no_semaphore <= 3; no_semaphore++)
     {
         created = 0;
-        assert(!p4_nano_deflater_start());
+        assert(!p4_deflater_start());
     }
     no_semaphore = 0;
     no_task = true;
-    assert(!p4_nano_deflater_start() && !round_trip(state, sizeof(state)));
+    assert(!p4_deflater_start() && !round_trip(state, sizeof(state)));
     assert(!tasks && !semaphores);
     printf("deflate OK: picture %zu -> %zu, state %zu -> %zu\n", sizeof(picture), shot,
             sizeof(state), packed);

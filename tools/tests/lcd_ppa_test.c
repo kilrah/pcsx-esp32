@@ -14,6 +14,11 @@
 #include "pcsx_board.h"
 #include "p4_nano_frames.c"
 
+void pcsx_board_panel_info(struct pcsx_panel *panel)
+{
+    p4_nano_lcd_panel(panel);
+}
+
 struct ppa_client
 {
     ppa_event_callback_t done;
@@ -249,28 +254,28 @@ int esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t panel, int x0, int y0, int 
     return ESP_OK;
 }
 
-int p4_nano_console_printf(const char *format, ...)
+int p4_console_printf(const char *format, ...)
 {
     return 0;
 }
 
-void p4_nano_console_base64(const char *tag, const uint8_t *data, size_t size)
+void p4_console_base64(const char *tag, const uint8_t *data, size_t size)
 {
 }
 
-size_t p4_nano_deflate(const uint8_t *data, size_t size, uint8_t *out)
-{
-    return 0;
-}
-
-uint32_t p4_nano_rgb_crc(const uint16_t *pixels, unsigned width, unsigned y0, unsigned y1)
+size_t p4_deflate(const uint8_t *data, size_t size, uint8_t *out)
 {
     return 0;
 }
 
-void p4_nano_osd_init(void) {}
-bool p4_nano_osd_update(uint32_t sent) { return false; }
-void p4_nano_osd_draw(uint16_t *top, uint16_t *bottom) {}
+uint32_t p4_rgb_crc(const uint16_t *pixels, unsigned width, unsigned y0, unsigned y1)
+{
+    return 0;
+}
+
+void p4_osd_init(int width, int scale) {}
+bool p4_osd_update(uint32_t sent) { return false; }
+void p4_osd_draw(uint16_t *top, uint16_t *bottom) {}
 void pcsx_profile_record(enum pcsx_profile_phase phase, uint32_t duration_us) {}
 void pcsx_profile_output(enum pcsx_profile_output event, uint32_t value)
 {
@@ -436,7 +441,7 @@ static void frame_scales(void)
     size_t pitch;
 
     for (int i = 0; i < P4_NANO_FRAMES; i++)
-        sources[i] = calloc(1, SOURCE_BYTES);
+        sources[i] = calloc(1, source_bytes());
     for (int i = 0; i < LCD_BUFFERS; i++)
         buffers[i] = calloc(1, LCD_BYTES);
     ppa = &srm_client;
@@ -548,7 +553,7 @@ static void menu_mode_scales(void)
     check(scales == before + 1 && frames.state[second] == P4_NANO_FRAME_READY,
             "before the menu: a frame waits behind a scale");
     int wakes = output_wakes;
-    check(p4_nano_lcd_menu_open(saved) == ESP_OK && atomic_load(&menu_mode)
+    check(p4_lcd_menu_open(saved) == ESP_OK && atomic_load(&menu_mode)
             && output_wakes == wakes + 1, "menu open: the output task wakes");
     end_scale();
     xSemaphoreTake(frame_freed, 0);
@@ -564,7 +569,7 @@ static void menu_mode_scales(void)
             && frames.state[index] == P4_NANO_FRAME_FREE && frame_freed->count == 1,
             "menu mode: a converted frame is dropped");
     in_call = frames_in_call;
-    check(p4_nano_lcd_menu_present(picture) == ESP_OK && scales == before + 2 && both_ready
+    check(p4_lcd_menu_present(picture) == ESP_OK && scales == before + 2 && both_ready
             && ready_buffers() == 1 && scale_idle->count == 1,
             "menu mode: the picture scales while two frames come in");
     check(!start_ready() && frames.state[0] == P4_NANO_FRAME_FREE
@@ -574,7 +579,7 @@ static void menu_mode_scales(void)
     check(scales == before + 2 && frames.state[index] == P4_NANO_FRAME_FREE,
             "menu mode: the producer gets a buffer without waiting");
     in_call = end_scale;
-    p4_nano_lcd_menu_close(saved);
+    p4_lcd_menu_close(saved);
     check(scales == before + 3 && !atomic_load(&menu_mode) && ready_buffers() == 1,
             "menu close: the saved picture scales and the mode ends");
     check(!start_ready() && scales == before + 3, "after the menu: no frame is left");
@@ -588,6 +593,26 @@ static void menu_mode_scales(void)
 
 int main(void)
 {
+    /* The panel as the board reports it */
+    struct pcsx_panel panel;
+    p4_nano_lcd_panel(&panel);
+    unsigned panel_w, panel_h;
+    pcsx_board_panel(&panel_w, &panel_h);
+    if (panel.width != LCD_WIDTH || panel.height != LCD_HEIGHT || panel.rotation != 180
+            || panel.format != PCSX_PANEL_RGB565 || panel.align != LCD_ALIGN || panel.scanout
+            || panel_w != LCD_WIDTH || panel_h != LCD_HEIGHT)
+    {
+        printf("panel %ux%u rotation %u format %d align %u scanout %d\n", panel.width,
+                panel.height, panel.rotation, panel.format, panel.align, panel.scanout);
+        exit(1);
+    }
+    /* The allocation ends on an LCD_ALIGN boundary past the largest frame. */
+    if (source_alloc_bytes() % LCD_ALIGN || source_alloc_bytes() < source_bytes()
+            || source_alloc_bytes() - source_bytes() >= LCD_ALIGN)
+    {
+        printf("source allocation %zu for %zu bytes\n", source_alloc_bytes(), source_bytes());
+        exit(1);
+    }
     bars = calloc(2, BAR_BYTES);
     shown_bars = calloc(2, BAR_BYTES);
     blended = xSemaphoreCreateCounting(2, 0);

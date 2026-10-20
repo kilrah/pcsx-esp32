@@ -87,6 +87,13 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
       Other tasks and interrupts remain in `run`.
       Ages count frontend frames finished after the one that made the
       request.
+    - `FRAMES`: frame times (frame end to frame end) against the budget of
+      one frame period: the longest and its frame, p99 and p99.9 (0.25 ms
+      steps), frames over the budget and the longest run of them, the
+      slowest 30 frames in a row (mean and first frame), and the five
+      longest frames (`frame:ms`). `worst_why` gives for each of them
+      `run:io:gpu_wait:wait:compiles`: retro_run time, its I/O waits, GPU
+      waits and the wait after the frame (ms), and code blocks translated.
     - `GPU_YIELD`: GPU thread yields with mean/max time.
     - `JIT`, with the RV32 recompiler: code cache use at the end, and flushes
       because the cache was full, blocks and step blocks translated, and code
@@ -129,7 +136,8 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
   partition, and keep the build and identity lines of each boot (`--reset`
   resets the board first). Each scene adds its CUE, the load line, the start
   and stop frames, the range report and raw lines, `E`/`W` lines, and both
-  CRCs. At the end a leftover game choice is removed and recorded.
+  CRCs, and the `FRAMES` values when the line is there. At the end a
+  leftover game choice is removed and recorded.
   - A scene fails (`errors`, exit status 2) unless its report is the
     requested range (the stop frame plus `warmup`, then `frames`), ends at
     the stop, and has one complete `STAT`, `SPLIT`, `TASKS`, `JIT` and `CRC`

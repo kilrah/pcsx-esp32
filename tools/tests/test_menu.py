@@ -44,8 +44,38 @@ CONTROL_HEADERS = {
         "int clear, int all, unsigned ticks);\n",
 }
 
+# For osd_test.c: a sensor that is missing, fixed heap and run-time values.
+OSD_HEADERS = {
+    **HEADERS,
+    "sdkconfig.h": "#define CONFIG_PCSX_P4_OSD_BLEND 1\n",
+    "driver/temperature_sensor.h": "#include \"esp_err.h\"\n"
+        "typedef void *temperature_sensor_handle_t;\n"
+        "typedef struct { int min, max; } temperature_sensor_config_t;\n"
+        "#define TEMPERATURE_SENSOR_CONFIG_DEFAULT(a, b) {(a), (b)}\n"
+        "static inline esp_err_t temperature_sensor_install(const temperature_sensor_config_t *c, "
+        "temperature_sensor_handle_t *s) { (void)c; (void)s; return ESP_FAIL; }\n"
+        "static inline esp_err_t temperature_sensor_enable(temperature_sensor_handle_t s) "
+        "{ (void)s; return ESP_FAIL; }\n"
+        "static inline esp_err_t temperature_sensor_uninstall(temperature_sensor_handle_t s) "
+        "{ (void)s; return ESP_OK; }\n"
+        "static inline esp_err_t temperature_sensor_get_celsius(temperature_sensor_handle_t s, "
+        "float *c) { (void)s; (void)c; return ESP_FAIL; }\n",
+    "esp_heap_caps.h": "#include <stddef.h>\n#define MALLOC_CAP_SPIRAM 1\n"
+        "#define MALLOC_CAP_INTERNAL 4\n"
+        "static inline size_t heap_caps_get_free_size(unsigned caps) "
+        "{ return caps == MALLOC_CAP_SPIRAM ? 20u << 20 : 196u << 10; }\n"
+        "static inline size_t heap_caps_get_minimum_free_size(unsigned caps) "
+        "{ (void)caps; return 177u << 10; }\n",
+    "esp_psram.h": "#include <stddef.h>\n"
+        "static inline size_t esp_psram_get_size(void) { return 32u << 20; }\n",
+    "freertos/FreeRTOS.h": "#include <stdint.h>\n#define portNUM_PROCESSORS 2\n"
+        "#define configRUN_TIME_COUNTER_TYPE uint32_t\n",
+    "freertos/task.h": "static inline uint32_t ulTaskGetIdleRunTimeCounterForCore(int core) "
+        "{ (void)core; return 0; }\n",
+}
+
 # The menu draws with these.
-UI_SOURCES = ["boards/p4_nano/p4_nano_ui.c", "boards/p4_nano/p4_nano_font.c"]
+UI_SOURCES = ["components/p4_shared/p4_ui.c", "components/p4_shared/p4_font.c"]
 
 
 class MenuTest(unittest.TestCase):
@@ -59,7 +89,9 @@ class MenuTest(unittest.TestCase):
             "-Wno-unused-parameter", "-fsanitize=address,undefined", "-g",
             "-I" + str(root), *extra,
             "-I" + str(REPO / "boards/p4_nano"),
+            "-I" + str(REPO / "components/p4_shared"),
             "-I" + str(REPO / "boards/p4_nano/include"),
+            "-I" + str(REPO / "components/p4_shared/include"),
             "-I" + str(REPO / "components/pcsx_platform/include"),
             str(REPO / "tools/tests" / source), *[str(REPO / path) for path in sources],
             "-o", str(binary),
@@ -71,6 +103,15 @@ class MenuTest(unittest.TestCase):
     def test_ui(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = self.build(Path(directory), {}, "ui_test.c")
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS", result.stdout)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_osd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = self.build(Path(directory), OSD_HEADERS, "osd_test.c",
+                                sources=["components/p4_shared/p4_font.c"])
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("PASS", result.stdout)
@@ -94,7 +135,8 @@ class MenuTest(unittest.TestCase):
                         get.index('"pcsx_rearmed_bios"'))
         update = frontend[frontend.index("case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:"):]
         update = update[:update.index("return true;")]
-        self.assertIn("pcsx_frameskip_update(&frameskip, changes, pcsx_profile_quiet())", update)
+        self.assertIn("pcsx_frameskip_update(&frameskip, frames, changes, pcsx_profile_quiet())",
+                      update)
         status = frontend[frontend.index("case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:"):]
         self.assertIn("callback && pcsx_board_audio() ? callback->callback : NULL",
                       status[:status.index("}")])

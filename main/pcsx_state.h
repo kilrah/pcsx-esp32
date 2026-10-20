@@ -12,6 +12,10 @@
 /* Called on the frontend task, between frames, with GPU work drained. */
 esp_err_t pcsx_state_init(const char *game, const char *base);
 esp_err_t pcsx_state_save(unsigned slot);
+/* A failed load leaves the game as it was. Once the core restores, a byte
+   it cannot get as checked restarts the board. */
 esp_err_t pcsx_state_load(unsigned slot);
+/* After such a restart, once per boot: why; NULL otherwise. */
+const char *pcsx_state_restarted(void);
 
 #endif

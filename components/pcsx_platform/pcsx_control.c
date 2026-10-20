@@ -44,6 +44,7 @@ static struct result
     esp_err_t result;
 } results[RESULTS], kept;
 static uint32_t results_written;
+static int8_t rule_pins[PCSX_RULES] = {-1, -1};
 
 esp_err_t pcsx_control_init(void)
 {
@@ -153,6 +154,17 @@ void pcsx_control_status(void)
             bits & RUN_REQUESTED ? "running" : "stopping";
 
     ESP_LOGI("pcsx", "Game state: %s, frames=%"PRIu32, state, pcsx_profile_frame_count());
+}
+
+void pcsx_control_pin_rule(enum pcsx_control_rule rule, int pin)
+{
+    if (rule < PCSX_RULES)
+        __atomic_store_n(&rule_pins[rule], (int8_t)(pin < 0 ? -1 : pin > 0), __ATOMIC_RELAXED);
+}
+
+int pcsx_control_rule_pin(enum pcsx_control_rule rule)
+{
+    return rule < PCSX_RULES ? __atomic_load_n(&rule_pins[rule], __ATOMIC_RELAXED) : -1;
 }
 
 /* The ticket goes into the request word, so the frontend task reads both

@@ -18,15 +18,43 @@ static uint16_t rgb565(uint16_t p)
 }
 
 #ifdef PCSX_CSPACE_ESP_PIE
-/* Scalar stand-in that checks the ESP PIE calling contract. */
+#include "pie_cfg.h"
+
+/* Scalar stand-in that checks the ESP PIE calling contract, and CFG as the
+   kernel leaves it. CFG_BROKEN 1: the kernel keeps the caller's rounding
+   mode and rounds the right shift up in modes 1-6; 2: it does not write
+   CFG back. */
+#ifndef CFG_BROKEN
+#define CFG_BROKEN 0
+#endif
 static int esp_pie_calls;
+static uint32_t cfg = 0x103;
+
+uint32_t pie_cfg_read(void)
+{
+    return cfg;
+}
+
+void pie_cfg_write(uint32_t v)
+{
+    cfg = v & PIE_CFG_WRITABLE;
+}
 
 void bgr555_to_rgb565_esp_pie(void *dst, const void *src, int pixels)
 {
+    uint32_t entry = cfg;
+
     assert(!((uintptr_t)dst & 15) && !((uintptr_t)src & 15));
     assert(pixels > 0 && !(pixels & 7));
-    for (int i = 0; i < pixels; i++)
-        ((uint16_t *)dst)[i] = rgb565(((const uint16_t *)src)[i]);
+    if (CFG_BROKEN != 1)
+        cfg &= ~PIE_CFG_VXRM;
+    int up = (cfg & PIE_CFG_VXRM) && (cfg & PIE_CFG_VXRM) != 0x70 ? 0x3ff : 0;
+    for (int i = 0; i < pixels; i++) {
+        uint16_t p = ((const uint16_t *)src)[i];
+        ((uint16_t *)dst)[i] = (p & 0x1f) << 11 | (p & 0x3e0) << 1 | ((p + up) >> 10 & 0x1f);
+    }
+    if (CFG_BROKEN != 2)
+        cfg = entry;
     esp_pie_calls++;
 }
 #endif
@@ -80,7 +108,10 @@ int main(void)
                 check(s, d, lengths[i]);
         }
 #ifdef PCSX_CSPACE_ESP_PIE
-    assert(esp_pie_calls > 0);
+    /* The first conversion checks the kernel in each rounding mode; after
+       a failure only C converts. */
+    assert(cfg == 0x103);
+    assert(CFG_BROKEN ? esp_pie_calls == 2 : esp_pie_calls > 8);
 #endif
     return 0;
 }

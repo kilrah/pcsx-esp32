@@ -39,7 +39,7 @@ static void append(const char *text)
     out_size += n;
 }
 
-int p4_nano_console_printf(const char *format, ...)
+int p4_console_printf(const char *format, ...)
 {
     char text[600];
     va_list args;
@@ -55,7 +55,7 @@ int p4_nano_console_printf(const char *format, ...)
 static const uint8_t *running_data, *running_out;
 static size_t running_size;
 
-void p4_nano_console_base64(const char *tag, const uint8_t *bytes, size_t size)
+void p4_console_base64(const char *tag, const uint8_t *bytes, size_t size)
 {
     char text[64];
 
@@ -98,7 +98,7 @@ void *heap_caps_malloc(size_t size, unsigned caps)
 
 /* Halves full chunks, as if deflated; shorter ones stay as they are. A run
    lasts until its wait; runs and waits pair up. */
-static struct p4_nano_deflater
+static struct p4_deflater
 {
     int unused;
 } deflater;
@@ -106,14 +106,14 @@ static bool no_deflater;
 static unsigned deflates, deflaters;
 static size_t result;
 
-struct p4_nano_deflater *p4_nano_deflater_start(void)
+struct p4_deflater *p4_deflater_start(void)
 {
     assert(!deflaters);
     deflaters += !no_deflater;
     return no_deflater ? NULL : &deflater;
 }
 
-void p4_nano_deflater_run(struct p4_nano_deflater *d, const uint8_t *bytes, size_t size,
+void p4_deflater_run(struct p4_deflater *d, const uint8_t *bytes, size_t size,
         uint8_t *out)
 {
     assert(d == &deflater && deflaters && !running_data);
@@ -129,14 +129,14 @@ void p4_nano_deflater_run(struct p4_nano_deflater *d, const uint8_t *bytes, size
     }
 }
 
-size_t p4_nano_deflater_wait(struct p4_nano_deflater *d)
+size_t p4_deflater_wait(struct p4_deflater *d)
 {
     assert(d == &deflater && running_data);
     running_data = running_out = NULL;
     return result;
 }
 
-void p4_nano_deflater_stop(struct p4_nano_deflater *d)
+void p4_deflater_stop(struct p4_deflater *d)
 {
     assert(!d || (d == &deflater && deflaters && !running_data));
     deflaters -= d != NULL;

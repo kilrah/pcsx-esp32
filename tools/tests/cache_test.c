@@ -3,9 +3,10 @@
  */
 
 /* p4_nano_cache.c with mock cache registers: areas per Kconfig choice,
-   nested pauses that wait for loads in flight, and drops of covered DMA
-   buffers only. AREA is 0 off, 1 PS1 RAM, 2 PS1 RAM and VRAM, 3 PSRAM,
-   4 PSRAM except VRAM; MISS is the trigger on misses only. */
+   nested pauses that wait for loads in flight, drops of covered DMA
+   buffers only, and VRAM added on request. AREA is 0 off, 1 PS1 RAM, 2 PS1
+   RAM and VRAM, 3 PSRAM, 4 PSRAM except VRAM; MISS is the trigger on misses
+   only. */
 
 #include <assert.h>
 #include <stdio.h>
@@ -63,6 +64,7 @@ int main(void)
         p4_nano_cache_resume();
         assert(p4_nano_cache_settle(ram, 64) == 0 && mock_syncs == 0);
         assert(mock_regs[CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG] == 0);
+        assert(!pcsx_board_prefetch_vram(true) && !p4_nano_cache_covers(vram, 64));
         printf("PASS cache autoload off\n");
         return 0;
     }
@@ -124,6 +126,42 @@ int main(void)
     assert(enabled());
     assert(p4_nano_cache_settle(ram, 64) == ESP_ERR_TIMEOUT && mock_syncs == syncs && enabled());
     mock_busy = 0;
-    printf("PASS cache autoload area %d%s\n", AREA, MISS ? ", misses only" : "");
+
+#if CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
+    /* VRAM in section 2 on request; each change waits for loads in flight */
+    uint32_t sct2 = CACHE_L1_DCACHE_AUTOLOAD_SCT2_ENA;
+    assert(mock_regs[CACHE_L1_DCACHE_AUTOLOAD_SCT2_ADDR_REG] == 0x48500000 &&
+            mock_regs[CACHE_L1_DCACHE_AUTOLOAD_SCT2_SIZE_REG] == 1 << 20);
+    assert(!(ctrl & sct2) && !p4_nano_cache_covers(vram, 64));
+    mock_busy = 3;
+    assert(pcsx_board_prefetch_vram(true) && mock_busy == 0);
+    assert(mock_regs[CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG] == (ctrl | sct2));
+    assert(p4_nano_cache_covers(vram, 64) && p4_nano_cache_covers((char *)vram + (1 << 20) - 1, 1));
+    assert(p4_nano_cache_covers((char *)vram + (1 << 20), 1) == (AREA == 4));
+    assert(p4_nano_cache_covers((char *)vram - 1, 1) == (AREA == 4));
+    mock_busy = 3;
+    assert(pcsx_board_prefetch_vram(false) && mock_busy == 0);
+    assert(mock_regs[CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG] == ctrl && !p4_nano_cache_covers(vram, 64));
+
+    /* Inside an outer pause the change waits for its resume. */
+    assert(p4_nano_cache_pause());
+    assert(pcsx_board_prefetch_vram(true) && !enabled());
+    p4_nano_cache_resume();
+    assert(mock_regs[CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG] == (ctrl | sct2));
+
+    /* Loads that do not end keep VRAM in; adding does not wait for them. */
+    mock_busy = 1 << 30;
+    assert(!pcsx_board_prefetch_vram(false) && p4_nano_cache_covers(vram, 64));
+    assert(mock_regs[CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG] == (ctrl | sct2));
+    assert(pcsx_board_prefetch_vram(true) && enabled());
+    mock_busy = 0;
+    assert(pcsx_board_prefetch_vram(false) && !p4_nano_cache_covers(vram, 64));
+    assert(mock_regs[CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG] == ctrl);
+#else
+    assert(!pcsx_board_prefetch_vram(true));
+    assert(mock_regs[CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG] == ctrl);
+#endif
+    printf("PASS cache autoload area %d%s%s\n", AREA, MISS ? ", misses only" : "",
+            VRAM ? ", VRAM on request" : "");
     return 0;
 }

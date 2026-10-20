@@ -3,8 +3,8 @@
  */
 
 /* main/pcsx_frameskip.c: the core's frameskip options from the board's
-   choice, off in measured ranges, the update flag and the queue occupancy
-   with its stretch discount. */
+   choice, off in measured ranges, the update flag (only for options that
+   change) and the queue occupancy with its stretch discount. */
 
 #include <assert.h>
 #include <stdio.h>
@@ -26,7 +26,7 @@ int main(void)
     assert(!strcmp(option(&state, "pcsx_rearmed_frameskip_type", 0, 5, false), "disabled"));
     assert(!strcmp(option(&state, "pcsx_rearmed_frameskip_threshold", 0, 5, false), "40"));
     assert(!option(&state, "pcsx_rearmed_frameskip_interval", 0, 5, false));
-    assert(!pcsx_frameskip_update(&state, 5, false));
+    assert(!pcsx_frameskip_update(&state, 0, 5, false));
     assert(!strcmp(option(&state, "pcsx_rearmed_frameskip_type", -1, 5, false),
             "auto_threshold"));
     assert(!option(&state, "pcsx_rearmed_frameskip_interval", -1, 5, false));
@@ -38,17 +38,21 @@ int main(void)
     assert(!option(&state, "pcsx_rearmed_frameskip", 3, 5, false));
 
     /* A change is reported until the core reads the type again. */
-    assert(pcsx_frameskip_update(&state, 6, false) && pcsx_frameskip_update(&state, 6, false));
+    assert(pcsx_frameskip_update(&state, 3, 6, false) && pcsx_frameskip_update(&state, 3, 6, false));
     option(&state, "pcsx_rearmed_frameskip_type", 3, 6, false);
-    assert(!pcsx_frameskip_update(&state, 6, false));
+    assert(!pcsx_frameskip_update(&state, 3, 6, false));
     /* A measured range turns it off, and its end turns it on again. */
-    assert(pcsx_frameskip_update(&state, 6, true));
+    assert(pcsx_frameskip_update(&state, 3, 6, true));
     assert(!strcmp(option(&state, "pcsx_rearmed_frameskip_type", 3, 6, true), "disabled"));
     assert(!option(&state, "pcsx_rearmed_frameskip_interval", 3, 6, true));
-    assert(!pcsx_frameskip_update(&state, 6, true));
-    assert(pcsx_frameskip_update(&state, 6, false));
+    assert(!pcsx_frameskip_update(&state, 3, 6, true));
+    assert(pcsx_frameskip_update(&state, 3, 6, false));
     assert(!strcmp(option(&state, "pcsx_rearmed_frameskip_type", 3, 6, false),
             "fixed_interval"));
+    /* With frameskip off, a measured range changes nothing. */
+    option(&state, "pcsx_rearmed_frameskip_type", 0, 7, false);
+    assert(!pcsx_frameskip_update(&state, 0, 7, true) && !pcsx_frameskip_update(&state, 0, 7, false));
+    assert(pcsx_frameskip_update(&state, -1, 7, false) && !pcsx_frameskip_update(&state, -1, 7, true));
 
     /* Occupancy: 100% at the queue target and above */
     assert(pcsx_frameskip_occupancy(0.0f, 1.0f) == 0

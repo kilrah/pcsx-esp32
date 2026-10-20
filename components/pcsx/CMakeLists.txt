@@ -103,6 +103,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     GPU_UNAI
     GPU_UNAI_NO_OLD
     USE_GPULIB=1
+    # Video RAM through psxMapHook (main/pcsx_map.c)
+    GPULIB_USE_MMAP=1
     REARMED
     BUILTIN_GPU=unai
     USE_MINIZ
@@ -110,6 +112,10 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     P_HAVE_POSIX_MEMALIGN=0
     DISABLE_MEM_LUTS=0
 )
+# VRAM rows in memory (components/pcsx_platform/include/pcsx_vram.h)
+if(CONFIG_PCSX_VRAM_PAD)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_VRAM_STRIDE=1056)
+endif()
 if(CONFIG_PCSX_RV32REC)
     # gte.c's CTC2 clears the GTE ranges rv32rec_gte.c keeps.
     target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC
@@ -164,6 +170,8 @@ if(CONFIG_IDF_TARGET_ESP32P4)
     set(pcsx_isa "rv32imafc_zicsr_zifencei_zaamo_zalrsc_zba_zbb_zbs_zcb")
     if(NOT "$ENV{PCSX_BOARD}" STREQUAL "espemu")
         string(APPEND pcsx_isa "_xesploop_xespv")
+        # CFG access for the checks of the PIE kernels
+        target_include_directories(${COMPONENT_LIB} PRIVATE "pie")
         target_sources(${COMPONENT_LIB} PRIVATE "cspace/cspace_rgb565_esp_pie.S"
             "mdec/mdec_rgb24.c" "mdec/mdec_rgb24_esp_pie.S" "unai/unai_poly_esp_pie.S")
         set_source_files_properties("unai/unai_poly.c"

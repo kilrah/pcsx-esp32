@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "mdec_rgb24.h"
+#include "pie_cfg.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -55,12 +56,34 @@ static void oracle(const int *blk, u8 *image)
 /* Makes the kernel write a wrong first byte, as a broken core would */
 static int broken;
 
+/* CFG as the kernel leaves it. CFG_BROKEN 1: the kernel keeps the caller's
+   rounding mode and rounds up in modes 1-6; 2: it does not write CFG back
+   after a conversion; 3: nor after a declined Y value. */
+#ifndef CFG_BROKEN
+#define CFG_BROKEN 0
+#endif
+static uint32_t cfg = 0x103;
+
+uint32_t pie_cfg_read(void)
+{
+    return cfg;
+}
+
+void pie_cfg_write(uint32_t v)
+{
+    cfg = v & PIE_CFG_WRITABLE;
+}
+
 /* The kernel's steps: Y << 10 plus the chroma term, >> 20, saturated, then
    four RGBX words packed to three. No step may overflow when it returns 1. */
 int mdec_rgb24_esp_pie(unsigned char *image, const int32_t *y, const int32_t *k)
 {
     unsigned char *first = image;
+    uint32_t entry = cfg;
 
+    if (CFG_BROKEN != 1)
+        cfg &= ~PIE_CFG_VXRM;
+    int32_t up = (cfg & PIE_CFG_VXRM) && (cfg & PIE_CFG_VXRM) != 0x70 ? (1 << 20) - 1 : 0;
     int32_t max = y[0], min = y[0];
 
     for (int i = 0; i < 256; i++)
@@ -69,7 +92,11 @@ int mdec_rgb24_esp_pie(unsigned char *image, const int32_t *y, const int32_t *k)
         min = y[i] < min ? y[i] : min;
     }
     if (max > 1 << 19 || min < -(1 << 19))
+    {
+        if (CFG_BROKEN != 3)
+            cfg = entry;
         return 0;
+    }
     for (int py = 0; py < 16; py++)
     {
         uint32_t rgbx[16];
@@ -86,7 +113,7 @@ int mdec_rgb24_esp_pie(unsigned char *image, const int32_t *y, const int32_t *k)
                 int32_t v = (int32_t)(((uint32_t)yv << 10) + (uint32_t)k[ch * 64 + c]);
 
                 assert(wide == v);
-                v >>= 20;
+                v = (int32_t)(((int64_t)v + up) >> 20);
                 rgbx[px] |= (uint32_t)(v < 0 ? 0 : v > 255 ? 255 : v) << ch * 8;
             }
         }
@@ -103,6 +130,8 @@ int mdec_rgb24_esp_pie(unsigned char *image, const int32_t *y, const int32_t *k)
         }
     }
     *first ^= broken;
+    if (CFG_BROKEN != 2)
+        cfg = entry;
     return 1;
 }
 
@@ -156,7 +185,14 @@ int main(void)
     /* Nothing is converted before the check passes. */
     fill(-1000, 1000);
     assert(!check(0));
-    assert(mdec_rgb24_check());
+#if CFG_BROKEN
+    /* The check calls the kernel in each rounding mode and restores CFG. */
+    assert(!mdec_rgb24_check() && cfg == 0x103);
+    assert(!check(0));
+    puts("mdec_rgb24_test passed");
+    return 0;
+#endif
+    assert(mdec_rgb24_check() && cfg == 0x103);
 
     /* Typical, full range and boundary values */
     for (int n = 0; n < 2000; n++)

@@ -7,7 +7,9 @@
    rounding back at full speed, linear interpolation; flushes; balance and
    fill; volume steps. WSOLA: unchanged samples at r = 1, input used per
    block at each ratio, pitch and joins of a sine, the search against a full
-   search, fades at a shortage and a start. With "threads", a writer and the
+   search and against fresh energies at each start, the dot product's reads
+   as the PIE one makes them, fades at a shortage and a start. With
+   "threads", a writer and the
    player run on two threads (built with TSan) and every played sample must
    follow the last. */
 
@@ -504,6 +506,158 @@ static void test_wsola_search(void)
     printf("wsola search: %u of 400 below the full search\n", worse);
 }
 
+/* best_start with each energy summed afresh, as before running sums */
+static unsigned fresh_start(const struct audio_player *player, unsigned first, unsigned last,
+        unsigned nominal)
+{
+    int16_t match4[OVERLAP / COARSE], range4[(2 * SEEK + OVERLAP) / COARSE];
+    const int16_t *match = player->match, *range = player->range;
+    unsigned best = nominal, count = (last + OVERLAP) / COARSE;
+    float top = -1e30f;
+
+    for (unsigned i = 0; i < OVERLAP / COARSE; i++)
+        match4[i] = (int16_t)((match[4 * i] + match[4 * i + 1] + match[4 * i + 2]
+                + match[4 * i + 3]) >> 2);
+    for (unsigned i = 0; i < count; i++)
+        range4[i] = (int16_t)((range[4 * i] + range[4 * i + 1] + range[4 * i + 2]
+                + range[4 * i + 3]) >> 2);
+    for (unsigned k = (first + COARSE - 1) / COARSE; k * COARSE <= last; k++)
+    {
+        int32_t c = 0, e = 0;
+        for (unsigned i = 0; i < OVERLAP / COARSE; i++)
+        {
+            c += match4[i] * range4[k + i];
+            e += range4[k + i] * range4[k + i];
+        }
+        float value = score(c, e);
+        unsigned start = k * COARSE;
+        if (value > top || (value == top
+                && (start > nominal ? start - nominal : nominal - start)
+                < (best > nominal ? best - nominal : nominal - best)))
+        {
+            top = value;
+            best = start;
+        }
+    }
+    unsigned center = best;
+    top = -1e30f;
+    for (unsigned start = center > first + 3 ? center - 3 : first;
+            start <= center + 3 && start <= last; start++)
+    {
+        int32_t c = 0, e = 0;
+        for (unsigned i = 0; i < OVERLAP; i++)
+        {
+            c += match[i] * range[start + i];
+            e += range[start + i] * range[start + i];
+        }
+        float value = score(c, e);
+        if (value > top || (value == top
+                && (start > nominal ? start - nominal : nominal - start)
+                < (best > nominal ? best - nominal : nominal - best)))
+        {
+            top = value;
+            best = start;
+        }
+    }
+    return best;
+}
+
+/* audio_dot reading b as the PIE dot product does: aligned 16-byte blocks
+   from the one holding b[0] to the one after b[n - 1]. Each block must lie
+   in the player's array and its padding; a is match or match4. */
+static const struct audio_player *dot_player;
+static unsigned dot_calls;
+
+static int32_t block_dot(const int16_t *a, const int16_t *b, unsigned n)
+{
+    const struct audio_player *p = dot_player;
+    const int16_t *array = a == p->match ? p->range : p->range4;
+    size_t size = a == p->match ? sizeof(p->range) : sizeof(p->range4);
+    uintptr_t first = (uintptr_t)b & ~(uintptr_t)15, end = first + 16 * (n / 8 + 1);
+
+    assert(a == p->match || a == p->match4);
+    assert(!((uintptr_t)a & 15) && !((uintptr_t)array & 15) && n && !(n % 16));
+    assert(first >= (uintptr_t)array && end <= (uintptr_t)array + size);
+    dot_calls++;
+    return audio_dot(a, b, n);
+}
+
+/* Running energies pick the same start as fresh sums: tones, noise, full
+   scale and silence, over random search spans, with the reads of the PIE
+   dot product. */
+static void test_wsola_search_energies(void)
+{
+    struct audio_player player;
+
+    audio_player_init(&player, AUDIO_STRETCH_WSOLA);
+    player.dot = block_dot;
+    dot_player = &player;
+    dot_calls = 0;
+    srand(7);
+    for (unsigned t = 0; t < 4000; t++)
+    {
+        unsigned kind = t % 4, base = t * 331;
+        for (unsigned i = 0; i < AUDIO_WSOLA_OVERLAP; i++)
+            player.match[i] = (int16_t)((kind == 0 ? tone(base + i) : kind == 1
+                    ? bright(base + i) : kind == 2 ? (rand() & 0xffff) - 32768 : 0) >> 4);
+        for (unsigned i = 0; i < 2 * AUDIO_WSOLA_SEEK + AUDIO_WSOLA_OVERLAP; i++)
+            player.range[i] = (int16_t)((kind == 0 ? tone(base + 50 + i) : kind == 1
+                    ? bright(base + 50 + i) : kind == 2 ? (rand() & 1 ? 32767 : -32768)
+                    : 0) >> 4);
+        unsigned last = (unsigned)rand() % (2 * AUDIO_WSOLA_SEEK + 1);
+        unsigned first = (unsigned)rand() % (last + 1);
+        unsigned nominal = first + (unsigned)rand() % (last - first + 1);
+        assert(best_start(&player, first, last, nominal)
+                == fresh_start(&player, first, last, nominal));
+    }
+    assert(dot_calls >= 4000);
+}
+
+/* Two tones without noise, so both runs below get the same input */
+static void write_tones(unsigned *n, size_t frames)
+{
+    int16_t stereo[2 * AUDIO_BLOCK];
+
+    assert(frames <= AUDIO_BLOCK);
+    for (size_t i = 0; i < frames; i++, (*n)++)
+        stereo[2 * i] = stereo[2 * i + 1] = (int16_t)(6000.0 * sin(*n * 2 * M_PI * 441
+                / AUDIO_RATE) + 2500.0 * sin(*n * 2 * M_PI * 137 / AUDIO_RATE));
+    assert(audio_queue_write(&queue, stereo, frames) == frames);
+}
+
+/* A run at half speed with the PIE reads plays the same samples as with
+   audio_dot. */
+static void test_wsola_dot_blocks(void)
+{
+    uint64_t hashes[2];
+
+    for (unsigned run = 0; run < 2; run++)
+    {
+        struct audio_player player;
+        uint64_t hash = 14695981039346656037u;
+
+        audio_queue_init(&queue, samples);
+        audio_player_init(&player, AUDIO_STRETCH_WSOLA);
+        if (run)
+            player.dot = block_dot;
+        dot_player = &player;
+        dot_calls = 0;
+        unsigned n = 0;
+        while (n < AUDIO_TARGET + AUDIO_BLOCK)
+            write_tones(&n, AUDIO_BLOCK);
+        for (unsigned b = 0; b < 300; b++)
+        {
+            write_tones(&n, b < 50 ? AUDIO_BLOCK : AUDIO_BLOCK / 2);
+            audio_player_block(&player, &queue, block);
+            for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+                hash = (hash ^ (uint16_t)block[i]) * 1099511628211u;
+        }
+        hashes[run] = hash;
+        assert(run ? dot_calls > 1000 : !dot_calls);
+    }
+    assert(hashes[0] == hashes[1]);
+}
+
 static void test_wsola_fades(void)
 {
     struct audio_player player;
@@ -814,6 +968,8 @@ int main(int argc, char **argv)
         test_wsola_unchanged();
         test_wsola_ratio();
         test_wsola_search();
+        test_wsola_search_energies();
+        test_wsola_dot_blocks();
         test_wsola_fades();
         test_wsola_bounds();
         test_select();

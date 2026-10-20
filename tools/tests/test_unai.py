@@ -78,7 +78,8 @@ class UnaiTest(unittest.TestCase):
                              "-O1", "-fsanitize=address,undefined",
                              "-fno-sanitize-recover=all", "-g", "-DPCSX_UNAI_PIE",
                              "-DUNAI_GCOL_64=" + gcol64, "-DLOGICAL=" + logical,
-                             "-I" + str(root), "-I" + str(REPO / "components/pcsx/unai")]
+                             "-I" + str(root), "-I" + str(REPO / "components/pcsx/unai"),
+                             "-I" + str(REPO / "components/pcsx/pie")]
                     model = root / "model.o"
                     build = subprocess.run(flags + [
                         "-Dmain=model_main", "-c", str(REPO / "tools/tests/unai_pie_model.c"),
@@ -106,11 +107,28 @@ class UnaiTest(unittest.TestCase):
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
                 "-DPCSX_UNAI_PIE", "-DUNAI_GCOL_64=0", "-I" + str(root),
                 "-I" + str(REPO / "components/pcsx/unai"), "-I" + str(REPO / "tools/tests"),
+                "-I" + str(REPO / "components/pcsx/pie"),
                 str(REPO / "tools/tests/unai_pie_overlap_test.c"), "-o", str(binary),
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def run_model(self, root, logical, broken=0):
+        binary = root / "unai_pie_model"
+        build = subprocess.run([
+            shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+            "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            "-g", "-DPCSX_UNAI_PIE", "-DUNAI_GCOL_64=0", "-DLOGICAL=" + logical,
+            "-DCFG_BROKEN=%d" % broken,
+            "-I" + str(root), "-I" + str(REPO / "components/pcsx/unai"),
+            "-I" + str(REPO / "components/pcsx/pie"),
+            str(REPO / "tools/tests/unai_pie_model.c"), "-o", str(binary),
+        ], capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
 
     def test_vector_gouraud_pass_model(self):
         # unai_poly_check() on host with a C model of unai_poly_esp_pie.S, with
@@ -121,21 +139,155 @@ class UnaiTest(unittest.TestCase):
                         tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     write_headers(root, long_check)
-                    binary = root / "unai_pie_model"
-                    build = subprocess.run([
-                        shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                        "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                        "-g", "-DPCSX_UNAI_PIE", "-DUNAI_GCOL_64=0", "-DLOGICAL=" + logical,
-                        "-I" + str(root), "-I" + str(REPO / "components/pcsx/unai"),
-                        str(REPO / "tools/tests/unai_pie_model.c"), "-o", str(binary),
-                    ], capture_output=True, text=True)
-                    self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-                    result = subprocess.run([str(binary)], capture_output=True, text=True,
-                                            timeout=300)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertIn("vector", result.stdout)
-                    self.assertIn("(passed)", result.stdout)
-                    self.assertNotIn("failed", result.stdout)
+                    stdout = self.run_model(root, logical)
+                    self.assertIn("vector", stdout)
+                    self.assertIn("(passed)", stdout)
+                    self.assertNotIn("failed", stdout)
+
+    def test_vector_pass_cfg(self):
+        # Passes that keep the caller's rounding mode or do not write CFG back
+        # fail the check.
+        for broken, log in ((1, "expected"), (2, "CFG changed")):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_headers(root)
+                stdout = self.run_model(root, "0", broken)
+                self.assertIn(log, stdout)
+                self.assertIn("(failed)", stdout)
+
+    def run_fill(self, root, stride, mutant=None):
+        # The renderer from a copy of gpu_unai/, so that mutants can edit it
+        core = REPO / "components/pcsx/core"
+        shutil.copytree(core / "plugins/gpu_unai", root / "plugins/gpu_unai")
+        for name in ("plugins/gpulib", "frontend", "include"):
+            (root / name).symlink_to(core / name)
+        if mutant:
+            path, old, new = mutant
+            text = (root / path).read_text()
+            self.assertEqual(text.count(old), 1, old)
+            (root / path).write_text(text.replace(old, new))
+        defines = ["-DPCSX_UNAI_FAST_FILL", "-DUSE_GPULIB=1", "-DGPU_UNAI", "-DGPU_UNAI_NO_OLD"]
+        if stride:
+            defines.append("-DPCSX_VRAM_STRIDE=%d" % stride)
+        sanitize = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
+        binary = root / "unai_fill_test"
+        steps = [
+            # The renderer shifts negative values (E5 offsets): ASan only
+            [shutil.which("c++"), "-std=gnu++17", "-O1", "-w", "-fsanitize=address", "-g",
+             *defines,
+             "-I" + str(core / "include"), "-I" + str(REPO / "components/pcsx/unai"),
+             "-I" + str(core / "deps/libretro-common/include"), "-c",
+             str(root / "plugins/gpu_unai/gpulib_if.cpp"), "-o", str(root / "renderer.o")],
+            [shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+             "-Wno-unused-parameter", "-O1", *sanitize, *defines,
+             "-I" + str(core / "plugins/gpulib"), "-I" + str(REPO / "components/pcsx/unai"),
+             "-c", str(REPO / "tools/tests/unai_fill_test.c"), "-o", str(root / "test.o")],
+            [shutil.which("c++"), *sanitize, str(root / "renderer.o"), str(root / "test.o"),
+             "-o", str(binary)],
+        ]
+        for step in steps:
+            build = subprocess.run(step, capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        return subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
+
+    def run_edge(self, root, stride, mutant=None):
+        # The renderer and the port spans from copies, so that mutants can
+        # edit them
+        core = REPO / "components/pcsx/core"
+        shutil.copytree(core / "plugins/gpu_unai", root / "plugins/gpu_unai")
+        shutil.copytree(REPO / "components/pcsx/unai", root / "unai")
+        for name in ("plugins/gpulib", "frontend", "include"):
+            (root / name).symlink_to(core / name)
+        if mutant:
+            path, old, new = mutant
+            text = (root / path).read_text()
+            self.assertEqual(text.count(old), 1, old)
+            (root / path).write_text(text.replace(old, new))
+        defines = ["-DUSE_GPULIB=1", "-DGPU_UNAI", "-DGPU_UNAI_NO_OLD",
+                   "-DPCSX_UNAI_FAST_POLYS", "-DPCSX_UNAI_FAST_SPRITES"]
+        if stride != 1024:
+            defines.append("-DPCSX_VRAM_STRIDE=%d" % stride)
+        sanitize = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
+        unai = root / "unai"
+        objects, steps = [], [
+            # The renderer shifts negative values (E5 offsets): ASan only
+            [shutil.which("c++"), "-std=gnu++17", "-O1", "-w", "-fsanitize=address", "-g",
+             *defines, "-I" + str(core / "include"), "-I" + str(unai),
+             "-I" + str(core / "deps/libretro-common/include"), "-c",
+             str(root / "plugins/gpu_unai/gpulib_if.cpp"), "-o", str(root / "renderer.o")]]
+        for name in ("unai_poly.c", "unai_sprite.c"):
+            objects.append(root / (name + ".o"))
+            steps.append([shutil.which("cc"), "-std=gnu11", "-O1", *sanitize, *defines,
+                          "-I" + str(unai), "-c", str(unai / name), "-o", str(objects[-1])])
+        steps.append([shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                      "-Wno-unused-parameter", "-O1", *sanitize, *defines,
+                      "-I" + str(core / "plugins/gpulib"), "-I" + str(core / "frontend"),
+                      "-I" + str(unai), "-c",
+                      str(REPO / "tools/tests/unai_edge_test.c"), "-o", str(root / "test.o")])
+        binary = root / "unai_edge_test"
+        steps.append([shutil.which("c++"), *sanitize, str(root / "renderer.o"),
+                      *map(str, objects), str(root / "test.o"), "-o", str(binary)])
+        for step in steps:
+            build = subprocess.run(step, capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        return subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_reads_past_row_end_match_unpadded(self):
+        # Texels and CLUT entries near and past column 1023: 4, 8 and 15 bpp,
+        # sprites and polygons, texture windows, sprites over their own texels.
+        runs = []
+        for stride in (1024, 1056):
+            with tempfile.TemporaryDirectory() as directory:
+                runs.append(self.run_edge(Path(directory), stride))
+        for run in runs:
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("unai_edge ", run.stdout)
+        self.assertEqual(runs[0].stdout, runs[1].stdout)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_reads_past_row_end_mutants(self):
+        # Without the logical spans, padded reads past column 1023 take the pad.
+        mutants = {
+            "polygons keep their span": ("plugins/gpu_unai/gpu_inner.h",
+                "\t\t\treturn gpuPolySpanLogical;\n", "\t\t\treturn driver;\n"),
+            "sprites keep their span": ("plugins/gpu_unai/gpu_inner.h",
+                "\t\t\treturn gpuSpriteDriverLogical;\n", "\t\t\treturn driver;\n"),
+            "CLUT not checked": ("plugins/gpu_unai/gpu_inner.h",
+                "(tmode == 2 || coff % FRAME_WIDTH + (tmode ? 256 : 16) <= 1024)", "true"),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            reference = self.run_edge(Path(directory), 1024).stdout
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:
+                run = self.run_edge(Path(directory), 1056, mutant)
+                self.assertTrue(run.returncode != 0 or run.stdout != reference, name)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_fill_hook_matches_cpu_loops(self):
+        # Tiles and clears through the board fill hook, with and without
+        # padded VRAM rows.
+        for stride in (None, 1056):
+            with self.subTest(stride=stride), tempfile.TemporaryDirectory() as directory:
+                result = self.run_fill(Path(directory), stride)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("unai_fill ok", result.stdout)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_fill_hook_mutants(self):
+        # Fill arguments from the memory row instead of the logical VRAM
+        mutants = {
+            "tile x from the memory offset": ("plugins/gpu_unai/gpu_inner.h",
+                "pDst - gpu_unai.vram - FRAME_OFFSET(0, inn.y0)",
+                "(pDst - gpu_unai.vram) & 1023"),
+            "clear width to the memory row": ("plugins/gpu_unai/gpu_raster_image.h",
+                "if (w0 > 1024) w0 = 1024;", "if (w0 > FRAME_WIDTH) w0 = FRAME_WIDTH;"),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:
+                result = self.run_fill(Path(directory), 1056, mutant)
+                self.assertNotEqual(result.returncode, 0, name + ": " + result.stdout)
+                self.assertIn("FAIL", result.stdout)
 
 
 if __name__ == "__main__":

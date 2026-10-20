@@ -12,6 +12,78 @@
 #include "esp_err.h"
 
 esp_err_t pcsx_board_init(void);
+
+enum pcsx_panel_format
+{
+    PCSX_PANEL_RGB565,
+    PCSX_PANEL_XRGB8888
+};
+
+/* The display as the board drives it. */
+struct pcsx_panel
+{
+    /* Shown size in pixels, after rotation */
+    uint16_t width, height;
+    /* Degrees: 0, 90, 180 or 270, done by the panel or the board */
+    uint16_t rotation;
+    enum pcsx_panel_format format;
+    /* Bytes that panel buffers and their rows are aligned to */
+    uint16_t align;
+    /* True: DMA scans whole frame buffers; false: rows are written to it */
+    bool scanout;
+};
+
+void pcsx_board_panel_info(struct pcsx_panel *panel);
+
+/* Logical UI scale: 2 for panels at least 640x480, otherwise 1. */
+static inline unsigned pcsx_panel_ui_scale(const struct pcsx_panel *panel)
+{
+    return panel->width >= 640 && panel->height >= 480 ? 2 : 1;
+}
+
+/* The game picture keeps 4:3: the largest 4:3 area centred on the panel,
+   with borders on the other axis. */
+static inline void pcsx_panel_game_area(const struct pcsx_panel *panel, unsigned *x,
+        unsigned *y, unsigned *width, unsigned *height)
+{
+    unsigned w = panel->width, h = panel->height;
+
+    if (w * 3 > h * 4)
+        w = h * 4 / 3;
+    else
+        h = w * 3 / 4;
+    *x = (panel->width - w) / 2;
+    *y = (panel->height - h) / 2;
+    *width = w;
+    *height = h;
+}
+
+/* The panel size in pixels. */
+static inline void pcsx_board_panel(unsigned *width, unsigned *height)
+{
+    struct pcsx_panel panel;
+
+    pcsx_board_panel_info(&panel);
+    *width = panel.width;
+    *height = panel.height;
+}
+
+/* On panels narrower than 512 the core's scale_hires makes 512- and
+   640-wide frames 320 wide and halves frames of more than 256 lines. */
+static inline bool pcsx_frame_halved(unsigned panel_width)
+{
+    return panel_width < 512;
+}
+
+/* The largest frame the frontend passes for a panel: widths are 256, 320,
+   368, 512 or 640, heights 240 or 256, doubled when interlaced. */
+static inline void pcsx_frame_max(unsigned panel_width, unsigned *width, unsigned *height)
+{
+    bool halved = pcsx_frame_halved(panel_width);
+
+    *width = halved ? 368 : 640;
+    *height = halved ? 256 : 512;
+}
 esp_err_t pcsx_board_connect(char *game_path, size_t capacity);
 /* Slot zero path, or ESP_ERR_NOT_SUPPORTED without writable state storage. */
 esp_err_t pcsx_board_state_path(const char *game_path, char *path, size_t capacity);
@@ -26,6 +98,13 @@ bool pcsx_board_frame_output(void);
 int pcsx_board_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch);
 void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
         uint32_t frame);
+/* Converts h rows of w BGR555 pixels to RGB565 with other hardware. Row i
+   is at vram + ((offset + i * stride) & 0xfffff), does not wrap at the
+   right edge of VRAM, and goes to dst + i * pitch, in a buffer that starts
+   and ends on a 64-byte boundary. False leaves the rows to the CPU; they may
+   be partly written then. Called from the GPU thread. */
+bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h);
 /* Board task on the core of the GPU thread, or NULL; for run time stats. */
 void *pcsx_board_frame_task(void);
 int pcsx_board_input(void);
@@ -38,6 +117,10 @@ void pcsx_board_drain_output(void);
 bool pcsx_board_vram_fill(uint16_t *vram, int x, int y, int w, int h, uint16_t color, int step);
 /* PS1 RAM and VRAM of the loaded game, for hardware prefetch. */
 void pcsx_board_prefetch(const void *ram, size_t ram_size, const void *vram, size_t vram_size);
+/* Adds VRAM to the prefetch areas or takes it out. Called from the
+   renderer's thread, between VRAM fills. False: not supported, or VRAM
+   stays as it was. */
+bool pcsx_board_prefetch_vram(bool on);
 /* Speaker output; without a speaker, false or 0 and sound is dropped.
    Write queues interleaved stereo frames from the frontend task and
    returns the frames taken. Balance is the queue level against its target

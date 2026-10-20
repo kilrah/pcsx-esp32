@@ -15,11 +15,13 @@
 #include "pcsx_control.h"
 #include "pcsx_core_time.h"
 #include "pcsx_frameskip.h"
+#include "pcsx_map.h"
 #include "pcsx_pacing.h"
 #include "pcsx_vout.h"
 #include "unai_fill.h"
 #include "pcsx_profile.h"
 #include "pcsx_state.h"
+#include "pcsx_vram.h"
 #if CONFIG_PCSX_RV32REC
 #include "rv32rec.h"
 #endif
@@ -141,11 +143,13 @@ static bool environment(unsigned command, void *data)
             variable->value = VIDEO_RGB565 ? "disabled" : "enabled";
             return true;
         }
-        /* RGB565 boards have a 320x240 panel; the core halves 512/640-wide
-           and interlaced frames during conversion. */
+        /* Reduce high-resolution frames for narrow panels. */
         if (strcmp(variable->key, "pcsx_rearmed_scale_hires") == 0)
         {
-            variable->value = VIDEO_RGB565 ? "enabled" : "disabled";
+            unsigned width, height;
+
+            pcsx_board_panel(&width, &height);
+            variable->value = pcsx_frame_halved(width) ? "enabled" : "disabled";
             return true;
         }
         /* Asked only when the core is built with CONFIG_PCSX_GPU_THREAD. */
@@ -170,8 +174,8 @@ static bool environment(unsigned command, void *data)
         unsigned threshold;
         uint32_t changes;
 
-        pcsx_board_frameskip(&threshold, &changes);
-        *(bool *)data = pcsx_frameskip_update(&frameskip, changes, pcsx_profile_quiet());
+        int frames = pcsx_board_frameskip(&threshold, &changes);
+        *(bool *)data = pcsx_frameskip_update(&frameskip, frames, changes, pcsx_profile_quiet());
         return true;
     }
     case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
@@ -320,7 +324,11 @@ static esp_err_t state_action(bool load, unsigned slot)
 static void range_check(struct pcsx_profile_state *state)
 {
     drain_work();
-    state->vram_crc = esp_rom_crc32_le(0, (const uint8_t *)gpu.vram, 1024 * 512 * 2);
+    /* the logical 1024 x 512 VRAM */
+    state->vram_crc = 0;
+    for (int y = 0; y < 512; y++)
+        state->vram_crc = esp_rom_crc32_le(state->vram_crc,
+                (const uint8_t *)(gpu.vram + y * PCSX_VRAM_ROW), 1024 * 2);
     state->ram_crc = esp_rom_crc32_le(0, retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM),
             retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
 #if CONFIG_PCSX_MDEC_CHECKSUM
@@ -402,6 +410,7 @@ esp_err_t pcsx_frontend_run(const char *path)
     ESP_LOGI("pcsx", "%s %s: initializing core",
             info.library_name, info.library_version);
 
+    pcsx_map_init();
     retro_init();
     /* Loud mixes clip at full scale; the speaker's DAC volume makes up the
        6 dB. Without a speaker the mix stays as the core sets it. */
@@ -460,10 +469,14 @@ esp_err_t pcsx_frontend_run(const char *path)
             struct retro_system_av_info av;
             char state_path[PCSX_STATE_PATH_BYTES];
 
-            pcsx_board_prefetch(ram, ram_size, gpu.vram, 1024 * 512 * 2);
+            pcsx_board_prefetch(ram, ram_size, gpu.vram, PCSX_VRAM_BYTES);
             esp_err_t state_result = pcsx_board_state_path(path, state_path, sizeof(state_path));
             pcsx_state_init(path, state_result == ESP_OK ? state_path : NULL);
-            if (CONFIG_PCSX_STATE_LOAD_SLOT >= 0)
+            /* A boot load that restarted the board is not tried again at once. */
+            const char *restarted = pcsx_state_restarted();
+            if (CONFIG_PCSX_STATE_LOAD_SLOT >= 0 && restarted)
+                ESP_LOGW("pcsx", "Boot state load skipped after a failed load: %s", restarted);
+            else if (CONFIG_PCSX_STATE_LOAD_SLOT >= 0)
             {
                 drain_work();
                 state_result = pcsx_state_load(CONFIG_PCSX_STATE_LOAD_SLOT);

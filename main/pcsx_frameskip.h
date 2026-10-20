@@ -14,18 +14,21 @@
 struct pcsx_frameskip
 {
     char text[12];
-    /* What the core last read */
+    /* What the core last read: the board's change count and the frames
+       in effect */
     uint32_t changes;
-    bool quiet;
+    int frames;
 };
 
 /* The value of a frameskip option, or NULL for other keys and for the
    interval outside fixed frameskip. */
 const char *pcsx_frameskip_option(struct pcsx_frameskip *state, const char *key, int frames,
         unsigned threshold, uint32_t changes, bool quiet);
-/* True when the choice or the measured-range state changed since the core
-   last read the options. */
-bool pcsx_frameskip_update(const struct pcsx_frameskip *state, uint32_t changes, bool quiet);
+/* True when the choice, or the frames in effect, changed since the core
+   last read the options. A measured range with frameskip off changes
+   nothing: the core then does not reconfigure the GPU. */
+bool pcsx_frameskip_update(const struct pcsx_frameskip *state, int frames, uint32_t changes,
+        bool quiet);
 /* Queue level for Auto: reduced by 5% of its original value for each 1%
    of stretch, then clamped to 0..100. Stretch below 1 does not raise it. */
 unsigned pcsx_frameskip_occupancy(float fill, float stretch);

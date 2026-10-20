@@ -34,28 +34,6 @@ config PCSX_P4_GAME_DIR
         Loads the first CUE file in this folder. When empty, loads the
         first CUE file by path in /sdcard/roms and its folders.
 
-config PCSX_P4_OSD
-    bool "Draw the status overlay"
-    default y
-    help
-        Disable to measure output without the overlay.
-
-config PCSX_P4_OSD_BLEND
-    bool "Show the game behind the status bars"
-    depends on PCSX_P4_OSD
-    default y
-    help
-        The PPA blends each sent frame's top and bottom rows at half
-        brightness under the status text. Otherwise the bars are black.
-
-config PCSX_P4_MENU
-    bool "Full-screen menu"
-    default y
-    help
-        Home, or Select and Start together, stops the game and opens a menu
-        over it: resume, state slots, reset, the game list and settings.
-        Without it, home answers busy and the buttons go to the game.
-
 choice PCSX_P4_DCACHE_AUTOLOAD
     prompt "L1 data cache autoload"
     default PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
@@ -81,12 +59,70 @@ config PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
 
 endchoice
 
+config PCSX_P4_CONVERT_DMA
+    bool "Convert 15-bit frames with the BitScrambler"
+    depends on PCSX_GPU_THREAD_VOUT
+    default y
+    help
+        The GPU thread converts the rows of 15-bit frames with the
+        BitScrambler (a GDMA loopback) and waits for it, instead of the CPU.
+        Frames with 24-bit color, the 640 or 512 to 320 pick, odd widths or
+        rows that wrap at the right edge of VRAM keep the CPU convert. The
+        first frame runs a check against the CPU convert; a failed check
+        keeps the CPU. Needs IDF v6.1 (private GDMA calls); other versions
+        keep the CPU.
+
+config PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
+    bool "Add VRAM while the GPU limits the frame rate"
+    depends on PCSX_P4_DCACHE_AUTOLOAD_RAM || PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
+    depends on PCSX_GPU_THREAD_VOUT
+    default y
+    help
+        The GPU thread adds VRAM to the autoload areas while the emulator
+        waits for it, and takes it out when CPU1 has idle time again. Each
+        change is tried window by window against the old state; VRAM stays
+        in only with shorter frames and with CPU0 waiting for the GPU
+        without it. VRAM fills by the PPA pause autoload while VRAM is
+        covered.
+
 config PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY
     bool "Load next lines on misses only"
     depends on !PCSX_P4_DCACHE_AUTOLOAD_OFF
     default n
     help
         Without it, hits in an autoload area also load the next lines.
+
+choice PCSX_P4_SOURCE_BUFFER
+    prompt "Converted frame buffer size"
+    default PCSX_P4_SOURCE_BUFFER_PS1_MAX
+    help
+        The PSRAM buffers frames are converted into before scaling.
+
+config PCSX_P4_SOURCE_BUFFER_PS1_MAX
+    bool "The largest PS1 frame (640x512)"
+
+config PCSX_P4_SOURCE_BUFFER_PANEL
+    bool "The largest frame for the panel"
+    help
+        368x256 on this panel, whose frontend halves hires frames. Saves
+        912 KiB of PSRAM. A larger frame is not shown and is logged.
+
+config PCSX_P4_SOURCE_BUFFER_CUSTOM
+    bool "Set the size"
+
+endchoice
+
+config PCSX_P4_SOURCE_BUFFER_WIDTH
+    int "Converted frame buffer width"
+    depends on PCSX_P4_SOURCE_BUFFER_CUSTOM
+    range 320 640
+    default 640
+
+config PCSX_P4_SOURCE_BUFFER_HEIGHT
+    int "Converted frame buffer height"
+    depends on PCSX_P4_SOURCE_BUFFER_CUSTOM
+    range 240 512
+    default 512
 
 config PCSX_P4_PANIC_RECORDS
     bool "Print error records at a panic"

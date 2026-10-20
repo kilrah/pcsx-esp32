@@ -18,6 +18,24 @@
 #define LOGICAL 0
 #endif
 
+/* CFG as the pass leaves it. CFG_BROKEN 1: the pass keeps the caller's
+   rounding mode and rounds right shifts up in modes 1-6; 2: it does not
+   write CFG back. */
+#ifndef CFG_BROKEN
+#define CFG_BROKEN 0
+#endif
+static uint32_t cfg = 0x103;
+
+uint32_t pie_cfg_read(void)
+{
+	return cfg;
+}
+
+void pie_cfg_write(uint32_t v)
+{
+	cfg = v & PIE_CFG_WRITABLE;
+}
+
 typedef struct { int16_t l[8]; } vec;
 
 static int16_t sat16(int32_t x)
@@ -38,10 +56,13 @@ static vec vsld(vec x, vec s)
 	vec r;
 	for (int i = 0; i < 8; i++) {
 		int sh = s.l[i];
-		if (sh >= 0)
+		if (sh >= 0) {
 			r.l[i] = sat16((int32_t)x.l[i] << sh);
-		else
-			r.l[i] = LOGICAL ? (int16_t)((uint16_t)x.l[i] >> -sh) : (int16_t)(x.l[i] >> -sh);
+			continue;
+		}
+		int32_t up = (cfg & PIE_CFG_VXRM) && (cfg & PIE_CFG_VXRM) != 0x70 ? (1 << -sh) - 1 : 0;
+		r.l[i] = LOGICAL ? (int16_t)(((uint16_t)x.l[i] + up) >> -sh) :
+			(int16_t)((x.l[i] + up) >> -sh);
 	}
 	return r;
 }
@@ -91,7 +112,7 @@ static vec component(uint8_t *st, unsigned *off, unsigned *loff, vec s, vec k1f,
 	return shift ? vsld(p, vld(st, off)) : p;
 }
 
-unsigned unai_poly_4bpp_gd_esp_pie(uint16_t *dst, unsigned groups, struct gd_pie *pst)
+static unsigned pass(uint16_t *dst, unsigned groups, struct gd_pie *pst)
 {
 	uint8_t *st = (uint8_t *)pst;
 	unsigned off = 18 * 16, done = 0;
@@ -127,10 +148,28 @@ unsigned unai_poly_4bpp_gd_esp_pie(uint16_t *dst, unsigned groups, struct gd_pie
 	return done;
 }
 
+unsigned unai_poly_4bpp_gd_esp_pie(uint16_t *dst, unsigned groups, struct gd_pie *pst)
+{
+	uint32_t entry = cfg;
+
+	if (CFG_BROKEN != 1)
+		cfg &= ~PIE_CFG_VXRM;
+	unsigned done = pass(dst, groups, pst);
+	if (CFG_BROKEN != 2)
+		cfg = entry;
+	return done;
+}
+
 int main(void)
 {
+#if CFG_BROKEN
+	/* the check runs the pass in each rounding mode and restores CFG */
+	assert(unai_poly_check() == 0 && cfg == 0x103);
+	printf("PASS unai PIE model, CFG_BROKEN %d\n", CFG_BROKEN);
+	return 0;
+#endif
 	/* the pass matched the C loop and is in use */
-	assert(unai_poly_check() == 1);
+	assert(unai_poly_check() == 1 && cfg == 0x103);
 	printf("PASS unai PIE model%s\n", LOGICAL ? " (logical right shifts)" : "");
 	return 0;
 }

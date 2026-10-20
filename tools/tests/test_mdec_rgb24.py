@@ -26,8 +26,15 @@ def core_functions():
 class MdecRgb24Test(unittest.TestCase):
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_rgb24(self):
-        for sanitizer in ("address,undefined", None):
-            with self.subTest(sanitizer=sanitizer), tempfile.TemporaryDirectory() as directory:
+        # CFG_BROKEN: kernels that keep the caller's rounding mode or do not
+        # write CFG back; the check fails.
+        for sanitizer, broken, log in (("address,undefined", 0, "PIE check passed"),
+                                       (None, 0, "PIE check passed"),
+                                       ("address,undefined", 1, "expected"),
+                                       ("address,undefined", 2, "block 1: CFG changed"),
+                                       ("address,undefined", 3, "at 128: CFG changed")):
+            with self.subTest(sanitizer=sanitizer, broken=broken), \
+                    tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "mdec_core.inc").write_text(core_functions())
                 binary = root / "mdec_rgb24_test"
@@ -36,7 +43,9 @@ class MdecRgb24Test(unittest.TestCase):
                 build = subprocess.run([
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-function", "-fwrapv", "-DPCSX_MDEC_RGB24", "-g", *flags,
+                    "-DCFG_BROKEN=%d" % broken,
                     "-I" + str(root), "-I" + str(REPO / "components/pcsx/mdec"),
+                    "-I" + str(REPO / "components/pcsx/pie"),
                     str(REPO / "tools/tests/mdec_rgb24_test.c"),
                     str(REPO / "components/pcsx/mdec/mdec_rgb24.c"),
                     "-o", str(binary),
@@ -45,6 +54,7 @@ class MdecRgb24Test(unittest.TestCase):
                 result = subprocess.run([str(binary)], capture_output=True, text=True,
                                         timeout=120)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(log, result.stdout)
 
 
 if __name__ == "__main__":

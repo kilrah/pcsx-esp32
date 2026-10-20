@@ -13,8 +13,8 @@
    transparent texel. Clobbers q0-q7 and SAR (caller-saved; the FreeRTOS
    port saves them per task). CFG is per core and not saved per task: the
    pass clears its rounding mode (FLOOR) for the right shifts and writes the
-   configuration read at entry back on return. Saves s0 and s1. Calls
-   nothing. */
+   configuration read at entry back on return. Saves s0 and s1 (and s2
+   with padded VRAM rows). Calls nothing. */
 
 /* Byte offsets in struct gd_pie: 18 vector rows in the order of use, the
    rows 0x1f, 0xff and -8, the lights (stepped in place), the scalars. */
@@ -43,6 +43,11 @@
 	srli	a4, t0, 11
 	and	a4, a4, t4
 	and	a5, t1, t5
+#ifdef PCSX_VRAM_STRIDE
+	/* texel row in VRAM rows of 1056 halfwords: v + v / 32 */
+	srli	s2, a5, 5
+	add	a5, a5, s2
+#endif
 	add	a4, a4, t6
 	add	a4, a4, a5
 	lbu	a4, 0(a4)
@@ -110,6 +115,9 @@ unai_poly_4bpp_gd_esp_pie:
 	addi	sp, sp, -16
 	sw	s0, 0(sp)
 	sw	s1, 4(sp)
+#ifdef PCSX_VRAM_STRIDE
+	sw	s2, 12(sp)
+#endif
 	esp.movx.r.cfg	a4
 	sw	a4, 8(sp)
 	andi	a4, a4, ~CFG_VXRM
@@ -164,6 +172,9 @@ unai_poly_4bpp_gd_esp_pie:
 	esp.movx.w.cfg	a4
 	lw	s0, 0(sp)
 	lw	s1, 4(sp)
+#ifdef PCSX_VRAM_STRIDE
+	lw	s2, 12(sp)
+#endif
 	addi	sp, sp, 16
 7:
 	mv	a0, a7

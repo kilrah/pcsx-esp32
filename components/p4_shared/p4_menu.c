@@ -2,12 +2,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-#include "p4_nano_menu.h"
-#include "p4_nano_audio.h"
-#include "p4_nano_board.h"
-#include "p4_nano_lcd.h"
-#include "p4_nano_settings.h"
-#include "p4_nano_ui.h"
+#include "p4_menu.h"
+#include "p4_board.h"
+#include "p4_settings.h"
+#include "p4_ui.h"
 #include "pcsx_board.h"
 #include "pcsx_control.h"
 #include "pcsx_profile.h"
@@ -27,24 +25,24 @@
 #if CONFIG_PCSX_P4_MENU
 
 #define MENU_TITLE "PCSX ReARMed (RV32 JIT by MK)"
-#define MENU_BYTES (P4_NANO_UI_WIDTH * P4_NANO_UI_HEIGHT * 2)
+#define MENU_BYTES ((size_t)p4_ui_width() * p4_ui_height() * 2)
 #define MENU_REPEAT_DELAY_US 300000
 #define MENU_REPEAT_US 80000
-#define MENU_TEXT_X (P4_NANO_UI_PANEL_X + 10)
-#define MENU_TEXT_CHARS ((P4_NANO_UI_PANEL_W - 20) / P4_NANO_FONT_WIDTH)
-#define MENU_TITLE_Y (P4_NANO_UI_PANEL_Y + 8)
-#define MENU_LIST_Y (MENU_TITLE_Y + 2 * P4_NANO_UI_LINE + 8)
-#define MENU_GAMES_Y (MENU_TITLE_Y + P4_NANO_UI_LINE + 8)
+#define MENU_TEXT_X (P4_UI_PANEL_X + 10)
+#define MENU_TEXT_CHARS ((P4_UI_PANEL_W - 20) / P4_FONT_WIDTH)
+#define MENU_TITLE_Y (P4_UI_PANEL_Y + 8)
+#define MENU_LIST_Y (MENU_TITLE_Y + 2 * P4_UI_LINE + 8)
+#define MENU_GAMES_Y (MENU_TITLE_Y + P4_UI_LINE + 8)
 /* Values end here on the main page; the slot box sits right of the list. */
-#define MENU_LIST_RIGHT 160
-#define MENU_WIDE_RIGHT (P4_NANO_UI_PANEL_X + P4_NANO_UI_PANEL_W - 10)
-#define MENU_BOX_X 170
+#define MENU_LIST_RIGHT (P4_UI_PANEL_X + 140)
+#define MENU_WIDE_RIGHT (P4_UI_PANEL_X + P4_UI_PANEL_W - 10)
+#define MENU_BOX_X (P4_UI_PANEL_X + 150)
 #define MENU_BOX_W 120
 #define MENU_BOX_H 80
-#define MENU_BOX_CHARS (MENU_BOX_W / P4_NANO_FONT_WIDTH)
+#define MENU_BOX_CHARS (MENU_BOX_W / P4_FONT_WIDTH)
 #define MENU_NAME_LINES 4
-#define MENU_FOOTER_Y (P4_NANO_UI_PANEL_Y + P4_NANO_UI_PANEL_H - 8 - P4_NANO_FONT_HEIGHT)
-#define MENU_ROWS(y) ((MENU_FOOTER_Y - 4 - (y)) / P4_NANO_UI_LINE)
+#define MENU_FOOTER_Y (P4_UI_PANEL_Y + P4_UI_PANEL_H - 8 - P4_FONT_HEIGHT)
+#define MENU_ROWS(y) ((MENU_FOOTER_Y - 4 - (y)) / P4_UI_LINE)
 #define MENU_DIRECTIONS (PCSX_SERIAL_UP | PCSX_SERIAL_DOWN | PCSX_SERIAL_LEFT | PCSX_SERIAL_RIGHT)
 #define MENU_OPEN_KEYS (PCSX_SERIAL_SELECT | PCSX_SERIAL_START)
 #define MENU_GAMES 128
@@ -130,9 +128,9 @@ static struct
     uint16_t repeat;
     int64_t repeat_us, input_us;
     /* The game name on the main page; the cursor name in the game list */
-    char name[P4_NANO_GAME_NAME];
-    struct p4_nano_ui_marquee marquee;
-    char (*games)[P4_NANO_GAME_NAME];
+    char name[P4_GAME_NAME];
+    struct p4_ui_marquee marquee;
+    char (*games)[P4_GAME_NAME];
     int game_count, game_current;
     uint16_t *picture, *saved;
 } menu;
@@ -143,7 +141,7 @@ static bool speaker(void)
 {
     int db;
 
-    return p4_nano_audio_volume(0, &db);
+    return p4_audio_volume(0, &db);
 }
 
 static int list_y(void)
@@ -180,7 +178,7 @@ static void build_rows(void)
 /* The CUE file name without its extension */
 static void game_name(void)
 {
-    const char *path = p4_nano_game_path();
+    const char *path = p4_game_path();
     const char *base = strrchr(path, '/');
 
     base = base ? base + 1 : path;
@@ -195,7 +193,7 @@ static void game_name(void)
 static int current_game(void)
 {
     const char *prefix = "/sdcard/roms/";
-    const char *path = p4_nano_game_path();
+    const char *path = p4_game_path();
 
     if (strncmp(path, prefix, strlen(prefix)))
         return -1;
@@ -222,7 +220,7 @@ static bool item_value(enum item item, char *value, size_t size)
         snprintf(value, size, "< Off >");
     else if (item == ITEM_THRESHOLD)
         snprintf(value, size, "< %u%% >", atomic_load(&frameskip_threshold));
-    else if (item == ITEM_VOLUME && p4_nano_audio_volume(0, &db))
+    else if (item == ITEM_VOLUME && p4_audio_volume(0, &db))
         snprintf(value, size, "< %d dB >", db);
     else if (item == ITEM_GAME_LIST || item == ITEM_SETTINGS)
         snprintf(value, size, ">");
@@ -237,28 +235,28 @@ static void draw_slot(uint16_t *pixels)
     const int y0 = MENU_LIST_Y - 2;
     char text[24];
 
-    p4_nano_ui_fill(pixels, MENU_BOX_X, y0, MENU_BOX_W, MENU_BOX_H, P4_NANO_UI_COLOR_EMPTY);
+    p4_ui_fill(pixels, MENU_BOX_X, y0, MENU_BOX_W, MENU_BOX_H, P4_UI_COLOR_EMPTY);
     if (menu.slot_size < 0)
         snprintf(text, sizeof(text), "Empty");
     else
         snprintf(text, sizeof(text), "Saved");
-    int x = MENU_BOX_X + (MENU_BOX_W - p4_nano_ui_text_width(text)) / 2;
-    int y = y0 + (MENU_BOX_H - P4_NANO_FONT_HEIGHT) / 2;
+    int x = MENU_BOX_X + (MENU_BOX_W - p4_ui_text_width(text)) / 2;
+    int y = y0 + (MENU_BOX_H - P4_FONT_HEIGHT) / 2;
     if (menu.slot_size >= 0)
-        y -= P4_NANO_UI_LINE / 2;
-    p4_nano_ui_text(pixels, x, y, text, MENU_BOX_CHARS, P4_NANO_UI_COLOR_DIM);
+        y -= P4_UI_LINE / 2;
+    p4_ui_text(pixels, x, y, text, MENU_BOX_CHARS, P4_UI_COLOR_DIM);
     if (menu.slot_size >= 0)
     {
         snprintf(text, sizeof(text), "%ld KiB", (menu.slot_size + 1023) / 1024);
-        x = MENU_BOX_X + (MENU_BOX_W - p4_nano_ui_text_width(text)) / 2;
-        p4_nano_ui_text(pixels, x, y + P4_NANO_UI_LINE, text, MENU_BOX_CHARS,
-                P4_NANO_UI_COLOR_DIM);
+        x = MENU_BOX_X + (MENU_BOX_W - p4_ui_text_width(text)) / 2;
+        p4_ui_text(pixels, x, y + P4_UI_LINE, text, MENU_BOX_CHARS,
+                P4_UI_COLOR_DIM);
     }
-    p4_nano_ui_frame(pixels, MENU_BOX_X - 1, y0 - 1, MENU_BOX_W + 2, MENU_BOX_H + 2,
-            P4_NANO_UI_COLOR_BORDER);
+    p4_ui_frame(pixels, MENU_BOX_X - 1, y0 - 1, MENU_BOX_W + 2, MENU_BOX_H + 2,
+            P4_UI_COLOR_BORDER);
     snprintf(text, sizeof(text), "Slot %u", menu.slot);
-    p4_nano_ui_text(pixels, MENU_BOX_X, y0 + MENU_BOX_H + 4, text, MENU_BOX_CHARS,
-            P4_NANO_UI_COLOR_DIM);
+    p4_ui_text(pixels, MENU_BOX_X, y0 + MENU_BOX_H + 4, text, MENU_BOX_CHARS,
+            P4_UI_COLOR_DIM);
 }
 
 /* Right of the list, a box in place of a picture, and the cursor's whole
@@ -268,22 +266,22 @@ static void draw_game_name(uint16_t *pixels)
     const int y0 = MENU_GAMES_Y - 2;
     const char *text = "No picture", *rest = menu.games[menu.cursor];
 
-    p4_nano_ui_fill(pixels, MENU_BOX_X, y0, MENU_BOX_W, MENU_BOX_H, P4_NANO_UI_COLOR_EMPTY);
-    p4_nano_ui_text(pixels, MENU_BOX_X + (MENU_BOX_W - p4_nano_ui_text_width(text)) / 2,
-            y0 + (MENU_BOX_H - P4_NANO_FONT_HEIGHT) / 2, text, MENU_BOX_CHARS,
-            P4_NANO_UI_COLOR_DIM);
-    p4_nano_ui_frame(pixels, MENU_BOX_X - 1, y0 - 1, MENU_BOX_W + 2, MENU_BOX_H + 2,
-            P4_NANO_UI_COLOR_BORDER);
+    p4_ui_fill(pixels, MENU_BOX_X, y0, MENU_BOX_W, MENU_BOX_H, P4_UI_COLOR_EMPTY);
+    p4_ui_text(pixels, MENU_BOX_X + (MENU_BOX_W - p4_ui_text_width(text)) / 2,
+            y0 + (MENU_BOX_H - P4_FONT_HEIGHT) / 2, text, MENU_BOX_CHARS,
+            P4_UI_COLOR_DIM);
+    p4_ui_frame(pixels, MENU_BOX_X - 1, y0 - 1, MENU_BOX_W + 2, MENU_BOX_H + 2,
+            P4_UI_COLOR_BORDER);
     for (int line = 0; line < MENU_NAME_LINES && *rest; line++)
     {
         char part[MENU_BOX_CHARS + 1];
-        int y = y0 + MENU_BOX_H + 4 + line * P4_NANO_UI_LINE;
+        int y = y0 + MENU_BOX_H + 4 + line * P4_UI_LINE;
         size_t take = strlen(rest);
 
         /* The last line takes the rest and ends in "..." if cut. */
         if (line == MENU_NAME_LINES - 1 || take <= MENU_BOX_CHARS)
         {
-            p4_nano_ui_text(pixels, MENU_BOX_X, y, rest, MENU_BOX_CHARS, P4_NANO_UI_COLOR_TEXT);
+            p4_ui_text(pixels, MENU_BOX_X, y, rest, MENU_BOX_CHARS, P4_UI_COLOR_TEXT);
             break;
         }
         take = MENU_BOX_CHARS;
@@ -295,7 +293,7 @@ static void draw_game_name(uint16_t *pixels)
             }
         memcpy(part, rest, take);
         part[take] = '\0';
-        p4_nano_ui_text(pixels, MENU_BOX_X, y, part, MENU_BOX_CHARS, P4_NANO_UI_COLOR_TEXT);
+        p4_ui_text(pixels, MENU_BOX_X, y, part, MENU_BOX_CHARS, P4_UI_COLOR_TEXT);
         rest += take;
         while (*rest == ' ')
             rest++;
@@ -311,74 +309,74 @@ static void compose(uint16_t *pixels)
     int y = MENU_TITLE_Y;
 
     memcpy(pixels, menu.saved, MENU_BYTES);
-    p4_nano_ui_dim(pixels);
-    p4_nano_ui_panel(pixels);
+    p4_ui_dim(pixels);
+    p4_ui_panel(pixels);
     if (games)
         snprintf(text, sizeof(text), "Game List (%d)", menu.game_count);
-    p4_nano_ui_text(pixels, MENU_TEXT_X, y, games ? text : MENU_TITLE, MENU_TEXT_CHARS,
-            P4_NANO_UI_COLOR_TITLE);
-    y += P4_NANO_UI_LINE;
+    p4_ui_text(pixels, MENU_TEXT_X, y, games ? text : MENU_TITLE, MENU_TEXT_CHARS,
+            P4_UI_COLOR_TITLE);
+    y += P4_UI_LINE;
     if (menu.page == PAGE_MAIN)
-        p4_nano_ui_text_clip(pixels, MENU_TEXT_X, y, menu.name, menu.marquee.offset,
-                P4_NANO_UI_PANEL_W - 20, P4_NANO_UI_COLOR_DIM);
+        p4_ui_text_clip(pixels, MENU_TEXT_X, y, menu.name, menu.marquee.offset,
+                P4_UI_PANEL_W - 20, P4_UI_COLOR_DIM);
     else if (!games)
-        p4_nano_ui_text(pixels, MENU_TEXT_X, y, page_names[menu.page], MENU_TEXT_CHARS,
-                P4_NANO_UI_COLOR_DIM);
+        p4_ui_text(pixels, MENU_TEXT_X, y, page_names[menu.page], MENU_TEXT_CHARS,
+                P4_UI_COLOR_DIM);
 
     y = y0;
-    for (int i = menu.top; i < menu.rows && i < menu.top + rows; i++, y += P4_NANO_UI_LINE)
+    for (int i = menu.top; i < menu.rows && i < menu.top + rows; i++, y += P4_UI_LINE)
     {
         if (i == menu.cursor)
-            p4_nano_ui_tint(pixels, P4_NANO_UI_PANEL_X + 4, y - 2,
-                    right + 4 - P4_NANO_UI_PANEL_X - 4, P4_NANO_UI_LINE,
-                    P4_NANO_UI_COLOR_CURSOR);
+            p4_ui_tint(pixels, P4_UI_PANEL_X + 4, y - 2,
+                    right + 4 - P4_UI_PANEL_X - 4, P4_UI_LINE,
+                    P4_UI_COLOR_CURSOR);
         if (games)
         {
             /* The game of this boot is marked. */
             int x = MENU_TEXT_X;
             if (i == menu.game_current)
             {
-                p4_nano_ui_text(pixels, x, y, "*", 1, P4_NANO_UI_COLOR_TITLE);
-                x += 2 * P4_NANO_FONT_WIDTH;
+                p4_ui_text(pixels, x, y, "*", 1, P4_UI_COLOR_TITLE);
+                x += 2 * P4_FONT_WIDTH;
             }
-            p4_nano_ui_text_clip(pixels, x, y, menu.games[i],
+            p4_ui_text_clip(pixels, x, y, menu.games[i],
                     i == menu.cursor ? menu.marquee.offset : 0, right - x,
-                    P4_NANO_UI_COLOR_TEXT);
+                    P4_UI_COLOR_TEXT);
             continue;
         }
-        p4_nano_ui_text(pixels, MENU_TEXT_X, y, item_names[menu.items[i]], MENU_TEXT_CHARS,
-                P4_NANO_UI_COLOR_TEXT);
+        p4_ui_text(pixels, MENU_TEXT_X, y, item_names[menu.items[i]], MENU_TEXT_CHARS,
+                P4_UI_COLOR_TEXT);
         if (item_value(menu.items[i], text, sizeof(text)))
-            p4_nano_ui_text(pixels, right - p4_nano_ui_text_width(text), y, text,
-                    MENU_TEXT_CHARS, P4_NANO_UI_COLOR_TEXT);
+            p4_ui_text(pixels, right - p4_ui_text_width(text), y, text,
+                    MENU_TEXT_CHARS, P4_UI_COLOR_TEXT);
     }
     if (games && !menu.rows)
-        p4_nano_ui_text(pixels, MENU_TEXT_X, y0, "No games on the card", MENU_TEXT_CHARS,
-                P4_NANO_UI_COLOR_DIM);
+        p4_ui_text(pixels, MENU_TEXT_X, y0, "No games on the card", MENU_TEXT_CHARS,
+                P4_UI_COLOR_DIM);
     /* Marks for more rows above or below, right of the list */
     if (menu.top)
-        p4_nano_ui_text(pixels, right + 1, y0, "^", 1, P4_NANO_UI_COLOR_DIM);
+        p4_ui_text(pixels, right + 1, y0, "^", 1, P4_UI_COLOR_DIM);
     if (menu.top + rows < menu.rows)
-        p4_nano_ui_text(pixels, right + 1, y0 + (rows - 1) * P4_NANO_UI_LINE, "v", 1,
-                P4_NANO_UI_COLOR_DIM);
+        p4_ui_text(pixels, right + 1, y0 + (rows - 1) * P4_UI_LINE, "v", 1,
+                P4_UI_COLOR_DIM);
     if (menu.page == PAGE_MAIN)
         draw_slot(pixels);
     else if (games && menu.rows)
         draw_game_name(pixels);
     /* A message takes the place of the button help. */
     if (menu.message[0])
-        p4_nano_ui_text(pixels, MENU_TEXT_X, MENU_FOOTER_Y, menu.message, MENU_TEXT_CHARS,
-                P4_NANO_UI_COLOR_TITLE);
+        p4_ui_text(pixels, MENU_TEXT_X, MENU_FOOTER_Y, menu.message, MENU_TEXT_CHARS,
+                P4_UI_COLOR_TITLE);
     else
-        p4_nano_ui_text(pixels, MENU_TEXT_X, MENU_FOOTER_Y,
+        p4_ui_text(pixels, MENU_TEXT_X, MENU_FOOTER_Y,
                 games ? "A: Play  B: Back" : "A: OK  B: Back  Left/Right: Change",
-                MENU_TEXT_CHARS, P4_NANO_UI_COLOR_DIM);
+                MENU_TEXT_CHARS, P4_UI_COLOR_DIM);
 }
 
 static void redraw(void)
 {
     compose(menu.picture);
-    esp_err_t result = p4_nano_lcd_menu_present(menu.picture);
+    esp_err_t result = p4_lcd_menu_present(menu.picture);
     if (result != ESP_OK)
         ESP_LOGW(TAG, "Menu draw failed: %s", esp_err_to_name(result));
 }
@@ -391,13 +389,13 @@ static void show(const char *message)
 
 static void read_slot(void)
 {
-    menu.slot_size = p4_nano_state_size(menu.slot);
+    menu.slot_size = p4_state_size(menu.slot);
 }
 
 /* The marquee follows the main page's game name or the list's cursor name. */
 static void reset_marquee(void)
 {
-    p4_nano_ui_marquee_reset(&menu.marquee, esp_timer_get_time());
+    p4_ui_marquee_reset(&menu.marquee, esp_timer_get_time());
 }
 
 static void open_page(enum page page)
@@ -444,7 +442,7 @@ static void close_menu(bool restore)
 {
     menu.open = false;
     menu.pending = PENDING_NONE;
-    p4_nano_lcd_menu_close(menu.saved);
+    p4_lcd_menu_close(menu.saved);
     if (restore)
         pcsx_control_set_running(menu.was_running);
 }
@@ -520,7 +518,7 @@ static void direction(uint16_t buttons)
         move_cursor(to < 0 ? 0 : to >= menu.rows ? menu.rows - 1 : to);
     }
     else if (menu.items[menu.cursor] == ITEM_VOLUME)
-        p4_nano_audio_volume(right ? 1 : -1, &db);
+        p4_audio_volume(right ? 1 : -1, &db);
     else if (menu.items[menu.cursor] == ITEM_FRAMESKIP)
         step_frameskip(right ? 1 : -1);
     else if (menu.items[menu.cursor] == ITEM_THRESHOLD)
@@ -568,12 +566,12 @@ static void activate(void)
         return;
     if (menu.page == PAGE_GAMES)
     {
-        char folder[P4_NANO_GAME_NAME + 8];
+        char folder[P4_GAME_NAME + 8];
 
         /* Saved for every boot; the board restarts. */
         snprintf(folder, sizeof(folder), "keep %s", menu.games[menu.cursor]);
         show("Starting...");
-        p4_nano_game(folder);
+        p4_game(folder);
         show("Cannot start this game");
         return;
     }
@@ -635,7 +633,7 @@ static bool open_menu(uint16_t buttons)
 {
     /* Opening stops the game, which would interrupt the range. The menu
        reads the card (game list, slot sizes) and saves states on it. */
-    if (pcsx_profile_quiet() || !p4_nano_sd_ready())
+    if (pcsx_profile_quiet() || !p4_sd_ready())
         return false;
     if (!menu.picture)
     {
@@ -657,7 +655,7 @@ static bool open_menu(uint16_t buttons)
     menu.was_running = pcsx_control_running();
     pcsx_control_set_running(false);
     /* The screen as it is, under the dimmed panel; black if not at hand */
-    if (p4_nano_lcd_menu_open(menu.saved) != ESP_OK)
+    if (p4_lcd_menu_open(menu.saved) != ESP_OK)
         memset(menu.saved, 0, MENU_BYTES);
     menu.open = true;
     menu.page = PAGE_MAIN;
@@ -667,7 +665,7 @@ static bool open_menu(uint16_t buttons)
     menu.held = buttons;
     menu.repeat = 0;
     menu.input_us = esp_timer_get_time();
-    menu.game_count = p4_nano_game_folders(menu.games, MENU_GAMES);
+    menu.game_count = p4_game_folders(menu.games, MENU_GAMES);
     menu.game_current = current_game();
     game_name();
     build_rows();
@@ -677,7 +675,7 @@ static bool open_menu(uint16_t buttons)
     return true;
 }
 
-bool p4_nano_menu_toggle(uint16_t buttons)
+bool p4_menu_toggle(uint16_t buttons)
 {
     if (menu.open)
     {
@@ -687,7 +685,7 @@ bool p4_nano_menu_toggle(uint16_t buttons)
     return open_menu(buttons);
 }
 
-bool p4_nano_menu_input(uint16_t buttons)
+bool p4_menu_input(uint16_t buttons)
 {
     if (!menu.open)
     {
@@ -723,18 +721,18 @@ bool p4_nano_menu_input(uint16_t buttons)
     return true;
 }
 
-void p4_nano_menu_close(void)
+void p4_menu_close(void)
 {
     if (menu.open)
         close_menu(false);
 }
 
-bool p4_nano_menu_active(void)
+bool p4_menu_active(void)
 {
     return menu.open;
 }
 
-void p4_nano_menu_tick(void)
+void p4_menu_tick(void)
 {
     int64_t now = esp_timer_get_time();
 
@@ -754,14 +752,14 @@ void p4_nano_menu_tick(void)
     }
     const char *name = menu.page == PAGE_MAIN ? menu.name
             : menu.page == PAGE_GAMES && menu.rows ? menu.games[menu.cursor] : NULL;
-    int box = menu.page == PAGE_MAIN ? P4_NANO_UI_PANEL_W - 20
+    int box = menu.page == PAGE_MAIN ? P4_UI_PANEL_W - 20
             : MENU_LIST_RIGHT - MENU_TEXT_X - (menu.cursor == menu.game_current
-                    ? 2 * P4_NANO_FONT_WIDTH : 0);
-    if (name && p4_nano_ui_marquee_step(&menu.marquee, p4_nano_ui_text_width(name), box, now))
+                    ? 2 * P4_FONT_WIDTH : 0);
+    if (name && p4_ui_marquee_step(&menu.marquee, p4_ui_text_width(name), box, now))
         redraw();
 }
 
-void p4_nano_menu_status(void)
+void p4_menu_status(void)
 {
     if (menu.open)
         ESP_LOGI(TAG, "Menu open, page=%s item=%s slot=%u", page_names[menu.page],
@@ -769,12 +767,12 @@ void p4_nano_menu_status(void)
                 : menu.rows ? item_names[menu.items[menu.cursor]] : "none", menu.slot);
 }
 
-void p4_nano_menu_init(void)
+void p4_menu_init(void)
 {
     char text[8], *end;
 
     frames_saved = 0;
-    if (p4_nano_setting_get("frameskip", text, sizeof(text)))
+    if (p4_setting_get("frameskip", text, sizeof(text)))
     {
         long n = strtol(text, &end, 10);
         if (!strcmp(text, "auto"))
@@ -783,7 +781,7 @@ void p4_nano_menu_init(void)
             frames_saved = (int)n;
     }
     threshold_saved = THRESHOLD_DEFAULT;
-    if (p4_nano_setting_get("frameskip_threshold", text, sizeof(text)))
+    if (p4_setting_get("frameskip_threshold", text, sizeof(text)))
     {
         long n = strtol(text, &end, 10);
         if (end != text && !*end && n >= THRESHOLD_MIN && n <= THRESHOLD_MAX)
@@ -796,12 +794,12 @@ static void save(const char *key, const char *value)
 {
     int64_t start = esp_timer_get_time();
 
-    if (p4_nano_setting_set(key, value))
+    if (p4_setting_set(key, value))
         ESP_LOGI(TAG, "Setting %s=%s saved in %u ms", key, value,
                 (unsigned)((esp_timer_get_time() - start + 500) / 1000));
 }
 
-void p4_nano_menu_upkeep(void)
+void p4_menu_upkeep(void)
 {
     int frames = atomic_load(&frameskip_frames);
     unsigned threshold = atomic_load(&frameskip_threshold);
@@ -837,7 +835,7 @@ int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
     /* Auto reads the speaker queue, so it runs only while the speaker plays;
        turning the speaker on or off counts as a change. */
     bool automatic = frames == PCSX_BOARD_FRAMESKIP_AUTO;
-    bool playing = automatic && p4_nano_audio_state(&on, &stretch) && on;
+    bool playing = automatic && p4_audio_state(&on, &stretch) && on;
 
     *threshold = atomic_load(&frameskip_threshold);
     if (changes)
@@ -847,38 +845,38 @@ int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
 
 #else
 
-bool p4_nano_menu_toggle(uint16_t buttons)
+bool p4_menu_toggle(uint16_t buttons)
 {
     return false;
 }
 
-bool p4_nano_menu_input(uint16_t buttons)
+bool p4_menu_input(uint16_t buttons)
 {
     return false;
 }
 
-void p4_nano_menu_close(void)
+void p4_menu_close(void)
 {
 }
 
-bool p4_nano_menu_active(void)
+bool p4_menu_active(void)
 {
     return false;
 }
 
-void p4_nano_menu_tick(void)
+void p4_menu_tick(void)
 {
 }
 
-void p4_nano_menu_status(void)
+void p4_menu_status(void)
 {
 }
 
-void p4_nano_menu_init(void)
+void p4_menu_init(void)
 {
 }
 
-void p4_nano_menu_upkeep(void)
+void p4_menu_upkeep(void)
 {
 }
 

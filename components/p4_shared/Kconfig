@@ -1,0 +1,25 @@
+menu "PCSX P4 shared"
+
+config PCSX_P4_OSD
+    bool "Draw the status overlay"
+    default y
+    help
+        Disable to measure output without the overlay.
+
+config PCSX_P4_OSD_BLEND
+    bool "Show the game behind the status bars"
+    depends on PCSX_P4_OSD
+    default y
+    help
+        The PPA blends each sent frame's top and bottom rows at half
+        brightness under the status text. Otherwise the bars are black.
+
+config PCSX_P4_MENU
+    bool "Full-screen menu"
+    default y
+    help
+        Home, or Select and Start together, stops the game and opens a menu
+        over it: resume, state slots, reset, the game list and settings.
+        Without it, home answers busy and the buttons go to the game.
+
+endmenu

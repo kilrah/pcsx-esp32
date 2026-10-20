@@ -7,13 +7,19 @@
 
 #include "pcsx_vout.h"
 #include "pcsx_board.h"
+#include "pcsx_control.h"
+#include "pcsx_gpu_limit.h"
 #include "pcsx_profile.h"
+#include "pcsx_threads.h"
+#include "pcsx_vram.h"
 #include "sdkconfig.h"
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "cspace.h"
+#include "esp_attr.h"
 #include "esp_cpu.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -35,6 +41,9 @@ static unsigned last_width, last_height;
 #if CONFIG_PCSX_GPU_THREAD_VOUT && CONFIG_PCSX_VIDEO_RGB565 && CONFIG_PCSX_VIDEO_OUTPUT
 /* Area last drawn into each buffer; borders stay black until it changes. */
 static struct layout drawn[LAYOUTS];
+static struct pcsx_gpu_limit gpu_limit;
+/* limit_reset: set by the frontend task, taken by the GPU thread */
+static bool vram_prefetch, limit_reset;
 
 /* Run time of the idle and board tasks on this core. Their counters are
    current while this task runs; interrupts are not separated. */
@@ -57,8 +66,98 @@ static uint32_t other_time(void)
 #endif
 }
 
-/* Output size of the libretro frontend with scale_hires; the panel shows
-   320x240 at most. */
+#if CONFIG_PCSX_VRAM_PREFETCH_TRACE
+/* Debug: windows of the rule, logged after a quiet range */
+#define TRACE_WINDOWS 256
+struct trace_window
+{
+    uint32_t frame, wait, idle, frame_us;
+    uint8_t was_on, on, trying;
+    int8_t trial;
+};
+static EXT_RAM_BSS_ATTR struct trace_window trace[TRACE_WINDOWS];
+static EXT_RAM_BSS_ATTR unsigned trace_n, trace_lost;
+
+static void trace_log(void)
+{
+    if (!trace_n || pcsx_profile_quiet())
+        return;
+    for (unsigned i = 0; i < trace_n; i++)
+    {
+        const struct trace_window *w = &trace[i];
+        ESP_LOGI("pcsx", "VRAM_TRACE %u frame=%"PRIu32" was=%u on=%u trying=%u trial=%d wait=%"
+                PRIu32" idle=%"PRIu32" frame_us=%"PRIu32, i, w->frame, w->was_on, w->on,
+                w->trying, w->trial, w->wait, w->idle, w->frame_us);
+    }
+    if (trace_lost)
+        ESP_LOGI("pcsx", "VRAM_TRACE %u windows not kept", trace_lost);
+    trace_n = trace_lost = 0;
+}
+#endif
+
+/* VRAM prefetch while the GPU limits the frame rate. This thread also runs
+   the VRAM fills. */
+static void check_gpu_limit(uint32_t frame)
+{
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+    uint32_t idle = ulTaskGetIdleRunTimeCounterForCore(esp_cpu_get_core_id());
+#else
+    uint32_t idle = 0;
+#endif
+    if (__atomic_exchange_n(&limit_reset, false, __ATOMIC_ACQUIRE))
+        pcsx_gpu_limit_reset(&gpu_limit);
+    /* pinned for a measurement: the rule waits */
+    int pin = pcsx_control_rule_pin(PCSX_RULE_PREFETCH);
+    if (pin >= 0)
+    {
+        if (pin != vram_prefetch && pcsx_board_prefetch_vram(pin))
+            vram_prefetch = pin;
+        pcsx_gpu_limit_reset(&gpu_limit);
+        gpu_limit.trying = false;
+        return;
+    }
+    int limited = pcsx_gpu_limit_update(&gpu_limit, vram_prefetch, frame, pcsx_threads_wait_us(),
+            idle, esp_timer_get_time());
+
+#if CONFIG_PCSX_VRAM_PREFETCH_TRACE
+    trace_log();
+    if (limited >= 0)
+    {
+        if (trace_n < TRACE_WINDOWS)
+            trace[trace_n++] = (struct trace_window){frame, gpu_limit.last_wait,
+                gpu_limit.last_idle, gpu_limit.last_frame_us, vram_prefetch, limited,
+                gpu_limit.trying, gpu_limit.trial};
+        else
+            trace_lost++;
+    }
+#endif
+    if (limited < 0)
+        return;
+    if (limited != vram_prefetch)
+    {
+        int64_t start = esp_timer_get_time();
+        if (pcsx_board_prefetch_vram(limited))
+        {
+            vram_prefetch = limited;
+            pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_CHANGE, esp_timer_get_time() - start);
+        }
+    }
+    pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_WINDOW, vram_prefetch);
+    if (!vram_prefetch && !gpu_limit.trying)
+        pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_OFF_WAIT, gpu_limit.last_wait);
+    /* A trial result counts once its state is in place. */
+    if (gpu_limit.trial < 0 || limited != vram_prefetch)
+        return;
+    pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_TRIAL, gpu_limit.trial);
+    if (pcsx_profile_quiet())
+        pcsx_profile_skip_log();
+    else
+        ESP_LOGI("pcsx", "VRAM prefetch %s after a trial at frame %"PRIu32": %"PRIu32" us per "
+                "frame with it, %"PRIu32" without", vram_prefetch ? "on" : "off", frame,
+                gpu_limit.trial_on_us, gpu_limit.trial_off_us);
+}
+
+/* Output size of the libretro frontend with scale_hires (narrow panels). */
 static void output_size(const struct pl_vout_frame *frame, int *width, int *height)
 {
     *width = frame->out_w;
@@ -72,6 +171,24 @@ static void output_size(const struct pl_vout_frame *frame, int *width, int *heig
     }
 }
 
+/* Source bytes of one line from offset. Past the end of its row the line goes
+   on at the start of the next row, as in unpadded VRAM (gpulib allocates rows
+   past 512). */
+static const uint8_t *vram_line(const uint8_t *vram, int offset, int bytes)
+{
+    static EXT_RAM_BSS_ATTR uint8_t line[3 * 1024];
+    const int row = PCSX_VRAM_ROW * 2;
+    int first = 2048 - offset % row;
+
+    if (row == 2048 || first >= bytes)
+        return vram + offset;
+    if (bytes > (int)sizeof(line))
+        bytes = sizeof(line);
+    memcpy(line, vram + offset, first);
+    memcpy(line + first, vram + offset - offset % row + row, bytes - first);
+    return line;
+}
+
 /* Mirrors the RGB565 path of the libretro frontend. */
 static void convert(uint8_t *dest, size_t pitch, const struct pl_vout_frame *frame,
         int out_w, int out_h)
@@ -80,7 +197,9 @@ static void convert(uint8_t *dest, size_t pitch, const struct pl_vout_frame *fra
             frame->bgr24 ? bgr888_to_rgb565 : bgr555_to_rgb565;
     const uint8_t *vram = frame->vram;
     int bytes = frame->bgr24 ? 3 : 2;
-    int offset = frame->vram_offset, stride = 2048, h = frame->h;
+    /* rows PCSX_VRAM_ROW halfwords apart; offsets wrap at 512 rows */
+    const int row = PCSX_VRAM_ROW * 2, size = PCSX_VRAM_BYTES;
+    int offset = frame->vram_offset, stride = row, h = frame->h;
     int w = frame->w < out_w ? frame->w : out_w;
 
     if (out_w == 320 && frame->mode_w >= 640 - 4)
@@ -90,30 +209,37 @@ static void convert(uint8_t *dest, size_t pitch, const struct pl_vout_frame *fra
     /* Interlaced or downscaled frames read every other line. */
     if (h >= out_h * 3 / 2)
     {
-        stride = 4096;
+        stride = 2 * row;
         h /= 2;
     }
     if (h > out_h)
         h = out_h;
     dest += frame->x * 2 + frame->y * pitch;
+    /* 15-bit rows that do not wrap at the right edge: other hardware first */
+    bool hw = blit == bgr555_to_rgb565 && offset % row + frame->w * 2 <= 2048 &&
+            pcsx_board_convert_bgr555(dest, pitch, vram, offset, stride, w, h);
+    pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT_HW, hw);
+    if (hw)
+        return;
     for (int i = 0; i < h; i++, dest += pitch)
     {
-        blit(dest, vram + offset, w);
-        offset = (offset + stride) & 0xfffff;
+        blit(dest, vram_line(vram, offset, frame->w * bytes), w);
+        offset = (offset + stride) % size;
     }
 
     /* Lines that wrap at the right edge of VRAM. */
-    int wrapped = (offset & 2047) + frame->w * bytes - 2048;
+    int wrapped = offset % row + frame->w * bytes - 2048;
     if (wrapped > 0)
     {
         w = wrapped / bytes;
-        offset = (offset - h * stride) & 0xff800;
+        offset = (offset + size - h * stride % size) % size;
+        offset -= offset % row;
         dest -= pitch * h;
         dest += (frame->w - w) * 2;
         for (int i = 0; i < h; i++, dest += pitch)
         {
             blit(dest, vram + offset, w);
-            offset = (offset + stride) & 0xfffff;
+            offset = (offset + stride) % size;
         }
     }
 }
@@ -125,6 +251,7 @@ static void flip(const struct pl_vout_frame *frame)
     void *pixels;
     size_t pitch;
 
+    check_gpu_limit(frame->frame);
     output_size(frame, &out_w, &out_h);
     const struct layout layout = {frame->x, frame->y, frame->w, frame->h, out_w, out_h};
     pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT_AGE, pcsx_profile_output_age(frame->frame));
@@ -191,6 +318,7 @@ void pcsx_vout_reset(void)
 {
 #if CONFIG_PCSX_GPU_THREAD_VOUT && CONFIG_PCSX_VIDEO_RGB565 && CONFIG_PCSX_VIDEO_OUTPUT
     memset(drawn, 0xff, sizeof(drawn));
+    __atomic_store_n(&limit_reset, true, __ATOMIC_RELEASE);
 #endif
     seen = __atomic_load_n(&converted, __ATOMIC_RELAXED);
 }

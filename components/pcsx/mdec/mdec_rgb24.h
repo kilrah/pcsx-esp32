@@ -16,8 +16,8 @@
 int mdec_rgb24(const int *blk, unsigned char *image);
 
 /* Compares mdec_rgb24() with the core's C conversion and with a model of
-   its 32-bit arithmetic on test blocks, and logs the result and cycles per
-   block. Each task that converts runs it once, one after the other.
+   its 32-bit arithmetic on test blocks in each rounding mode, and logs the
+   result and cycles per block. Each task that converts runs it once, one after the other.
    mdec_rgb24() works only while every check so far has passed; returns
    that state. */
 int mdec_rgb24_check(void);

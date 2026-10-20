@@ -36,7 +36,7 @@ NOT_WARNING = re.compile(r"pcsx_profile: \d+-\d+ (disturbed by|interrupted)")
 FATAL = ("Guru Meditation", "abort()", "Rebooting")
 PROFILE = re.compile(r"pcsx_profile: (\d+)-(\d+) (.*)$")
 MEASURE = re.compile(r"pcsx_profile: Measure \d+: frames (\d+)-(\d+)$")
-KINDS = ("STAT", "SPLIT", "TASKS", "JIT", "CRC", "OUTPUT", "GPU_YIELD", "GPU_WAIT")
+KINDS = ("STAT", "SPLIT", "TASKS", "JIT", "CRC", "OUTPUT", "GPU_YIELD", "GPU_WAIT", "FRAMES")
 # Lines that each range report has, with their values.
 REQUIRED = {"STAT": ("frame_ms", "speed", "frames"), "SPLIT": ("run",), "TASKS": ("all",),
             "JIT": ("code", "flushes", "compiles"), "CRC": ("vram", "ram")}

@@ -11,6 +11,17 @@
 extern "C" {
 #endif
 
+/* VRAM row in memory: PCSX_VRAM_STRIDE halfwords when the build pads rows,
+   else 1024. UNAI_TEXEL_ROW() maps a texel row offset in 2048-byte rows
+   (v & vmask) to memory. */
+#ifdef PCSX_VRAM_STRIDE
+#define UNAI_ROW_BYTES		(PCSX_VRAM_STRIDE * 2)
+#define UNAI_TEXEL_ROW(b)	((b) + ((b) >> 5))
+#else
+#define UNAI_ROW_BYTES		2048
+#define UNAI_TEXEL_ROW(b)	(b)
+#endif
+
 /* The start of gpu_unai_inner_t: texture page and CLUT in little-endian
    vram, 22.10 texture coordinates and steps, the 8-bit light, the Gouraud
    color and its step, and the flat color. */
@@ -53,7 +64,7 @@ int unai_poly_4bpp_gd(uint16_t *dst, uint32_t count, const struct unai_poly_inn 
 	const int16_t (*dither)[4], int y, uint32_t mask);
 
 /* Compares the vector pass of unai_poly_4bpp_gd() with its C loop on test
-   spans and logs the result, the time and cycles per pixel. The first span
+   spans in each rounding mode and logs the result, the time and cycles per pixel. The first span
    runs it on the drawing task. The pass works only after it passed; a
    mismatch keeps it off. Returns 1 when it is in use, else 0. */
 int unai_poly_check(void);

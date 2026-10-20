@@ -147,9 +147,73 @@ HEADERS = {
 
 @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
 class LcdPpaTest(unittest.TestCase):
+    def test_source_size(self):
+        # The source buffers follow from the panel: the 320x240 panel gets
+        # hires frames halved (368x256 at most), a panel 512 or more wide
+        # whole frames (640x512).
+        harness = """#include <assert.h>
+#include <stdio.h>
+#include "pcsx_board.h"
+int main(void)
+{
+    unsigned w, h;
+    pcsx_frame_max(320, &w, &h);
+    assert(pcsx_frame_halved(320) && w == 368 && h == 256);
+    pcsx_frame_max(800, &w, &h);
+    assert(!pcsx_frame_halved(800) && w == 640 && h == 512);
+    pcsx_frame_max(511, &w, &h);
+    assert(w == 368);
+    /* Menus at a logical size scaled by a whole number; games in a 4:3 area */
+    struct pcsx_panel small = {.width = 320, .height = 240};
+    struct pcsx_panel wide = {.width = 800, .height = 480};
+    unsigned x, y;
+    assert(pcsx_panel_ui_scale(&small) == 1 && pcsx_panel_ui_scale(&wide) == 2);
+    pcsx_panel_game_area(&small, &x, &y, &w, &h);
+    assert(x == 0 && y == 0 && w == 320 && h == 240);
+    pcsx_panel_game_area(&wide, &x, &y, &w, &h);
+    assert(x == 80 && y == 0 && w == 640 && h == 480);
+    puts("PASS");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in HEADERS.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text("#pragma once\n" + text)
+            (root / "size_test.c").write_text(harness)
+            binary = root / "size_test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-parameter", "-I" + str(root),
+                "-I" + str(REPO / "components/pcsx_platform/include"),
+                str(root / "size_test.c"), "-o", str(binary),
+            ], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The core's halving is chosen by the same rule, and the board sizes
+        # its buffers from it.
+        frontend = (REPO / "main/pcsx_frontend.c").read_text()
+        self.assertIn('pcsx_frame_halved(width) ? "enabled" : "disabled"', frontend)
+        lcd = (REPO / "boards/p4_nano/p4_nano_lcd.c").read_text()
+        self.assertIn("pcsx_frame_max(LCD_WIDTH, width, height);", lcd)
+        # The default keeps the largest PS1 frame.
+        kconfig = (REPO / "boards/p4_nano/Kconfig").read_text()
+        self.assertIn("    default PCSX_P4_SOURCE_BUFFER_PS1_MAX\n", kconfig)
+        default = lcd[lcd.index("#else\n    *width = 640;"):]
+        self.assertTrue(default.startswith("#else\n    *width = 640;\n    *height = 512;"))
+        self.assertIn("source_alloc_bytes(),\n                MALLOC_CAP_SPIRAM", lcd)
+
     def test_blends_and_scales_finish(self):
         # Converted frames are dropped for a newer one, or wait with NO_DROP.
-        for flags in ([], ["-DCONFIG_PCSX_P4_OUTPUT_NO_DROP=1"]):
+        # Set sizes that are not a whole number of 128-byte blocks
+        custom = ["-DCONFIG_PCSX_P4_SOURCE_BUFFER_CUSTOM=1"]
+        for flags in ([], ["-DCONFIG_PCSX_P4_OUTPUT_NO_DROP=1"], ["-DCONFIG_PCSX_P4_SOURCE_BUFFER_PANEL=1"],
+                      custom + ["-DCONFIG_PCSX_P4_SOURCE_BUFFER_WIDTH=368",
+                                "-DCONFIG_PCSX_P4_SOURCE_BUFFER_HEIGHT=241"],
+                      custom + ["-DCONFIG_PCSX_P4_SOURCE_BUFFER_WIDTH=321",
+                                "-DCONFIG_PCSX_P4_SOURCE_BUFFER_HEIGHT=241"]):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 for name, text in HEADERS.items():
@@ -162,10 +226,14 @@ class LcdPpaTest(unittest.TestCase):
                     "-fsanitize=address,undefined", "-g", *flags, "-I" + str(root),
                     "-I" + str(REPO / "boards/p4_nano"),
                     "-I" + str(REPO / "boards/p4_nano/include"),
+                    "-I" + str(REPO / "components/p4_shared/include"),
                     "-I" + str(REPO / "components/pcsx_platform/include"),
                     str(REPO / "tools/tests/lcd_ppa_test.c"),
                     str(REPO / "boards/p4_nano/p4_nano_fill.c"),
-                    str(REPO / "boards/p4_nano/p4_nano_ppa.c"), "-o", str(binary),
+                    str(REPO / "boards/p4_nano/p4_nano_ppa.c"),
+                    str(REPO / "components/p4_shared/p4_screen.c"),
+                    str(REPO / "components/p4_shared/p4_ui.c"),
+                    str(REPO / "components/p4_shared/p4_font.c"), "-o", str(binary),
                 ], capture_output=True, text=True)
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
                 result = subprocess.run([str(binary)], capture_output=True, text=True,

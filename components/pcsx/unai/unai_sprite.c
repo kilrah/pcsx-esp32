@@ -10,7 +10,9 @@
 
 #include "unai_sprite.h"
 
-#define ROW	1024	/* VRAM halfwords per row */
+#include "unai_poly.h"
+
+#define ROW	(UNAI_ROW_BYTES / 2)	/* VRAM halfwords per row */
 
 typedef uint32_t __attribute__((may_alias)) u32a;
 
@@ -112,7 +114,7 @@ int unai_sprite_fast(uint16_t *vram, uint16_t *dst, uint32_t count,
 	tb1 = toff % ROW * 2 + (int32_t)(bpp == 4 ? u1 / 2 : u1) + 1;
 	/* Texture and CLUT bytes stay within their rows; the destination
 	   meets neither, so the order of reads and writes does not matter. */
-	if (tb1 > ROW * 2 || cb + (bpp == 4 ? 32 : 512) > ROW * 2
+	if (tb1 > 2048 || cb + (bpp == 4 ? 32 : 512) > 2048
 	    || meet(dr, dr + rows, db, db + 2 * (int32_t)count, tr, tr + rows, tb0, tb1)
 	    || meet(dr, dr + rows, db, db + 2 * (int32_t)count, cr, cr + 1, cb,
 		cb + (bpp == 4 ? 32 : 512)))
@@ -124,7 +126,7 @@ int unai_sprite_fast(uint16_t *vram, uint16_t *dst, uint32_t count,
 			pair_palette(clut);
 	}
 	for (; y0 < y1; y0++, dst += ROW, v++) {
-		const uint8_t *t = tba + v * 2048;
+		const uint8_t *t = tba + v * UNAI_ROW_BYTES;
 		uint16_t *d = dst;
 		uint32_t x = u, n = count;
 

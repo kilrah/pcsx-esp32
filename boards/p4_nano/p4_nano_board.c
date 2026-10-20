@@ -3,15 +3,15 @@
  */
 
 #include "pcsx_board.h"
+#include "p4_menu.h"
 #include "p4_nano_audio.h"
 #include "p4_nano_board.h"
 #include "p4_nano_cache.h"
 #include "p4_nano_console.h"
-#include "p4_nano_font.h"
 #include "p4_nano_lcd.h"
-#include "p4_nano_menu.h"
 #include "p4_nano_sdmount.h"
 #include "p4_nano_sdread.h"
+#include "p4_ui.h"
 #include "pcsx_serial.h"
 
 #include <dirent.h>
@@ -201,9 +201,13 @@ static void sd_power(bool on)
         .pin_bit_mask = 1ULL << SD_POWER_GATE,
         .mode = GPIO_MODE_OUTPUT,
     };
+    /* Once: gpio_config() reserves the pin on each call and warns of a
+       conflict when it was reserved before. */
+    static bool configured;
 
     gpio_set_level(SD_POWER_GATE, !on);
-    gpio_config(&gate);
+    if (!configured)
+        configured = gpio_config(&gate) == ESP_OK;
 }
 
 static void sd_delay_ms(unsigned ms)
@@ -232,7 +236,7 @@ static esp_err_t sd_start(void)
     return ESP_OK;
 }
 
-bool p4_nano_sd_ready(void)
+bool p4_sd_ready(void)
 {
     return atomic_load_explicit(&sd_ready, memory_order_acquire);
 }
@@ -243,7 +247,7 @@ void p4_nano_sd_command(const char *args)
     {
         esp_err_t error = atomic_load(&sd_error);
 
-        if (p4_nano_sd_ready())
+        if (p4_sd_ready())
             ESP_LOGI(TAG, "SD card already mounted");
         else if (!p4_nano_sd_can_remount(error))
             ESP_LOGW(TAG, "SD card unavailable: %s; restart the board", esp_err_to_name(error));
@@ -255,7 +259,7 @@ void p4_nano_sd_command(const char *args)
     }
     else if (args[0])
         ESP_LOGW(TAG, "Use sd or sd retry");
-    else if (p4_nano_sd_ready())
+    else if (p4_sd_ready())
         ESP_LOGI(TAG, "SD card mounted: %s, %llu MiB", card->cid.name,
                 (unsigned long long)card->csd.capacity * card->csd.sector_size
                         / (1024 * 1024));
@@ -266,30 +270,15 @@ void p4_nano_sd_command(const char *args)
 /* Two centered lines on black */
 static void show_message(const char *first, const char *second)
 {
-    const char *lines[] = {first, second};
+    struct pcsx_panel panel;
     void *pixels;
     size_t pitch;
 
-    if (!p4_nano_lcd_framebuffer(320, 240, &pixels, &pitch))
+    pcsx_board_panel_info(&panel);
+    if (!p4_nano_lcd_framebuffer(panel.width, panel.height, &pixels, &pitch))
         return;
-    uint16_t *frame = pixels;
-    memset(frame, 0, 240 * pitch);
-    for (int i = 0; i < 2; i++)
-    {
-        int length = strlen(lines[i]);
-        uint16_t *cell = frame + (120 - P4_NANO_FONT_HEIGHT - 3 + i * (P4_NANO_FONT_HEIGHT + 6))
-                * (pitch / 2) + (320 - length * P4_NANO_FONT_WIDTH) / 2;
-
-        for (int c = 0; c < length; c++, cell += P4_NANO_FONT_WIDTH)
-        {
-            const uint8_t *glyph = p4_nano_font_glyph(lines[i][c]);
-            for (int row = 0; row < P4_NANO_FONT_HEIGHT; row++)
-                for (int column = 0; column < P4_NANO_FONT_WIDTH; column++)
-                    if (glyph[row] >> column & 1)
-                        cell[row * (pitch / 2) + column] = 0xffff;
-        }
-    }
-    p4_nano_lcd_present(pixels, 320, 240, pitch);
+    p4_ui_message(pixels, pitch, panel.width, panel.height, first, second);
+    p4_nano_lcd_present(pixels, panel.width, panel.height, pitch);
 }
 
 /* Without a card: a message on the LCD until "sd retry" mounts one. After
@@ -298,7 +287,7 @@ static void wait_for_card(void)
 {
     bool remount = p4_nano_sd_can_remount(atomic_load(&sd_error));
 
-    while (!p4_nano_sd_ready())
+    while (!p4_sd_ready())
     {
         /* Drawn again after each attempt, whose error may allow no retry. */
         show_message("SD card unavailable", remount ? "Console: sd retry" : "Restart the board");
@@ -367,7 +356,7 @@ static int count_cue_files(const char *path)
     return count;
 }
 
-/* The folder saved by p4_nano_game(), or an empty string. */
+/* The folder saved by p4_game(), or an empty string. */
 static void chosen_game(char *folder, size_t capacity, bool *keep)
 {
     char mode[8] = "";
@@ -390,7 +379,7 @@ static int compare_names(const void *a, const void *b)
     return strcmp(a, b);
 }
 
-int p4_nano_game_folders(char (*names)[P4_NANO_GAME_NAME], int max)
+int p4_game_folders(char (*names)[P4_GAME_NAME], int max)
 {
     char path[PATH_BYTES], cue[PATH_BYTES];
     struct dirent *entry;
@@ -402,7 +391,7 @@ int p4_nano_game_folders(char (*names)[P4_NANO_GAME_NAME], int max)
         size_t length = strlen(entry->d_name);
         int n = snprintf(path, sizeof(path), SD_GAME_DIR "/%s", entry->d_name);
 
-        if (entry->d_type != DT_DIR || entry->d_name[0] == '.' || length >= P4_NANO_GAME_NAME
+        if (entry->d_type != DT_DIR || entry->d_name[0] == '.' || length >= P4_GAME_NAME
                 || n < 0 || (size_t)n >= sizeof(path))
             continue;
         cue[0] = '\0';
@@ -416,12 +405,12 @@ int p4_nano_game_folders(char (*names)[P4_NANO_GAME_NAME], int max)
     return count;
 }
 
-const char *p4_nano_game_path(void)
+const char *p4_game_path(void)
 {
     return game_cue;
 }
 
-long p4_nano_state_size(unsigned slot)
+long p4_state_size(unsigned slot)
 {
     char path[PATH_BYTES + 1];
     struct stat info;
@@ -450,7 +439,7 @@ void p4_nano_info(void)
     ESP_LOGI(TAG, "Game source: %s", game_source);
 }
 
-void p4_nano_game(const char *folder)
+void p4_game(const char *folder)
 {
     char path[PATH_BYTES], cue[PATH_BYTES] = "";
     bool keep = folder && strncmp(folder, "keep ", 5) == 0;
@@ -521,7 +510,11 @@ esp_err_t pcsx_board_init(void)
     /* Before the console, which uses them; they read their settings only
        from a mounted card. Without the speaker the game runs silent. */
     p4_nano_audio_init();
-    p4_nano_menu_init();
+    struct pcsx_panel panel;
+    pcsx_board_panel_info(&panel);
+    unsigned scale = pcsx_panel_ui_scale(&panel);
+    p4_ui_set_size(panel.width / scale, panel.height / scale);
+    p4_menu_init();
 #if CONFIG_ESP_CONSOLE_UART
     p4_nano_console_start();
 #endif
@@ -532,7 +525,7 @@ esp_err_t pcsx_board_connect(char *game_path, size_t capacity)
 {
     if (!capacity)
         return ESP_ERR_INVALID_SIZE;
-    if (!p4_nano_sd_ready())
+    if (!p4_sd_ready())
         wait_for_card();
     char chosen[PATH_BYTES], path[PATH_BYTES];
     bool keep;
@@ -584,6 +577,11 @@ esp_err_t pcsx_board_connect(char *game_path, size_t capacity)
         return ESP_ERR_NOT_SUPPORTED;
     }
     return ESP_OK;
+}
+
+void pcsx_board_panel_info(struct pcsx_panel *panel)
+{
+    p4_nano_lcd_panel(panel);
 }
 
 bool pcsx_board_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch)
@@ -639,7 +637,7 @@ void pcsx_board_drain_output(void)
 void pcsx_board_frame_end(void)
 {
     p4_nano_audio_upkeep();
-    p4_nano_menu_upkeep();
+    p4_menu_upkeep();
 }
 
 /* The profiler already logs each report. */

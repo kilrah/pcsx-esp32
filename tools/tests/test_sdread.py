@@ -127,7 +127,7 @@ class SdReadTest(unittest.TestCase):
                 (root / name).parent.mkdir(exist_ok=True)
                 (root / name).write_text("#pragma once\n" + text)
             (root / "sdwait_board.c").write_text("\n".join(function(signature) for signature in (
-                "bool p4_nano_sd_ready(void)", "void p4_nano_sd_command(const char *args)",
+                "bool p4_sd_ready(void)", "void p4_nano_sd_command(const char *args)",
                 "static void wait_for_card(void)")))
             binary = root / "sdwait_test"
             build = subprocess.run([
@@ -141,6 +141,87 @@ class SdReadTest(unittest.TestCase):
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("PASS", result.stdout)
+
+    def test_fast_seek(self):
+        # Disc images are opened read-only (fopen "rb"), which IDF gives a
+        # cluster map; without it a far seek walks the FAT chain on CPU0.
+        defaults = (REPO / "sdkconfig.p4_nano.defaults").read_text().splitlines()
+        self.assertIn("CONFIG_FATFS_USE_FASTSEEK=y", defaults)
+        self.assertIn("CONFIG_FATFS_FAST_SEEK_BUFFER_SIZE=256", defaults)
+        file = (REPO / "boards/p4_nano/p4_nano_file.c").read_text()
+        self.assertIn('fopen(path, "rb")', file)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_power_gate_configured_once(self):
+        # Each gpio_config() of an output reserves the pin again, and IDF
+        # warns of a conflict; the gate is configured on its first use only.
+        board = (REPO / "boards/p4_nano/p4_nano_board.c").read_text()
+        text = board[board.index("static void sd_power(bool on)"):]
+        power = text[:text.index("\n}\n") + 3]
+        harness = """#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int esp_err_t;
+#define ESP_OK 0
+#define GPIO_NUM_45 45
+#define GPIO_MODE_OUTPUT 2
+#define SD_POWER_GATE GPIO_NUM_45
+typedef struct { uint64_t pin_bit_mask; int mode; } gpio_config_t;
+static int configs, fail_first, level = -1, configured_level = -1;
+static esp_err_t gpio_config(const gpio_config_t *config)
+{
+    if (config->pin_bit_mask != 1ULL << 45 || config->mode != GPIO_MODE_OUTPUT)
+        return -1;
+    if (!configs++)
+        configured_level = level;
+    return fail_first && configs == 1 ? -1 : ESP_OK;
+}
+static esp_err_t gpio_set_level(int pin, uint32_t value)
+{
+    if (pin != 45)
+        return -1;
+    level = value;
+    return ESP_OK;
+}
+""" + power + """
+int main(int argc, char **argv)
+{
+    fail_first = argc > 1;
+    (void)argv;
+    for (int i = 0; i < 3; i++)
+    {
+        sd_power(false);
+        if (level != 1)
+            return 1;
+        sd_power(true);
+        if (level != 0)
+            return 2;
+    }
+    /* The level is set before the pin first becomes an output. */
+    if (configured_level != 1)
+        return 3;
+    if (configs != (fail_first ? 2 : 1))
+        return 4;
+    puts("PASS");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sdpower_test.c").write_text(harness)
+            binary = root / "sdpower_test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
+                str(root / "sdpower_test.c"), "-o", str(binary),
+            ], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            # A failed configuration is tried again on the next call.
+            for args in ([], ["fail-first"]):
+                result = subprocess.run([str(binary)] + args, capture_output=True, text=True,
+                                        timeout=60)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("PASS", result.stdout)
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_read_cache(self):

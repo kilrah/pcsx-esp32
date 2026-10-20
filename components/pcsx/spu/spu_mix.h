@@ -11,8 +11,9 @@
    Uses vector registers and SAR; call from a task, not an interrupt. */
 int spu_mix(int *sum, const int *src, int count, int lv, int rv);
 
-/* Checks vector mixing against C and logs the result. Returns whether PIE is
-   enabled. Allocation failure skips this check; a mismatch keeps PIE disabled. */
+/* Checks vector mixing against C in each rounding mode and logs the result.
+   Returns whether PIE is enabled. Allocation failure skips this check; a
+   mismatch keeps PIE disabled. */
 int spu_mix_check(void);
 
 #endif

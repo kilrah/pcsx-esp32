@@ -288,6 +288,21 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual([r["range"] for r in results["scenes"]], [[356, 1380], [1636, 2020]])
         self.assertEqual(tool.failures(results), [])
 
+    def test_frame_times(self):
+        lines = ["pcsx_profile: Measure 1: frames 256-1280",
+                 "pcsx_profile: 256-1280 STAT frame_ms=16.700 speed=99.9% frames=1024",
+                 "pcsx_profile: 256-1280 FRAMES budget=16.68 max=24.31 max_frame=1000"
+                 " p99=18.25 p999=24.31 over=12 run=3 worst30=17.20 worst30_frame=990"
+                 " worst=1000:24.31,700:20.10 worst_why=23.90:1.20:0.50:0.00:4,"
+                 "19.80:0.00:0.10:0.00:0"]
+        frames = tool.parse_range(lines, 256, 1280)["frames"]
+        self.assertEqual(frames["max"], 24.31)
+        self.assertEqual(frames["max_frame"], 1000)
+        self.assertEqual(frames["over"], 12)
+        self.assertEqual(frames["worst30_frame"], 990)
+        self.assertEqual(frames["worst"], "1000:24.31,700:20.10")
+        self.assertEqual(frames["worst_why"], "23.90:1.20:0.50:0.00:4,19.80:0.00:0.10:0.00:0")
+
     def test_incomplete_or_other_reports(self):
         tag = "pcsx_profile: 256-1280 "
         stat = lambda line: " STAT " in line

@@ -47,7 +47,7 @@ class DeflateTest(unittest.TestCase):
                     (root / name).write_text("#pragma once\n" + text)
                 compiler = [shutil.which("cc"), "-std=gnu11", "-g", "-pthread",
                             "-fsanitize=" + sanitizer, "-I" + str(root), "-I" + str(MINIZ),
-                            "-I" + str(REPO / "boards/p4_nano/include")] + DEFINES
+                            "-I" + str(REPO / "components/p4_shared/include")] + DEFINES
                 build = subprocess.run(compiler + ["-c", str(MINIZ / "miniz.c"),
                                                    "-o", str(root / "miniz.o")],
                                        capture_output=True, text=True)
@@ -55,7 +55,7 @@ class DeflateTest(unittest.TestCase):
                 binary = root / "deflate_test"
                 build = subprocess.run(compiler + [
                     "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-                    str(REPO / "boards/p4_nano/p4_nano_deflate.c"),
+                    str(REPO / "components/p4_shared/p4_deflate.c"),
                     str(REPO / "tools/tests/deflate_test.c"), str(root / "miniz.o"),
                     "-o", str(binary),
                 ], capture_output=True, text=True)

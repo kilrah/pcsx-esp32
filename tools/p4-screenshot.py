@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import p4_serial
 import p4_shots
 
-# Rows between the status bars (P4_NANO_OSD_ROWS, P4_NANO_OSD_BOTTOM).
+# Rows between the status bars (P4_OSD_ROWS, P4_OSD_BOTTOM).
 GAME_ROWS = (15, 225)
 # Requests per picture; the header CRC shows a damaged transfer.
 ATTEMPTS = 3

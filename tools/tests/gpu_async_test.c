@@ -809,22 +809,22 @@ static void unlock_at(int64_t time, int expected_yields)
 static void run_yield_checks(void *arg)
 {
     unlock_at(0, 0);
-    unlock_at(99999, 0);
-    unlock_at(100000, 1);
+    unlock_at(999999, 0);
+    unlock_at(1000000, 1);
     /* The next interval starts after the one-tick delay. */
-    unlock_at(200999, 1);
-    unlock_at(201000, 2);
+    unlock_at(2000999, 1);
+    unlock_at(2001000, 2);
     atomic_fetch_add(&mock_idle1, 1);
-    unlock_at(302000, 2);
-    unlock_at(402000, 3);
+    unlock_at(3002000, 2);
+    unlock_at(4002000, 3);
     /* A wrapped idle counter still shows that the idle task ran. */
     atomic_store(&mock_idle1, UINT32_MAX);
-    unlock_at(503000, 3);
+    unlock_at(5003000, 3);
     atomic_store(&mock_idle1, 0);
-    unlock_at(603000, 3);
+    unlock_at(6003000, 3);
 }
 
-/* The GPU thread yields every 100 ms after an unlock unless the idle task
+/* The GPU thread yields every second after an unlock unless the idle task
    ran; other tasks do not yield. */
 static void test_yield(void)
 {

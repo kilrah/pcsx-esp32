@@ -75,6 +75,44 @@ class VramCopy48Test(unittest.TestCase):
                 run = self.build_run(Path(directory), header.replace(old, new), None)
                 self.assertNotEqual(run.returncode, 0, name + ": " + run.stdout)
 
+    def run_lines(self, root, header, stride):
+        (root / "plugins/gpulib").mkdir(parents=True, exist_ok=True)
+        (root / "include").mkdir(exist_ok=True)
+        (root / "plugins/gpulib/gpu.h").write_text(header)
+        shutil.copy(REPO / "components/pcsx/core/include/compiler_features.h", root / "include")
+        (root / "cpy_mask.inc").write_text(cpy_mask())
+        binary = root / ("vram_line_test_%d" % stride)
+        build = subprocess.run([
+            shutil.which("cc"), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+            "-DPCSX_VRAM_COPY48", "-DPCSX_VRAM_STRIDE=%d" % stride, "-O1", "-g",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            "-I" + str(root / "plugins/gpulib"), "-I" + str(root),
+            "-I" + str(REPO / "components/pcsx/vram"),
+            str(REPO / "tools/tests/vram_line_test.c"), "-o", str(binary)],
+            capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        return subprocess.run([str(binary)], capture_output=True, text=True, timeout=120)
+
+    def test_padded_rows_match_unpadded(self):
+        # Lines past column 1023 go on in the next row in both layouts.
+        header = (GPULIB / "gpu.h").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            runs = [self.run_lines(Path(directory), header, stride) for stride in (1024, 1056)]
+        for run in runs:
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("vram_line ", run.stdout)
+        self.assertEqual(runs[0].stdout, runs[1].stdout)
+
+    def test_padded_rows_without_next_row(self):
+        # Without the port's split, padded lines write the pad columns.
+        header = (GPULIB / "gpu.h").read_text()
+        old = "  if (unlikely(x + l > 1024)) {\n"
+        self.assertEqual(header.count(old), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            run = self.run_lines(Path(directory), header.replace(old, "  if (0) {\n"), 1056)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("pad changed", run.stdout)
+
     def test_hook_only_in_p4_build(self):
         """The hook is compiled only with PCSX_VRAM_COPY48, which only the P4
         board build (not ESP-EMU) defines."""

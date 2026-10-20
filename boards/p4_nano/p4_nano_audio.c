@@ -11,8 +11,9 @@
 
 #if CONFIG_PCSX_P4_AUDIO
 
+#include "p4_nano_audio_dot.h"
 #include "p4_nano_audio_play.h"
-#include "p4_nano_settings.h"
+#include "p4_settings.h"
 #include "pcsx_profile.h"
 
 #include <stdatomic.h>
@@ -31,9 +32,9 @@
 
 #define AUDIO_I2C_ADDRESS 0x18
 #define AUDIO_PIN_AMPLIFIER GPIO_NUM_53
-/* I2S DMA: 4 x 5 ms. */
-#define AUDIO_DMA_COUNT 4
-#define AUDIO_DMA_FRAMES (AUDIO_RATE / 200)
+/* I2S DMA: 2 x 10 ms. */
+#define AUDIO_DMA_COUNT 2
+#define AUDIO_DMA_FRAMES AUDIO_BLOCK
 /* Settings are saved this long after the last change. */
 #define AUDIO_SAVE_DELAY_MS 2000
 
@@ -266,6 +267,9 @@ static void player_task(void *arg)
     struct audio_dac dac;
 
     audio_dac_init(&dac);
+    /* On this core, where the search runs; audio_dot stays on a failure. */
+    if (p4_nano_audio_dot_check())
+        player->dot = audio_dot_esp_pie;
     /* Overflows before the first write come from codec setup, not play. */
     atomic_store(&i2s_overflows, 0);
     for (;;)
@@ -374,7 +378,8 @@ esp_err_t p4_nano_audio_init(void)
         return ESP_ERR_INVALID_STATE;
     int16_t *samples = heap_caps_malloc(AUDIO_QUEUE * sizeof(*samples),
             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    player = heap_caps_malloc(sizeof(*player), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* Aligned for the search's dot product */
+    player = heap_caps_aligned_alloc(16, sizeof(*player), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     block = heap_caps_malloc(AUDIO_BLOCK * sizeof(*block), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     slots = heap_caps_malloc(AUDIO_BLOCK * 2 * sizeof(*slots),
             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -385,16 +390,16 @@ esp_err_t p4_nano_audio_init(void)
         goto fail;
     }
     volume_saved = CONFIG_PCSX_P4_AUDIO_VOLUME_DB;
-    if (p4_nano_setting_get("volume", text, sizeof(text)) && audio_volume_parse(text, &saved))
+    if (p4_setting_get("volume", text, sizeof(text)) && audio_volume_parse(text, &saved))
         volume_saved = saved;
     atomic_store(&volume_db, volume_saved);
     stretch_saved = AUDIO_STRETCH;
-    if (p4_nano_setting_get("audio_stretch", text, sizeof(text)))
+    if (p4_setting_get("audio_stretch", text, sizeof(text)))
         for (int i = 0; i < 3; i++)
             if (!strcmp(text, stretch_names[i]))
                 stretch_saved = i;
     atomic_store(&stretch, stretch_saved);
-    speaker_saved = !p4_nano_setting_get("audio", text, sizeof(text)) || strcmp(text, "off");
+    speaker_saved = !p4_setting_get("audio", text, sizeof(text)) || strcmp(text, "off");
     atomic_store(&speaker_on, speaker_saved);
     audio_player_init(player, stretch_saved);
     atomic_store(&ratio, 65536);
@@ -445,7 +450,7 @@ static void changed(void)
     atomic_store(&changed_ms, (unsigned)(esp_timer_get_time() / 1000));
 }
 
-bool p4_nano_audio_volume(int steps, int *db)
+bool p4_audio_volume(int steps, int *db)
 {
     int current = atomic_load(&volume_db);
 
@@ -473,7 +478,7 @@ bool p4_nano_audio_set(int on, int mode)
     return true;
 }
 
-bool p4_nano_audio_state(bool *on, const char **mode)
+bool p4_audio_state(bool *on, const char **mode)
 {
     if (!task)
         return false;
@@ -496,7 +501,7 @@ static void save(const char *key, const char *value)
 {
     int64_t start = esp_timer_get_time();
 
-    if (p4_nano_setting_set(key, value))
+    if (p4_setting_set(key, value))
         ESP_LOGI(TAG, "Setting %s=%s saved in %u ms", key, value,
                 (unsigned)((esp_timer_get_time() - start + 500) / 1000));
 }
@@ -590,7 +595,7 @@ esp_err_t p4_nano_audio_init(void)
     return ESP_OK;
 }
 
-bool p4_nano_audio_volume(int steps, int *db)
+bool p4_audio_volume(int steps, int *db)
 {
     return false;
 }
@@ -600,7 +605,7 @@ bool p4_nano_audio_set(int on, int mode)
     return false;
 }
 
-bool p4_nano_audio_state(bool *on, const char **mode)
+bool p4_audio_state(bool *on, const char **mode)
 {
     return false;
 }

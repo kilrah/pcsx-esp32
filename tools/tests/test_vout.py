@@ -15,10 +15,11 @@ HEADERS = {
     "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n",
     "esp_cpu.h": "",
     "esp_log.h": "#define ESP_LOGI(...) ((void)0)\n",
+    "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",
     "freertos/FreeRTOS.h": "",
     "freertos/task.h": "",
-    "esp_timer.h": "#include <stdint.h>\nstatic inline int64_t esp_timer_get_time(void) "
-        "{ return 0; }\n",
+    "esp_timer.h": "#include <stdint.h>\nextern int64_t mock_time;\n"
+        "static inline int64_t esp_timer_get_time(void) { return mock_time; }\n",
 }
 
 
@@ -41,6 +42,7 @@ class VoutTest(unittest.TestCase):
                 "-I" + str(REPO / "components/pcsx/core/frontend"),
                 "-I" + str(REPO / "components/pcsx/core/plugins/gpulib"),
                 "-I" + str(REPO / "components/pcsx/core/include"),
+                "-I" + str(REPO / "components/pcsx/pie"),
                 "-DUSE_ASYNC_GPU", "-DHAVE_bgr555_to_rgb565", *defines,
                 str(REPO / "tools/tests" / source),
                 *(str(REPO / path) for path in sources), "-o", str(binary),
@@ -48,17 +50,79 @@ class VoutTest(unittest.TestCase):
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
 
     def test_conversion_layout(self):
         self.build_and_run("vout_test.c", "components/pcsx/core/frontend/cspace.c",
-            "components/pcsx/cspace/cspace_rgb565.c")
+            "components/pcsx/cspace/cspace_rgb565.c", "main/pcsx_gpu_limit.c",
+            defines=("-DCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=1",))
+
+    def rows_hash(self, stride):
+        defines = ["-DCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=1"]
+        if stride != 1024:
+            defines += ["-DPCSX_VRAM_STRIDE=%d" % stride, "-DCONFIG_PCSX_VRAM_PAD=1"]
+        return self.build_and_run("vout_rows_test.c", "components/pcsx/core/frontend/cspace.c",
+            "components/pcsx/cspace/cspace_rgb565.c", "main/pcsx_gpu_limit.c",
+            defines=defines)
+
+    def test_conversion_past_row_end(self):
+        # Lines past the end of a row read the next row in both layouts,
+        # 24-bit pixels across the end included.
+        unpadded, padded = self.rows_hash(1024), self.rows_hash(1056)
+        self.assertIn("vout rows 4928 cases", unpadded)
+        self.assertEqual(unpadded, padded)
+
+    def flip_hash(self, stride):
+        # vout_flip() and the line helper before it, from libretro.c
+        text = (REPO / "components/pcsx/core/frontend/libretro.c").read_text()
+        start = text.index("#ifdef PCSX_VRAM_STRIDE\n#if __has_include(\"esp_attr.h\")")
+        end = text.index("   pl_rearmed_cbs.flip_cnt++;\n}\n", start) + len("   pl_rearmed_cbs.flip_cnt++;\n}\n")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "vout_flip.inc").write_text(text[start:end])
+            defines = ["-DPCSX_VRAM_STRIDE=%d" % stride] if stride != 1024 else []
+            binary = root / "test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-parameter", "-Wno-unused-function",
+                "-fsanitize=address,undefined", "-g", *defines,
+                "-I" + str(root), "-I" + str(REPO / "components/pcsx/core/frontend"),
+                "-I" + str(REPO / "components/pcsx/core/include"),
+                "-I" + str(REPO / "components/pcsx/pie"), "-DHAVE_bgr555_to_rgb565",
+                str(REPO / "tools/tests/vout_flip_test.c"),
+                str(REPO / "components/pcsx/core/frontend/cspace.c"),
+                str(REPO / "components/pcsx/cspace/cspace_rgb565.c"), "-o", str(binary),
+            ], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+    def test_libretro_flip_past_row_end(self):
+        unpadded, padded = self.flip_hash(1024), self.flip_hash(1056)
+        self.assertIn("vout_flip 1008 cases", unpadded)
+        self.assertEqual(unpadded, padded)
+
+    def test_gpu_limit(self):
+        self.build_and_run("gpu_limit_test.c")
 
     def test_bgr555_to_rgb565(self):
         self.build_and_run("cspace_test.c", "components/pcsx/cspace/cspace_rgb565.c")
 
     def test_bgr555_to_rgb565_esp_pie_path(self):
-        self.build_and_run("cspace_test.c", "components/pcsx/cspace/cspace_rgb565.c",
+        stdout = self.build_and_run("cspace_test.c", "components/pcsx/cspace/cspace_rgb565.c",
             defines=("-DPCSX_CSPACE_ESP_PIE",))
+        self.assertIn("PIE check passed", stdout)
+
+    def test_bgr555_to_rgb565_esp_pie_cfg(self):
+        # Kernels that keep the caller's rounding mode or do not write CFG
+        # back fail the check; C converts.
+        for broken, log in ((1, "mode 1 pixel"), (2, "mode 1: CFG changed")):
+            with self.subTest(broken=broken):
+                stdout = self.build_and_run("cspace_test.c",
+                    "components/pcsx/cspace/cspace_rgb565.c",
+                    defines=("-DPCSX_CSPACE_ESP_PIE", "-DCFG_BROKEN=%d" % broken))
+                self.assertIn(log, stdout)
 
     def test_source_buffer_states(self):
         self.build_and_run("frames_test.c")

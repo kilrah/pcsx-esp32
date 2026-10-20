@@ -65,6 +65,15 @@ config PCSX_PROFILE_CALLS
         cycles and bytes per core and return address. The wrappers add time
         to every call. Uses 8 KiB of DRAM and about 1.5 KiB of IRAM.
 
+config PCSX_VRAM_PREFETCH_TRACE
+    bool "Log each window of the VRAM prefetch rule"
+    depends on PCSX_PROFILE
+    default n
+    help
+        Debug: the GPU thread keeps up to 256 windows of the rule (frame,
+        state, wait, CPU1 idle and frame time per frame, trial) in PSRAM and
+        logs them as VRAM_TRACE lines once a quiet profile range ends.
+
 config PCSX_VIDEO_RGB565
     bool
     help

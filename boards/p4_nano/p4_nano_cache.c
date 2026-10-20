@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* L1 data cache autoload for selected PSRAM areas. */
+/* L1 data cache autoload for selected PSRAM areas, and VRAM on request. */
 
 #include "p4_nano_cache.h"
 #include "pcsx_board.h"
@@ -25,16 +25,33 @@
 #else
 #define AUTOLOAD_TRIGGER 2
 #endif
+/* Sections 0 and 1 by the Kconfig choice; section 2 is VRAM on request. */
 #define AREAS 2
 
 static const char *TAG = "p4_nano_cache";
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t ctrl;
 static int pauses;
-static struct
+static struct area
 {
     uintptr_t start, end;
 } areas[AREAS];
+#if CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
+/* Set with the other areas. The GPU thread changes vram_on under the lock;
+   other tasks read it atomically. */
+static struct area vram_area;
+static bool vram_on;
+#endif
+
+/* The control value with autoload on; called with the lock */
+static uint32_t ctrl_on(void)
+{
+#if CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
+    if (vram_on)
+        return ctrl | CACHE_L1_DCACHE_AUTOLOAD_SCT2_ENA;
+#endif
+    return ctrl;
+}
 
 #if !CONFIG_PCSX_P4_DCACHE_AUTOLOAD_OFF
 static void set_area(int i, const void *addr, size_t size)
@@ -68,9 +85,15 @@ void pcsx_board_prefetch(const void *ram, size_t ram_size, const void *vram, siz
     set_area(1, vram, vram_size);
 #endif
 #endif
+#if CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
+    REG_WRITE(CACHE_L1_DCACHE_AUTOLOAD_SCT2_ADDR_REG, (uint32_t)(uintptr_t)vram);
+    REG_WRITE(CACHE_L1_DCACHE_AUTOLOAD_SCT2_SIZE_REG, (uint32_t)vram_size);
+    vram_area.start = (uintptr_t)vram;
+    vram_area.end = (uintptr_t)vram + vram_size;
+#endif
     portENTER_CRITICAL(&lock);
     if (!pauses)
-        REG_WRITE(CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG, ctrl);
+        REG_WRITE(CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG, ctrl_on());
     portEXIT_CRITICAL(&lock);
     ESP_LOGI(TAG, "L1 data cache autoload: %p+%zu, %p+%zu, ctrl=0x%08lx",
             (void *)areas[0].start, (size_t)(areas[0].end - areas[0].start),
@@ -86,6 +109,11 @@ bool p4_nano_cache_covers(const void *addr, size_t size)
     for (int i = 0; i < AREAS; i++)
         if (start < areas[i].end && areas[i].start < end)
             return true;
+#if CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
+    if (__atomic_load_n(&vram_on, __ATOMIC_ACQUIRE) && start < vram_area.end &&
+            vram_area.start < end)
+        return true;
+#endif
     return false;
 }
 
@@ -94,7 +122,7 @@ bool p4_nano_cache_pause(void)
 {
     portENTER_CRITICAL(&lock);
     if (!pauses++ && ctrl)
-        REG_WRITE(CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG, ctrl & ~CACHE_L1_DCACHE_AUTOLOAD_ENA);
+        REG_WRITE(CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG, ctrl_on() & ~CACHE_L1_DCACHE_AUTOLOAD_ENA);
     portEXIT_CRITICAL(&lock);
     int64_t deadline = esp_timer_get_time() + 1000;
     while (ctrl && !(REG_READ(CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG) & CACHE_L1_DCACHE_AUTOLOAD_DONE))
@@ -110,8 +138,32 @@ void p4_nano_cache_resume(void)
 {
     portENTER_CRITICAL(&lock);
     if (!--pauses && ctrl)
-        REG_WRITE(CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG, ctrl);
+        REG_WRITE(CACHE_L1_DCACHE_AUTOLOAD_CTRL_REG, ctrl_on());
     portEXIT_CRITICAL(&lock);
+}
+
+/* Only the GPU thread calls this, and it runs the VRAM fills: no fill DMA
+   is in flight, and its own coverage checks see the change. Loads in
+   flight end before VRAM leaves the area. */
+bool pcsx_board_prefetch_vram(bool on)
+{
+#if CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
+    if (!vram_area.start)
+        return false;
+    if (!p4_nano_cache_pause() && !on)
+    {
+        p4_nano_cache_resume();
+        return false;
+    }
+    portENTER_CRITICAL(&lock);
+    __atomic_store_n(&vram_on, on, __ATOMIC_RELEASE);
+    portEXIT_CRITICAL(&lock);
+    p4_nano_cache_resume();
+    return true;
+#else
+    (void)on;
+    return false;
+#endif
 }
 
 esp_err_t p4_nano_cache_settle(void *addr, size_t size)

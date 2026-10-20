@@ -82,6 +82,16 @@ config PCSX_SPU_MIX_LONG_CHECK
         Debug: the boot check compares the vector mixing with the C mixing
         on about 10^6 samples instead of about 5000.
 
+config PCSX_VRAM_PAD
+    bool "Pad VRAM rows to 1056 halfwords"
+    default y
+    help
+        VRAM rows lie 1056 halfwords apart in memory (1024 and one 64-byte
+        cache line), so that the frame buffer and texture rows spread over
+        all cache sets instead of a third of them. State files and VRAM
+        transfers keep 1024 x 512, and reads past column 1023 go on at the
+        next row as with 1024-halfword rows (see the README).
+
 config PCSX_UNAI_PIE_LONG_CHECK
     bool "Long check of the vector polygon spans"
     default n

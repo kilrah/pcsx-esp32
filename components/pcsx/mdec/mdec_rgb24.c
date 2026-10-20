@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "mdec_rgb24.h"
+#include "pie_cfg.h"
 #if __has_include("sdkconfig.h")
 #include "sdkconfig.h"
 #endif
@@ -184,9 +185,16 @@ static int check_once(void)
         core_cycles += NOW() - t;
         model(blk, expect);
         memset(got, 0xa5, sizeof(got));
+        /* Each rounding mode in turn: the kernel selects its own. */
+        uint32_t cfg = pie_cfg_check_begin(n % 8);
         t = NOW();
         int done = convert(blk, got + off);
         fast_cycles += NOW() - t;
+        if (!pie_cfg_check_end(cfg, n % 8))
+        {
+            LOGE("PIE check failed: block %u: CFG changed", n);
+            return 0;
+        }
         if (memcmp(copy, blk, sizeof(copy)))
         {
             LOGE("PIE check failed: block %u: the input changed", n);
@@ -215,18 +223,25 @@ static int check_once(void)
         }
     }
     /* Out of range at the first, a middle and the last value of Cr, Cb and
-       Y: declined with nothing written. */
+       Y: declined with nothing written; a rounding mode other than FLOOR. */
     for (unsigned v = 0; v < sizeof(outside) / sizeof(outside[0]); v++)
         for (int k = 0; k < 6 * 3; k++)
         {
             int i = k / 3 * 64 + (k % 3 == 0 ? 0 : k % 3 == 1 ? 31 : 63);
+            unsigned m = 1 + (v * 18 + k) % 7;
 
             make(blk, 4);
             blk[i] = outside[v];
             memcpy(copy, blk, sizeof(copy));
             memset(got, 0xa5, sizeof(got));
-            if (convert(blk, got + 16) || got[16] != 0xa5
-                    || memcmp(got, got + 1, sizeof(got) - 1)
+            uint32_t cfg = pie_cfg_check_begin(m);
+            int done = convert(blk, got + 16);
+            if (!pie_cfg_check_end(cfg, m))
+            {
+                LOGE("PIE check failed: value %ld at %d: CFG changed", (long)outside[v], i);
+                return 0;
+            }
+            if (done || got[16] != 0xa5 || memcmp(got, got + 1, sizeof(got) - 1)
                     || memcmp(copy, blk, sizeof(copy)))
             {
                 LOGE("PIE check failed: value %ld at %d was converted",
@@ -235,7 +250,8 @@ static int check_once(void)
             }
         }
     /* convert() without the checked gate and counters of mdec_rgb24() */
-    LOGI("PIE check passed: %u blocks; cycles per block core C %u, PIE convert %u", blocks,
+    LOGI("PIE check passed: %u blocks; cycles per block core C %u, PIE convert %u; "
+            "8 rounding modes, CFG restored", blocks,
             (unsigned)(core_cycles / blocks), (unsigned)(fast_cycles / blocks));
     return 1;
 }

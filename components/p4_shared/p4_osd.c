@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-#include "p4_nano_osd.h"
+#include "p4_osd.h"
 #include "pcsx_profile.h"
 
 #include <stdarg.h>
@@ -18,7 +18,8 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
-#define OSD_WIDTH 320
+/* Layout width in UI pixels; bars are osd_width * osd_scale pixels wide. */
+static int osd_width = 320, osd_scale = 1;
 #define OSD_CHARS 24
 #define OSD_PERIOD_US 1000000
 
@@ -55,7 +56,7 @@ struct box
     int length;
 };
 
-static const char *TAG = "p4_nano_osd";
+static const char *TAG = "p4_osd";
 static temperature_sensor_handle_t sensor;
 static struct box boxes[BOXES];
 static int64_t start_us;
@@ -88,7 +89,18 @@ static uint16_t level(unsigned value, unsigned warn, unsigned bad, bool high_is_
 
 static int box_width(const struct box *box)
 {
-    return box->length * P4_NANO_FONT_WIDTH + 2;
+    return box->length * P4_FONT_WIDTH + 2;
+}
+
+/* Sets one UI pixel of a bar. */
+static void plot(uint16_t *bar, int x, int y, uint16_t color)
+{
+    int pitch = osd_width * osd_scale;
+    uint16_t *block = bar + (y * pitch + x) * osd_scale;
+
+    for (int dy = 0; dy < osd_scale; dy++, block += pitch)
+        for (int dx = 0; dx < osd_scale; dx++)
+            block[dx] = color;
 }
 
 /* Draws text from x0 into a black bar. */
@@ -99,15 +111,14 @@ static void draw_text(uint16_t *bar, int x0, const char *text, const uint16_t *c
     for (int pass = 0; pass < 2; pass++)
         for (int c = 0; c < length; c++)
         {
-            const uint8_t *glyph = p4_nano_font_glyph(text[c]);
+            const uint8_t *glyph = p4_font_glyph(text[c]);
             uint16_t color = pass ? colors[c] : COLOR_SHADOW;
-            uint16_t *cell = bar + (1 + !pass) * OSD_WIDTH + x0 + 1 + !pass
-                    + c * P4_NANO_FONT_WIDTH;
+            int x = x0 + 1 + !pass + c * P4_FONT_WIDTH;
 
-            for (int row = 0; row < P4_NANO_FONT_HEIGHT; row++, cell += OSD_WIDTH)
-                for (int column = 0; column < P4_NANO_FONT_WIDTH; column++)
+            for (int row = 0; row < P4_FONT_HEIGHT; row++)
+                for (int column = 0; column < P4_FONT_WIDTH; column++)
                     if (glyph[row] >> column & 1)
-                        cell[column] = color;
+                        plot(bar, x + column, 1 + !pass + row, color);
         }
 }
 
@@ -115,26 +126,28 @@ static void draw_text(uint16_t *bar, int x0, const char *text, const uint16_t *c
 static void draw_box(uint16_t *bar, const struct box *box, enum box_place place)
 {
     int width = box_width(box);
-    int x0 = place == BOX_TOP_LEFT || place == BOX_BOTTOM_LEFT ? 0 : OSD_WIDTH - width;
+    int x0 = place == BOX_TOP_LEFT || place == BOX_BOTTOM_LEFT ? 0 : osd_width - width;
 
     if (place == BOX_BOTTOM_CENTER)
     {
         int left = box_width(&boxes[BOX_BOTTOM_LEFT]);
-        int space = OSD_WIDTH - box_width(&boxes[BOX_BOTTOM_RIGHT]) - left;
+        int space = osd_width - box_width(&boxes[BOX_BOTTOM_RIGHT]) - left;
         x0 = space > width ? left + (space - width) / 2 : left;
     }
     draw_text(bar, x0, box->text, box->color, box->length);
 }
 
-void p4_nano_osd_draw(uint16_t *top, uint16_t *bottom)
+void p4_osd_draw(uint16_t *top, uint16_t *bottom)
 {
-    memset(top, 0, P4_NANO_OSD_ROWS * OSD_WIDTH * 2);
-    memset(bottom, 0, P4_NANO_OSD_ROWS * OSD_WIDTH * 2);
+    size_t bytes = (size_t)P4_OSD_ROWS * osd_scale * osd_width * osd_scale * 2;
+
+    memset(top, 0, bytes);
+    memset(bottom, 0, bytes);
     for (int i = 0; i < BOXES; i++)
         draw_box(i == BOX_TOP_LEFT || i == BOX_TOP_RIGHT ? top : bottom, &boxes[i], i);
 }
 
-bool p4_nano_osd_update(uint32_t sent)
+bool p4_osd_update(uint32_t sent)
 {
     int64_t now = esp_timer_get_time();
     uint32_t elapsed = now - start_us;
@@ -221,8 +234,10 @@ bool p4_nano_osd_update(uint32_t sent)
     return changed;
 }
 
-void p4_nano_osd_init(void)
+void p4_osd_init(int width, int scale)
 {
+    osd_width = width / scale;
+    osd_scale = scale;
     const temperature_sensor_config_t config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 80);
 
     if (temperature_sensor_install(&config, &sensor) != ESP_OK ||
@@ -233,5 +248,5 @@ void p4_nano_osd_init(void)
             temperature_sensor_uninstall(sensor);
         sensor = NULL;
     }
-    p4_nano_osd_update(0);
+    p4_osd_update(0);
 }

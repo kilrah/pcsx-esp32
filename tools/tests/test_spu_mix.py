@@ -39,6 +39,7 @@ class SpuMixTest(unittest.TestCase):
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
                     "-I" + str(root), "-I" + str(REPO / "components/pcsx/spu"),
+                    "-I" + str(REPO / "components/pcsx/pie"),
                     str(REPO / "tools/tests/spu_mix_test.c"), "-o", str(binary),
                 ], capture_output=True, text=True)
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
