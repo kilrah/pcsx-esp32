@@ -72,6 +72,10 @@ typedef struct {
 	void (*Notify)(enum R3000Anote note, void *data);
 	void (*ApplyConfig)();
 	void (*Shutdown)();
+	/* port: runs up to n ExecuteBlock units of an HLE callback, n > 0; the
+	   caller checked that the first unit's pc does not end it. Returns
+	   the units run, 1 to n. NULL: one ExecuteBlock per unit. */
+	u32 (*ExecuteBlocks)(struct psxRegisters *regs, u32 n);
 } R3000Acpu;
 
 extern R3000Acpu *psxCpu;

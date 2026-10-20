@@ -498,6 +498,11 @@ void MTC2(struct psxCP2Regs *regs, u32 value, int reg) {
 	}
 }
 
+#ifdef GTE_CTC2_HOOK
+// called after every control register write; a port may drop cached state
+void GTE_CTC2_HOOK(int reg);
+#endif
+
 void CTC2(struct psxCP2Regs *regs, u32 value, int reg) {
 	switch (reg) {
 		case 4:
@@ -516,6 +521,9 @@ void CTC2(struct psxCP2Regs *regs, u32 value, int reg) {
 	}
 
 	regs->CP2C.r[reg] = value;
+#ifdef GTE_CTC2_HOOK
+	GTE_CTC2_HOOK(reg);
+#endif
 }
 
 #endif // FLAGLESS

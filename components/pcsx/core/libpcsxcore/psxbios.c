@@ -431,6 +431,20 @@ int psxBiosSoftcallEnded(void)
 	return pc0 == 0x80001000 || returned_from_exception();
 }
 
+// port: the CPU may run several units per call (ExecuteBlocks)
+static void softCallRun(u32 *lim)
+{
+	while (!psxBiosSoftcallEnded() && ++*lim < 0x100000) {
+		if (psxCpu->ExecuteBlocks) {
+			u32 ran = psxCpu->ExecuteBlocks(&psxRegs, 0x100000 - *lim);
+
+			assert(ran >= 1 && ran <= 0x100000 - *lim);
+			*lim += ran - 1;
+		} else
+			psxCpu->ExecuteBlock(&psxRegs, EXEC_CALLER_HLE);
+	}
+}
+
 // TODO: get rid of this softCall() thing as recursive cpu calls cause
 // complications with dynarecs
 static inline void softCall(u32 pc) {
@@ -445,8 +459,7 @@ static inline void softCall(u32 pc) {
 	psxRegs.cpuInRecursion++;
 	psxCpu->Notify(R3000ACPU_NOTIFY_AFTER_LOAD, PTR_1);
 
-	while (!psxBiosSoftcallEnded() && ++lim < 0x100000)
-		psxCpu->ExecuteBlock(&psxRegs, EXEC_CALLER_HLE);
+	softCallRun(&lim);
 
 	psxCpu->Notify(R3000ACPU_NOTIFY_BEFORE_SAVE, PTR_1);
 	psxRegs.cpuInRecursion--;
@@ -471,8 +484,7 @@ static inline void softCallInException(u32 pc) {
 	psxRegs.cpuInRecursion++;
 	psxCpu->Notify(R3000ACPU_NOTIFY_AFTER_LOAD, PTR_1);
 
-	while (!psxBiosSoftcallEnded() && ++lim < 0x100000)
-		psxCpu->ExecuteBlock(&psxRegs, EXEC_CALLER_HLE);
+	softCallRun(&lim);
 
 	psxCpu->Notify(R3000ACPU_NOTIFY_BEFORE_SAVE, PTR_1);
 	psxRegs.cpuInRecursion--;

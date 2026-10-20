@@ -1436,5 +1436,6 @@ R3000Acpu psxInt = {
 	intClear,
 	intNotify,
 	intApplyConfig,
-	intShutdown
+	intShutdown,
+	NULL
 };
