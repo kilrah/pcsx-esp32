@@ -381,6 +381,7 @@ struct gpu_unai_t {
 	s16 DitherLut16[4][4];  // shifted up by 4 and s16 to simplify lookup asm
 
 	bool prog_ilace_flag;   // Tracks successive frames for 'prog_ilace' option
+	s32 clut_x, clut_y;     // CLUT position of inn.CBA, as gpuSetCLUT() sets it
 
 	u8 BLEND_MODE;
 	u8 TEXT_MODE;

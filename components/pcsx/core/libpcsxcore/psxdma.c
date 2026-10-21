@@ -275,11 +275,28 @@ void psxDma6(u32 madr, u32 bcr, u32 chcr) {
 		// already 32-bit size
 		words = bcr;
 
-		while (bcr-- && mem > (u32 *)psxRegs.ptrs.psxM) {
-			*mem-- = SWAP32((madr - 4) & 0xffffff);
-			madr -= 4;
+		// the entries from madr down, linked downwards and ended by the
+		// lowest one. Write the links in ascending address order.
+		u32 n = mem > (u32 *)psxRegs.ptrs.psxM ? mem - (u32 *)psxRegs.ptrs.psxM : 0;
+		if (n > bcr)
+			n = bcr;
+		mem -= n;
+		if (n >= 2) {
+			// madr - 4 * (n - 1) does not borrow below the RAM start, so
+			// the 24-bit links rise by 4 without a mask per entry
+			u32 *p = mem + 2, *e = mem + n + 1;
+			u32 v = (madr - 4 * (n - 1)) & 0xffffff;
+
+			for (; e - p >= 4; p += 4, v += 16) {
+				p[0] = SWAP32(v);
+				p[1] = SWAP32(v + 4);
+				p[2] = SWAP32(v + 8);
+				p[3] = SWAP32(v + 12);
+			}
+			for (; p < e; p++, v += 4)
+				*p = SWAP32(v);
 		}
-		*++mem = SWAP32(0xffffff);
+		mem[1] = SWAP32(0xffffff);
 
 		// halted
 		psxGteBusyRefresh(&psxRegs, words);

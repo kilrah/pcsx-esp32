@@ -404,6 +404,41 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 	gpu_unai.inn.g8 = packet.U1[1];
 	gpu_unai.inn.b8 = packet.U1[2];
 
+#if defined(PCSX_UNAI_FAST_POLYS) && defined(PCSX_UNAI_ROWS_ASM)
+	// Port setup and rows for 4 bpp polygons (unblended flat-lit, raw, or
+	// raw with blending mode 0) whose texels and CLUT need no logical reads
+	// (page x <= 960: 64 halfwords of 4 bpp texels end by column 1023)
+	int ft_kind = gpuPolySpanDriverIn == PolySpanPort<0x221> ? UNAI_FT_LIT :
+		gpuPolySpanDriverIn == gpuPolySpanFn<0x20> || gpuPolySpanDriverIn == gpuPolySpanFn<0x220> ?
+		UNAI_FT_RAW :
+#ifndef GPU_UNAI_USE_ACCURATE_BLENDING
+		// The rows blend mode 0 as gpuBlendingGeneric<0>() without that option
+		gpuPolySpanDriverIn == gpuPolySpanFn<0x22> || gpuPolySpanDriverIn == gpuPolySpanFn<0x222> ?
+		UNAI_FT_BLEND0 :
+#endif
+		-1;
+	if (ft_kind >= 0 && !ProgressiveInterlaceEnabled() &&
+	    ((gpu_unai.GPU_GP1 & 0x0F) << 6) + (gpu_unai.TextureWindow[0] >> 2) <= 960 &&
+	    gpu_unai.clut_x + 16 <= 1024) {
+		struct unai_poly_ft_cmd c;
+		c.w = (const uint32_t *)packet.U4;
+		c.quad = is_quad != 0;
+		c.vram = (uint16_t *)gpu_unai.vram;
+		c.crow = gpu_unai.clut_y;
+		c.xmin = gpu_unai.DrawingArea[0];
+		c.ymin = gpu_unai.DrawingArea[1];
+		c.xmax = gpu_unai.DrawingArea[2];
+		c.ymax = gpu_unai.DrawingArea[3];
+		c.off_x = gpu_unai.DrawingOffset[0];
+		c.off_y = gpu_unai.DrawingOffset[1];
+		c.skip = gpu_unai.inn.ilace_mask;
+		c.stride = ptype & POLYATTR_GOURAUD ? 12 : 8;
+		c.kind = ft_kind;
+		if (unai_poly_ft(&c, (unai_poly_inn *)&gpu_unai.inn, gpu_unai.DitherLut16))
+			return;
+	}
+#endif
+
 	PolyVertex vbuf[4];
 	polyInitVertexBuffer(vbuf, packet, ptype, is_quad);
 #ifdef PCSX_VRAM_STRIDE
@@ -690,6 +725,18 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 			int pi=(ProgressiveInterlaceEnabled()?(gpu_unai.inn.ilace_mask+1):0);
 			int pif=(ProgressiveInterlaceEnabled()?(gpu_unai.prog_ilace_flag?(gpu_unai.inn.ilace_mask+1):0):1);
 
+#ifdef PCSX_UNAI_FAST_POLYS
+			// Port rows for unblended flat-lit 4 bpp halves away from their CLUT row
+			if (gpuPolySpanDriver == PolySpanPort<0x221> && !pi) {
+				s32 crow = gpu_unai.clut_y;
+				struct unai_poly_rows r = { (uint16_t *)PixelBase, ya, loop1, x3, dx3, x4, dx4,
+					u3, du3, v3, dv3, xmin, xmax, (uint32_t)li };
+				if ((crow < ya || crow >= ya + loop1) &&
+				    unai_poly_4bpp_ld_rows(&r, (const unai_poly_inn *)&gpu_unai.inn,
+				      gpu_unai.DitherLut16))
+					continue;
+			}
+#endif
 			for (; loop1; --loop1, ++ya, PixelBase += FRAME_WIDTH,
 					x3 += dx3, x4 += dx4,
 					u3 += du3, v3 += dv3 )
@@ -1083,6 +1130,29 @@ gpuDrawPolyGT - Gouraud-shaded, textured poly
 ----------------------------------------------------------------------*/
 void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_quad)
 {
+#if defined(PCSX_UNAI_FAST_POLYS) && defined(PCSX_UNAI_ROWS_ASM)
+	// Port setup and rows for Gouraud textured 4 bpp polygons whose texels
+	// and CLUT need no logical reads (page x <= 960)
+	if (gpuPolySpanDriverIn == PolySpanPort<0x2a1> && !ProgressiveInterlaceEnabled() &&
+	    gpu_unai.inn.ilace_mask <= 1 && (gpu_unai.inn.mask_v00u & 1) &&
+	    ((gpu_unai.GPU_GP1 & 0x0F) << 6) + (gpu_unai.TextureWindow[0] >> 2) <= 960 &&
+	    gpu_unai.clut_x + 16 <= 1024) {
+		struct unai_poly_gt_cmd c;
+		c.w = (const uint32_t *)packet.U4;
+		c.quad = is_quad != 0;
+		c.vram = (uint16_t *)gpu_unai.vram;
+		c.xmin = gpu_unai.DrawingArea[0];
+		c.ymin = gpu_unai.DrawingArea[1];
+		c.xmax = gpu_unai.DrawingArea[2];
+		c.ymax = gpu_unai.DrawingArea[3];
+		c.off_x = gpu_unai.DrawingOffset[0];
+		c.off_y = gpu_unai.DrawingOffset[1];
+		c.skip = gpu_unai.inn.ilace_mask;
+		c.inn = (unai_poly_inn *)&gpu_unai.inn;
+		unai_poly_gt(&c, gpu_unai.DitherLut32);
+		return;
+	}
+#endif
 	PolyVertex vbuf[4];
 	polyInitVertexBuffer(vbuf, packet, POLYTYPE_GT, is_quad);
 #ifdef PCSX_VRAM_STRIDE
@@ -1437,10 +1507,27 @@ void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 			int pi=(ProgressiveInterlaceEnabled()?(gpu_unai.inn.ilace_mask+1):0);
 			int pif=(ProgressiveInterlaceEnabled()?(gpu_unai.prog_ilace_flag?(gpu_unai.inn.ilace_mask+1):0):1);
 
-			for (; loop1; --loop1, ++ya, PixelBase += FRAME_WIDTH,
-					x3 += dx3, x4 += dx4,
-					u3 += du3, v3 += dv3,
-					r3 += dr3, g3 += dg3, b3 += db3 )
+			int rstep = 1;
+#ifdef PCSX_UNAI_FAST_POLYS
+			// Step over the rows that interlace skips
+			if (li == 1 && !pi) {
+				if (ya & 1) {
+					if (!--loop1)
+						continue;
+					++ya; PixelBase += FRAME_WIDTH;
+					x3 += dx3; x4 += dx4; u3 += du3; v3 += dv3;
+					r3 += dr3; g3 += dg3; b3 += db3;
+				}
+				loop1 = (loop1 + 1) >> 1;
+				rstep = 2;
+			}
+#endif
+			s32 sx3 = dx3 * rstep, sx4 = dx4 * rstep, su3 = du3 * rstep, sv3 = dv3 * rstep;
+			s32 sr3 = dr3 * rstep, sg3 = dg3 * rstep, sb3 = db3 * rstep;
+			for (; loop1; --loop1, ya += rstep, PixelBase += FRAME_WIDTH * rstep,
+					x3 += sx3, x4 += sx4,
+					u3 += su3, v3 += sv3,
+					r3 += sr3, g3 += sg3, b3 += sb3 )
 			{
 				if (ya&li) continue;
 				if ((ya&pi)==pif) continue;

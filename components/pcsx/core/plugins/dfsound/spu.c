@@ -401,13 +401,63 @@ static noinline int name(int * __restrict__ dst,              \
 #define interp_none_get(...) fa
 #define interp_none_update fa = cur[0]
 
-#define interp_simple_get(buf, sbpos, spos) \
-  (buf[sbpos-2] * (0x10000 - spos) + buf[sbpos-1] * spos) >> 16
+// (a * (0x10000 - spos) + b * spos) >> 16 as a * 0x10000 + (b - a) * spos:
+// the sum fits 32 bits, so it is exact modulo 2^32 with one multiply
+#define interp_simple_start \
+  unsigned int sa = (unsigned int)cur[-2] << 16, sd = cur[-1] - cur[-2]
+#define interp_simple_get(...) ((int)(sa + sd * (unsigned int)spos) >> 16)
+#define interp_simple_update \
+  sa = (unsigned int)cur[-2] << 16, sd = cur[-1] - cur[-2]
 
 make_do_samples(do_samples_nointerp, ,
   interp_none_start, interp_none_get, interp_none_update)
-make_do_samples(do_samples_simple, ,
-  , interp_simple_get, )
+// Simple interpolation: until the source position moves, the value grows
+// by sd * sinc per sample, so it is added instead of multiplied; modulo
+// 2^32 that is the same sum as interp_simple_get.
+static noinline int do_samples_simple(int * __restrict__ dst,
+ int (*decode_f)(void *ctx, int ch, sample_buf *), void *ctx,
+ int ch, int ns_to, sample_buf * __restrict__ sb,
+ int sinc, int *spos_p, int *sbpos_p)
+{
+ short * __restrict__ buf = sb->buf;
+ int sboffset = ARRAY_LEN(sb->old);
+ int sbpos = (*sbpos_p) + sboffset;
+ int spos = *spos_p;
+ int d, ret = ns_to;
+ int *out = dst, *end = dst + ns_to;
+ const short *cur = buf + sbpos;
+ unsigned int acc, step;
+ interp_simple_start;
+
+ acc = sa + sd * (unsigned int)spos;
+ step = sd * (unsigned int)sinc;
+ for (; out < end; out++)
+ {
+  *out = (int)acc >> 16;
+  spos += sinc;
+  acc += step;
+  if (spos < 0x10000)
+   continue;
+
+  sbpos += spos >> 16;
+  spos = spos & 0xffff;
+  if (unlikely(sbpos >= 28 + sboffset))
+  {
+    sbpos -= 28;
+    d = decode_f(ctx, ch, sb);
+    if (d && out - dst < ret)
+     ret = out - dst;
+  }
+  cur = buf + sbpos;
+  interp_simple_update;
+  acc = sa + sd * (unsigned int)spos;
+  step = sd * (unsigned int)sinc;
+ }
+
+ *spos_p = spos;
+ *sbpos_p = sbpos - sboffset;
+ return ret;
+}
 make_do_samples(do_samples_gauss, ,
   , interp_gauss_get, )
 make_do_samples(do_samples_cubic, ,

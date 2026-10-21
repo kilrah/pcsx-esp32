@@ -92,25 +92,28 @@ INLINE void MixCD(int *SSumLR, int *RVB, int ns_to, int decode_pos)
 
  if(spu.XAPlay != spu.XAFeed || spu.XARepeat > 0)
  {
+  unsigned int *play = spu.XAPlay;
+  int ctrl = spu.spuCtrl;
+
   if(spu.XAPlay == spu.XAFeed)
    spu.XARepeat--;
 
   for(ns = 0; ns < ns_to*2; ns += 2)
    {
-    if(spu.XAPlay != spu.XAFeed) v=*spu.XAPlay++;
-    if(spu.XAPlay == spu.XAEnd) spu.XAPlay=spu.XAStart;
+    if(play != spu.XAFeed) v=*play++;
+    if(play == spu.XAEnd) play=spu.XAStart;
 
     l1 = (short)v, r1 = (short)(v >> 16);
     l = (l1 * vll + r1 * vrl) >> 15;
     r = (r1 * vrr + l1 * vlr) >> 15;
     ssat32_to_16(l);
     ssat32_to_16(r);
-    if (spu.spuCtrl & CTRL_CD)
+    if (ctrl & CTRL_CD)
     {
      SSumLR[ns+0] += l;
      SSumLR[ns+1] += r;
     }
-    if (unlikely(spu.spuCtrl & CTRL_CDREVERB))
+    if (unlikely(ctrl & CTRL_CDREVERB))
     {
      RVB[ns+0] += l;
      RVB[ns+1] += r;
@@ -120,6 +123,7 @@ INLINE void MixCD(int *SSumLR, int *RVB, int ns_to, int decode_pos)
     spu.spuMem[cursor + 0x400/2] = HTOLE16(v >> 16);
     cursor = (cursor + 1) & 0x1ff;
    }
+  spu.XAPlay = play;
   spu.XALastVal = v;
  }
  // occasionally CDDAFeed underflows by a few samples due to poor timing,

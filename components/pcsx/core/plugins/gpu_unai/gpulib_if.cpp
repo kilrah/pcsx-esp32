@@ -229,6 +229,33 @@ static inline void textured_sprite(int &cpu_cycles_sum, int &cpu_cycles)
 
 extern const unsigned char cmd_lengths[256];
 
+// The CLUT and texture page words of the last textured polygon: a polygon
+// with the same words keeps the CLUT and texture state it set. Any other
+// command (E registers, also from renderer_sync_ecmds) and a configuration
+// change reset them.
+static u32 poly_clut = ~0u, poly_tpage = ~0u;
+
+static inline void poly_state_reset(void)
+{
+  poly_clut = poly_tpage = ~0u;
+}
+
+static inline void poly_set_clut(u32 clut)
+{
+  if (clut != poly_clut) {
+    poly_clut = clut;
+    gpuSetCLUT(clut);
+  }
+}
+
+static inline void poly_set_texture(u32 tpage)
+{
+  if (tpage != poly_tpage) {
+    poly_tpage = tpage;
+    gpuSetTexture(tpage);
+  }
+}
+
 int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
  int *cycles_sum_out, int *cycles_last, int *last_cmd)
 {
@@ -262,6 +289,8 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
 
     PtrUnion packet = { .ptr = (void*)&gpu_unai.PacketBuffer };
 
+    if (cmd < 0x20 || cmd >= 0x40)
+      poly_state_reset();
     switch (cmd)
     {
       case 0x02:
@@ -286,8 +315,8 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
       case 0x25:
       case 0x26:
       case 0x27: {          // Textured 3-pt poly
-        gpuSetCLUT   (le32_to_u32(gpu_unai.PacketBuffer.U4[2]) >> 16);
-        gpuSetTexture(le32_to_u32(gpu_unai.PacketBuffer.U4[4]) >> 16);
+        poly_set_clut(le32_to_u32(gpu_unai.PacketBuffer.U4[2]) >> 16);
+        poly_set_texture(le32_to_u32(gpu_unai.PacketBuffer.U4[4]) >> 16);
 
         u32 driver_idx =
           Dithering |
@@ -324,11 +353,12 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
       case 0x2F: {          // Textured 4-pt poly
         u32 dithering = Dithering;
         u32 simplified_count;
-        gpuSetTexture(le32_to_u32(gpu_unai.PacketBuffer.U4[4]) >> 16);
+        poly_set_texture(le32_to_u32(gpu_unai.PacketBuffer.U4[4]) >> 16);
         if (!dithering &&
             (simplified_count = prim_try_simplify_quad_t(gpu_unai.PacketBuffer.U4,
               gpu_unai.PacketBuffer.U4)))
         {
+          poly_clut = ~0u;  // textured_sprite() sets the CLUT
           for (i = 0;; ) {
             textured_sprite(cpu_cycles_sum, cpu_cycles);
             if (++i >= simplified_count)
@@ -337,7 +367,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           }
           break;
         }
-        gpuSetCLUT(le32_to_u32(gpu_unai.PacketBuffer.U4[2]) >> 16);
+        poly_set_clut(le32_to_u32(gpu_unai.PacketBuffer.U4[2]) >> 16);
 
         u32 driver_idx =
           dithering |
@@ -389,8 +419,8 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
       case 0x35:
       case 0x36:
       case 0x37: {          // Gouraud-shaded, textured 3-pt poly
-        gpuSetCLUT    (le32_to_u32(gpu_unai.PacketBuffer.U4[2]) >> 16);
-        gpuSetTexture (le32_to_u32(gpu_unai.PacketBuffer.U4[5]) >> 16);
+        poly_set_clut(le32_to_u32(gpu_unai.PacketBuffer.U4[2]) >> 16);
+        poly_set_texture(le32_to_u32(gpu_unai.PacketBuffer.U4[5]) >> 16);
         u32 dithering = Dithering;
         u8 lighting = Lighting;
         u8 gouraud = lighting ? (1<<7) : 0;
@@ -448,11 +478,12 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
       case 0x3F: {          // Gouraud-shaded, textured 4-pt poly
         u32 dithering = Dithering;
         u32 simplified_count;
-        gpuSetTexture(le32_to_u32(gpu_unai.PacketBuffer.U4[5]) >> 16);
+        poly_set_texture(le32_to_u32(gpu_unai.PacketBuffer.U4[5]) >> 16);
         if (!dithering &&
              (simplified_count = prim_try_simplify_quad_gt(gpu_unai.PacketBuffer.U4,
               gpu_unai.PacketBuffer.U4)))
         {
+          poly_clut = ~0u;  // textured_sprite() sets the CLUT
           for (i = 0;; ) {
             textured_sprite(cpu_cycles_sum, cpu_cycles);
             if (++i >= simplified_count)
@@ -461,7 +492,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           }
           break;
         }
-        gpuSetCLUT(le32_to_u32(gpu_unai.PacketBuffer.U4[2]) >> 16);
+        poly_set_clut(le32_to_u32(gpu_unai.PacketBuffer.U4[2]) >> 16);
         u8 lighting = Lighting;
         u8 gouraud = lighting ? (1<<7) : 0;
         if (lighting) {
@@ -714,6 +745,7 @@ void renderer_set_interlace(int enable, int is_odd)
 void renderer_set_config(const struct rearmed_cbs *cbs)
 {
   gpu_unai.vram = (le16_t *)gpu.vram;
+  poly_state_reset();
   gpu_unai.config.old_renderer  = cbs->gpu_unai.old_renderer;
   gpu_unai.config.ilace_force   = cbs->gpu_unai.ilace_force;
   gpu_unai.config.lighting      = cbs->gpu_unai.lighting;

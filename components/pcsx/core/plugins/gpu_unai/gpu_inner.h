@@ -1076,17 +1076,16 @@ static bool logicalReads(s32 u0, s32 u1, s32 v0, s32 v1)
 	int tmode = (gpu_unai.TEXT_MODE >> 5) - 1;  // 0: 4bpp, 1: 8bpp, 2: 16bpp
 	// as gpuSetTexture(): the window offset can move the page past 1023
 	s32 tx = ((gpu_unai.GPU_GP1 & 0x0F) << 6) + (gpu_unai.TextureWindow[0] >> (2 - tmode));
-	s32 coff = gpu_unai.inn.CBA - gpu_unai.vram;
 
 	logicalMasked(u0, u1, gpu_unai.TextureWindow[2]);
 	logicalMasked(v0, v1, gpu_unai.TextureWindow[3]);
 	if (tx + (u1 >> (2 - tmode)) <= 1023 &&
-	    (tmode == 2 || coff % FRAME_WIDTH + (tmode ? 256 : 16) <= 1024))
+	    (tmode == 2 || gpu_unai.clut_x + (tmode ? 256 : 16) <= 1024))
 		return false;
 	logical.tx = tx;
 	logical.ty = ((gpu_unai.GPU_GP1 & 0x10) << 4) + gpu_unai.TextureWindow[1];
-	logical.cx = coff % FRAME_WIDTH;
-	logical.cy = coff / FRAME_WIDTH;
+	logical.cx = gpu_unai.clut_x;
+	logical.cy = gpu_unai.clut_y;
 	return true;
 }
 
