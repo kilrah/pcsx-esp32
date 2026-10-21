@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* unai_poly.c with its PIE pass replaced by a C model of
+/* unai_poly.c with its PIE passes replaced by a C model of
    unai_poly_esp_pie.S: the same state offsets, row order and lane
    operations, with saturating 16-bit lanes. LOGICAL=1 models right shifts
    of esp.vsld.16 as logical, else arithmetic; the pass must match the C
@@ -81,6 +81,7 @@ static vec name(vec a, vec b) \
 }
 LANES(andq, x & y)
 LANES(orq, x | y)
+LANES(xorq, x ^ y)
 LANES(vmul, sat16(x * y))
 LANES(vadds, sat16(x + y))
 LANES(vaddu, ux + uy > 0xffff ? 0xffff : ux + uy)
@@ -146,6 +147,53 @@ static unsigned pass(uint16_t *dst, unsigned groups, struct gd_pie *pst)
 		dst += 8;
 	}
 	return done;
+}
+
+/* Eight pixels of unai_poly_gouraud_d_esp_pie() from r, g, b and the rows */
+static vec gpass(const uint8_t *st, vec r, vec g, vec b, vec d, vec k)
+{
+	unsigned off = 5 * 16;
+	vec sh, mask, o;
+
+	/* the shift and mask rows in the order the pass loads them */
+	sh = vld(st, &off);
+	mask = vld(st, &off);
+	o = andq(vsld(vadds(r, d), sh), mask);
+	sh = vld(st, &off);
+	mask = vld(st, &off);
+	o = orq(o, andq(vsld(vadds(g, d), sh), mask));
+	sh = vld(st, &off);
+	mask = vld(st, &off);
+	o = orq(o, andq(vsld(vadds(b, d), sh), mask));
+	return xorq(o, k);
+}
+
+void unai_poly_gouraud_d_esp_pie(uint16_t *dst, unsigned groups, const struct gouraud_pie *pst,
+	unsigned rest)
+{
+	const uint8_t *st = (const uint8_t *)pst;
+	unsigned off = 0;
+	uint32_t entry = cfg;
+	vec r = vld(st, &off), g = vld(st, &off), b = vld(st, &off), d = vld(st, &off);
+	vec k = vld(st, &off);
+
+	assert(!((uintptr_t)st & 15) && !((uintptr_t)dst & 3) && groups && rest < 8);
+	if (CFG_BROKEN != 1)
+		cfg &= ~PIE_CFG_VXRM;
+	for (; groups; groups--, dst += 8) {
+		vec o = gpass(st, r, g, b, d, k);
+		memcpy(dst, &o, 16);
+		off = 11 * 16;
+		r = vadds(r, vld(st, &off));
+		g = vadds(g, vld(st, &off));
+		b = vadds(b, vld(st, &off));
+	}
+	if (rest) {
+		vec o = gpass(st, r, g, b, d, k);
+		memcpy(dst, &o, 2 * rest);
+	}
+	if (CFG_BROKEN != 2)
+		cfg = entry;
 }
 
 unsigned unai_poly_4bpp_gd_esp_pie(uint16_t *dst, unsigned groups, struct gd_pie *pst)
