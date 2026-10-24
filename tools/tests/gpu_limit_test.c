@@ -104,141 +104,109 @@ static void steady(const struct scene *s, unsigned frames, unsigned step, unsign
 
 int main(void)
 {
-    /* Board scenes (vg-a, vgr-b): frame values of main without prefetch
-       and the change with it. MD demo waits 0.45 ms per frame on average,
-       in bursts: windows without prefetch that did not ask waited 69 us on
-       average and 741 at most (vgr-b). */
+    /* Board scenes on padded VRAM rows (pfd-a, prefetch pinned off then on;
+       frame values in microseconds). MD title: the GPU limits throughout. */
     const struct scene md_title = {"MD title", 7730, 11880, 1580, 1180, {0}, 0, {0}};
-    /* three windows in 16 with a long wait (vg-a) */
-    const struct scene md_demo_a = {"MD demo a", 12160, 10810, 1000, 900,
+    /* MD demo: CPU0 waits per frame without prefetch p25 1.4 ms, p50 2.2 ms,
+       with it p25 0.5 ms, p50 1.1 ms; the frame is 0.3 ms shorter with
+       prefetch. */
+    const struct scene md_demo = {"MD demo", 9350, 9000, 390, 520,
+        {2300, 3800, 1300, 2700, 3300, 2000, 4500, 1700, 2400, 3000, 1450, 4300, 2200, 3400,
+         1800, 2500}, 0, {0}};
+    /* T3 fight: CPU0 and the GPU close; in fight stretches of several
+       windows the GPU takes about 2 ms longer (wait p50 265 us, p75 1741 us
+       without prefetch). Prefetch: GPU 0.74 ms shorter, CPU0 0.62 ms
+       longer. */
+    const struct scene t3 = {"T3 fight", 20700, 20000, 740, 620,
+        {2300, 2300, 2300, 2300, 2300, 2300, 2300, 2300}, 200, {0}};
+    /* GT2: CPU0 limits; CPU0 never waits. */
+    const struct scene gt2 = {"GT2", 22900, 17500, 780, 220, {0}, 0, {0}};
+    /* The GPU limits only without prefetch, which costs CPU0 nothing. The
+       gain stays below FREE_IDLE_US (board scenes: up to 0.8 ms). */
+    const struct scene flip = {"flip", 10000, 11200, 1500, 0, {0}, 0, {0}};
+    /* CPU0 limits with short GPU bursts (MD demo before the padding, vg-a):
+       a burst turns prefetch on for the hold. */
+    const struct scene bursts = {"bursts", 12160, 10810, 1000, 900,
         {3803, 3803, 3803}, 0, {0}};
-    /* a rise and fall over five windows, CPU0 noise (vgr-b) */
-    const struct scene md_demo_b = {"MD demo b", 12160, 10810, 1000, 900,
-        {1700, 2050, 3600, 5000, 2000}, 300, {0}};
-    /* single windows with a long wait, spread */
-    const struct scene md_demo_c = {"MD demo c", 12160, 10810, 1000, 900,
-        {6000, 0, 0, 0, 0, 0, 0, 0, 1350, 0, 0, 0, 4500}, 300, {0}};
-    /* a heavier stretch for CPU0 that ends with a long GPU wait: frames get
-       shorter after the asking window whatever the state (vgr-b: the r2
-       trials kept prefetch each time, on in 27 of 64 windows) */
-    const struct scene md_demo_d = {"MD demo d", 12160, 10810, 1000, 900,
-        {0, 0, 0, 0, 4000}, 200, {1200, 1200, 1200, 1200}};
-    /* CPU0 work that rises over the trial windows after the asking window:
-       the order asked, old, old, asked adds the same to both states */
-    const struct scene md_demo_e = {"MD demo e", 12160, 10810, 1000, 900,
-        {0, 0, 0, 0, 4000}, 0, {0, 0, 0, 0, 0, 0, 1500, 3000, 4500}};
-    const struct scene t3 = {"T3", 30380, 26310, 1500, 1000, {0}, 0, {0}};
-    const struct scene gt2 = {"GT2", 35950, 16110, 1500, 1000, {0}, 0, {0}};
-    /* The GPU limits only without prefetch, which costs CPU0 nothing. */
-    const struct scene flip = {"flip", 10000, 11200, 4500, 0, {0}, 0, {0}};
-    /* MD demo as vg3-a (no prefetch: CPU0 12570, GPU 10690; prefetch about
-       1400 more for CPU0 and 1000 less for the GPU): a GPU burst asks, and
-       CPU0 work in the two windows without prefetch makes the trial favor
-       it although CPU0 limits there (vg3-a: kept on in 45 of 64 windows
-       with 139 us of wait per frame without it). */
-    const struct scene md_demo_f = {"MD demo f", 12570, 10690, 1000, 1400,
-        {0, 0, 0, 0, 4000}, 0, {0, 0, 0, 0, 0, 0, 2000, 2000}};
 
     for (unsigned lag = 2; lag <= 8; lag += 6)
     {
         steady(&md_title, 8192, 1, lag, 0.98, 1, 0.005);
         steady(&md_title, 8192, 2, lag, 0.98, 1, 0.005);
-        steady(&md_demo_a, 65536, 1, lag, 0, 0.06, 0.002);
-        steady(&md_demo_b, 65536, 1, lag, 0, 0.06, 0.002);
-        steady(&md_demo_c, 65536, 1, lag, 0, 0.06, 0.002);
-        steady(&md_demo_d, 65536, 1, lag, 0, 0.06, 0.002);
-        steady(&md_demo_e, 65536, 1, lag, 0, 0.06, 0.002);
-        steady(&t3, 8192, 1, lag, 0, 0, 0);
+        steady(&md_demo, 65536, 1, lag, 0.6, 1, 0.01);
+        steady(&t3, 65536, 1, lag, 0.2, 0.6, 0.005);
         steady(&gt2, 8192, 2, lag, 0, 0, 0);
         steady(&flip, 65536, 1, lag, 0.95, 1, 0.01);
-        steady(&md_demo_f, 65536, 1, lag, 0, 0.06, 0.004);
+        steady(&bursts, 65536, 1, lag, 0.15, 0.5, 0.02);
     }
 
-    /* MD demo after MD title (a state load keeps the state): off, and it
-       stays off */
-    struct run d = {.lag = 2};
-    run_frames(&d, &md_title, 1024, 1);
-    assert(d.on);
-    pcsx_gpu_limit_reset(&d.limit);
-    run_frames(&d, &md_demo_b, 1024, 1);
-    assert(!d.on);
-    unsigned on_frames = d.on_frames;
-    run_frames(&d, &md_demo_b, 16384, 1);
-    assert(d.on_frames - on_frames < 16384 / 25);
-
-    /* A trial that keeps the old state doubles the hold up to HOLD_MAX; a
-       change after a long stable time starts from the short hold. */
-    struct run f = {.lag = 2};
-    run_frames(&f, &md_demo_a, 65536, 1);
-    assert(f.limit.hold == HOLD_MAX);
-    struct run g = {.lag = 2};
-    run_frames(&g, &md_title, 4 * HOLD_MAX * WINDOW, 1);
-    pcsx_gpu_limit_reset(&g.limit);
-    run_frames(&g, &t3, 4 * HOLD_MAX * WINDOW, 1);
-    assert(!g.on && g.limit.hold == HOLD_MIN);
-
-    /* The trial order: asked, old, old, asked */
+    /* A change stays HOLD windows; a reset lets the first window decide. */
     struct pcsx_gpu_limit l = {0};
-    static const int order[TRIAL] = {1, 0, 0, 1};
     uint32_t w = 0xffffff00u, t = 0xfffff000u, frame = 100;
     assert(pcsx_gpu_limit_update(&l, l.on, frame, w, 0, t) < 0);
-    w += WINDOW * LIMIT_WAIT_US;
+    w += WINDOW * ON_WAIT_US;
     frame += WINDOW;
     t += WINDOW * 12000;
-    assert(pcsx_gpu_limit_update(&l, l.on, frame, w, 0, t) == 1 && l.trying);
-    for (int i = 0; i < TRIAL; i++)
+    assert(pcsx_gpu_limit_update(&l, l.on, frame, w, 0, t) == 1);
+    for (int i = 1; i < HOLD; i++)
     {
-        assert(l.on == order[i]);
-        /* 3 % faster with prefetch, and CPU0 waits without it: kept */
         frame += WINDOW;
-        w += l.on ? 0 : WINDOW * TRIAL_WAIT_US;
-        t += WINDOW * (l.on ? 11640 : 12000);
-        int on = pcsx_gpu_limit_update(&l, l.on, frame, w, 0, t);
-        assert(i < TRIAL - 1 ? on == order[i + 1] : on == 1 && !l.trying && l.trial == 1);
+        t += WINDOW * 12000;
+        assert(pcsx_gpu_limit_update(&l, l.on, frame, w, 0, t) == 1);
     }
-    /* 3 % faster with prefetch, but CPU0 did not wait without it: off */
-    struct pcsx_gpu_limit q = {0};
-    uint32_t qw = 0, qt = 0, qf = 0;
-    pcsx_gpu_limit_update(&q, q.on, qf, qw, 0, qt);
-    qf += WINDOW;
-    qw += WINDOW * LIMIT_WAIT_US;
-    qt += WINDOW * 12000;
-    assert(pcsx_gpu_limit_update(&q, q.on, qf, qw, 0, qt) == 1 && q.trying);
-    for (int i = 0; i < TRIAL; i++)
+    frame += WINDOW;
+    t += WINDOW * 12000;
+    assert(pcsx_gpu_limit_update(&l, l.on, frame, w, WINDOW * FREE_IDLE_US, t) == 0);
+    /* With prefetch it stays on while CPU0 waits KEEP_WAIT_US per frame, or
+       CPU1 idles less than FREE_IDLE_US. */
+    struct pcsx_gpu_limit k = {0};
+    pcsx_gpu_limit_update(&k, true, 0, 0, 0, 0);
+    for (uint32_t i = 1; i <= 8; i++)
+        assert(pcsx_gpu_limit_update(&k, true, i * WINDOW, i * WINDOW * KEEP_WAIT_US,
+                i * WINDOW * FREE_IDLE_US, i * WINDOW * 10000) == 1);
+    uint32_t idle = 8 * WINDOW * FREE_IDLE_US;
+    for (uint32_t i = 9; i <= 16; i++)
     {
-        qf += WINDOW;
-        qw += q.on ? 0 : WINDOW * (TRIAL_WAIT_US - 1);
-        qt += WINDOW * (q.on ? 11640 : 12000);
-        pcsx_gpu_limit_update(&q, q.on, qf, qw, 0, qt);
+        idle += WINDOW * FREE_IDLE_US - 1;
+        assert(pcsx_gpu_limit_update(&k, true, i * WINDOW, 8 * WINDOW * KEEP_WAIT_US, idle,
+                i * WINDOW * 10000) == 1);
     }
-    assert(!q.on && !q.trying && q.trial == 0);
-    /* Totals that wrap, a frame count that goes back or jumps, and a reset
-       during a trial: the next update starts in the caller's state */
+    idle += WINDOW * FREE_IDLE_US;
+    assert(pcsx_gpu_limit_update(&k, true, 17 * WINDOW, 8 * WINDOW * KEEP_WAIT_US, idle,
+            17 * WINDOW * 10000) == 0);
+    /* Without prefetch, just below ON_WAIT_US does not count. */
+    struct pcsx_gpu_limit b = {0};
+    pcsx_gpu_limit_update(&b, false, 0, 0, 0, 0);
+    for (uint32_t i = 1; i <= 8; i++)
+        assert(pcsx_gpu_limit_update(&b, false, i * WINDOW, i * (WINDOW * ON_WAIT_US - 1),
+                0, i * WINDOW * 10000) == 0);
+    /* Totals that wrap, a frame count that goes back or jumps, and a reset:
+       the next update starts in the caller's state */
     assert(pcsx_gpu_limit_update(&l, l.on, 50, w, 0, t) < 0 && l.frame == 50);
     assert(pcsx_gpu_limit_update(&l, l.on, 50 + WINDOW_MAX + 1, w, 0, t) < 0);
-    assert(l.frame == 50 + WINDOW_MAX + 1 && l.on);
+    assert(l.frame == 50 + WINDOW_MAX + 1 && !l.on);
     struct pcsx_gpu_limit m = {0};
     pcsx_gpu_limit_update(&m, false, 0, 0, 0, 0);
-    assert(pcsx_gpu_limit_update(&m, false, WINDOW, WINDOW * LIMIT_WAIT_US, 0,
+    assert(pcsx_gpu_limit_update(&m, false, WINDOW, WINDOW * ON_WAIT_US, 0,
             WINDOW * 10000) == 1);
     pcsx_gpu_limit_reset(&m);
-    assert(pcsx_gpu_limit_update(&m, true, 2 * WINDOW, 0, 0, 0) < 0 && m.on && !m.trying);
-    assert(m.frame == 2 * WINDOW);
-    /* A change the caller could not make ends the trial without a result;
-       the hold counts from there. */
+    assert(pcsx_gpu_limit_update(&m, true, 2 * WINDOW, 0, 0, 0) < 0 && m.on);
+    assert(m.frame == 2 * WINDOW && m.since == HOLD);
+    assert(pcsx_gpu_limit_update(&m, true, 3 * WINDOW, 0, WINDOW * FREE_IDLE_US,
+            WINDOW * 10000) == 0);
+    /* A change the caller could not make: the hold counts from there. */
     struct pcsx_gpu_limit n = {0};
     pcsx_gpu_limit_update(&n, false, 0, 0, 0, 0);
-    assert(pcsx_gpu_limit_update(&n, false, WINDOW, WINDOW * LIMIT_WAIT_US, 0,
+    assert(pcsx_gpu_limit_update(&n, false, WINDOW, WINDOW * ON_WAIT_US, 0,
             WINDOW * 10000) == 1);
-    assert(pcsx_gpu_limit_update(&n, false, 2 * WINDOW, 2 * WINDOW * LIMIT_WAIT_US, 0,
+    assert(pcsx_gpu_limit_update(&n, false, 2 * WINDOW, 2 * WINDOW * ON_WAIT_US, 0,
             2 * WINDOW * 10000) < 0);
-    assert(!n.on && !n.trying && n.changed == n.windows && n.frame == 2 * WINDOW);
-    /* Just below the limit does not count. */
-    struct pcsx_gpu_limit k = {0};
-    pcsx_gpu_limit_update(&k, false, 0, 0, 0, 0);
-    for (uint32_t i = 1; i <= 8; i++)
-        assert(pcsx_gpu_limit_update(&k, false, i * WINDOW, i * (WINDOW * LIMIT_WAIT_US - 1),
-                0, i * WINDOW * 10000) == 0);
+    assert(!n.on && n.since == 0 && n.frame == 2 * WINDOW);
+    for (uint32_t i = 3; i < 3 + HOLD - 1; i++)
+        assert(pcsx_gpu_limit_update(&n, false, i * WINDOW, i * WINDOW * ON_WAIT_US, 0,
+                i * WINDOW * 10000) == 0);
+    assert(pcsx_gpu_limit_update(&n, false, (2 + HOLD) * WINDOW,
+            (2 + HOLD) * WINDOW * ON_WAIT_US, 0, (2 + HOLD) * WINDOW * 10000) == 1);
     printf("PASS gpu limit\n");
     return 0;
 }

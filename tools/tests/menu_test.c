@@ -92,13 +92,14 @@ void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
     disturbs++;
 }
 
-/* The settings file: frameskip and frameskip_threshold */
-static char setting_frameskip[16], setting_threshold[16];
+/* The settings file: frameskip, frameskip_threshold and stalls */
+static char setting_frameskip[16], setting_threshold[16], setting_stalls[16];
 static unsigned setting_writes;
 bool p4_setting_get(const char *key, char *value, size_t size)
 {
     const char *text = !strcmp(key, "frameskip") ? setting_frameskip
-            : !strcmp(key, "frameskip_threshold") ? setting_threshold : "";
+            : !strcmp(key, "frameskip_threshold") ? setting_threshold
+            : !strcmp(key, "stalls") ? setting_stalls : "";
     if (!text[0] || strlen(text) >= size)
         return false;
     strcpy(value, text);
@@ -108,7 +109,8 @@ bool p4_setting_get(const char *key, char *value, size_t size)
 bool p4_setting_set(const char *key, const char *value)
 {
     char *text = !strcmp(key, "frameskip") ? setting_frameskip
-            : !strcmp(key, "frameskip_threshold") ? setting_threshold : NULL;
+            : !strcmp(key, "frameskip_threshold") ? setting_threshold
+            : !strcmp(key, "stalls") ? setting_stalls : NULL;
     assert(text && strlen(value) < sizeof(setting_frameskip));
     strcpy(text, value);
     setting_writes++;
@@ -484,7 +486,7 @@ static void test_settings(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(menu.page == PAGE_SETTINGS && menu.rows == 2 && item() == ITEM_FRAMESKIP);
+    assert(menu.page == PAGE_SETTINGS && menu.rows == 3 && item() == ITEM_FRAMESKIP);
     assert(text_at(MENU_TEXT_X, MENU_TITLE_Y + 16, "Settings", P4_UI_COLOR_DIM));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y, "< Off >", P4_UI_COLOR_TEXT));
     press(PCSX_SERIAL_DOWN);
@@ -527,11 +529,11 @@ static void test_frameskip(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(item() == ITEM_FRAMESKIP && menu.rows == 2);
+    assert(item() == ITEM_FRAMESKIP && menu.rows == 3);
     /* Right: Auto, which brings Threshold; Right again: 1 */
     press(PCSX_SERIAL_RIGHT);
     assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes != before);
-    assert(menu.rows == 3 && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
+    assert(menu.rows == 4 && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
     assert(text_at(MENU_WIDE_RIGHT - 8 * 7, MENU_LIST_Y, "< Auto >", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y + 16, "< 50% >", P4_UI_COLOR_TEXT));
     /* Threshold in 10% steps, 10% to 90%; each step is a change for the core. */
@@ -549,7 +551,7 @@ static void test_frameskip(void)
     press(PCSX_SERIAL_RIGHT);
     press(PCSX_SERIAL_UP);
     press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 2);
+    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 3);
     assert(text_at(MENU_WIDE_RIGHT - 5 * 7, MENU_LIST_Y, "< 1 >", P4_UI_COLOR_TEXT));
     /* Up to 9, then Off; Left from Off wraps to 9 */
     for (int i = 0; i < 8; i++)
@@ -615,6 +617,68 @@ static void test_frameskip(void)
     setting_writes = 0;
     p4_menu_upkeep();
     assert(!setting_writes);
+}
+
+static void test_stalls(void)
+{
+    /* On at first; nothing to save */
+    setting_writes = 0;
+    setting_stalls[0] = '\0';
+    p4_menu_init();
+    assert(pcsx_board_stalls());
+    p4_menu_upkeep();
+    assert(!setting_writes);
+
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    press(PCSX_SERIAL_UP);
+    assert(item() == ITEM_STALLS && menu.items[menu.rows - 1] == ITEM_STALLS);
+    int y = MENU_LIST_Y + (menu.rows - 1) * 16;
+    assert(text_at(MENU_TEXT_X, y, "CPU Stalls", P4_UI_COLOR_TEXT));
+    assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< On >", P4_UI_COLOR_TEXT));
+    /* Left and Right both toggle. */
+    press(PCSX_SERIAL_RIGHT);
+    assert(!pcsx_board_stalls());
+    assert(text_at(MENU_WIDE_RIGHT - 7 * 7, y, "< Off >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_LEFT);
+    assert(pcsx_board_stalls());
+    press(PCSX_SERIAL_LEFT);
+    assert(!pcsx_board_stalls());
+    p4_menu_status();
+    assert(!strcmp(last_log, "Menu open, page=Settings item=CPU Stalls slot=2"));
+    press(PCSX_SERIAL_B);
+    p4_menu_close();
+
+    /* Saved between frames outside measured ranges, once */
+    quiet = true;
+    p4_menu_upkeep();
+    assert(!setting_writes);
+    quiet = false;
+    p4_menu_upkeep();
+    assert(setting_writes == 1 && !strcmp(setting_stalls, "off"));
+    assert(!strcmp(last_log, "Setting stalls=off saved in 0 ms"));
+    p4_menu_upkeep();
+    assert(setting_writes == 1);
+
+    /* Read back at boot; anything but off means on. */
+    static const struct
+    {
+        const char *text;
+        bool on;
+    } boot[] = {{"off", false}, {"on", true}, {"", true}, {"Off", true}, {"offx", true}};
+    for (unsigned i = 0; i < sizeof(boot) / sizeof(boot[0]); i++)
+    {
+        snprintf(setting_stalls, sizeof(setting_stalls), "%s", boot[i].text);
+        p4_menu_init();
+        assert(pcsx_board_stalls() == boot[i].on);
+    }
+    /* What was read counts as saved. */
+    setting_writes = 0;
+    p4_menu_upkeep();
+    assert(!setting_writes);
+    setting_stalls[0] = '\0';
+    p4_menu_init();
 }
 
 static void test_game_list(void)
@@ -814,6 +878,7 @@ int main(void)
     test_slot_save_load_reset();
     test_settings();
     test_frameskip();
+    test_stalls();
     test_game_list();
     test_select_start();
     test_capture_and_memory();

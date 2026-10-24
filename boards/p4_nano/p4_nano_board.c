@@ -210,9 +210,10 @@ static void sd_power(bool on)
         configured = gpio_config(&gate) == ESP_OK;
 }
 
+/* At least ms: rounds up, plus one tick for the partial current tick. */
 static void sd_delay_ms(unsigned ms)
 {
-    vTaskDelay(pdMS_TO_TICKS(ms));
+    vTaskDelay((ms * configTICK_RATE_HZ + 999) / 1000 + 1);
 }
 
 /* Mounts the card and marks it ready. */
@@ -515,7 +516,7 @@ esp_err_t pcsx_board_init(void)
     unsigned scale = pcsx_panel_ui_scale(&panel);
     p4_ui_set_size(panel.width / scale, panel.height / scale);
     p4_menu_init();
-#if CONFIG_ESP_CONSOLE_UART
+#if CONFIG_ESP_CONSOLE_UART || CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     p4_nano_console_start();
 #endif
     return ESP_OK;
@@ -627,7 +628,7 @@ int pcsx_board_input(void)
 
 void pcsx_board_drain_output(void)
 {
-#if CONFIG_ESP_CONSOLE_UART
+#if CONFIG_ESP_CONSOLE_UART || CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     p4_nano_console_drain();
 #else
     fflush(stdout);

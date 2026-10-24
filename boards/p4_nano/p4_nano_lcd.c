@@ -12,6 +12,7 @@
 #include "p4_ui.h"
 #include "pcsx_board.h"
 #include "pcsx_profile.h"
+#include "pcsx_sleep.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -40,8 +41,8 @@
 #define LCD_PIN_SCLK GPIO_NUM_20
 #define LCD_PIN_MOSI GPIO_NUM_21
 #define LCD_PIN_CS GPIO_NUM_5
-#define LCD_PIN_DC GPIO_NUM_26
-#define LCD_PIN_RESET GPIO_NUM_25
+#define LCD_PIN_DC CONFIG_PCSX_LCD_PIN_DC
+#define LCD_PIN_RESET CONFIG_PCSX_LCD_PIN_RESET
 #define LCD_PIN_BL GPIO_NUM_32
 #define LCD_WIDTH 320
 #define LCD_HEIGHT 240
@@ -65,6 +66,8 @@
 #endif
 /* PPA scale factors have 1/16 steps. */
 #define SCALE_ONE 16
+/* ST7789 reset release to Sleep Out, when reset while awake. */
+#define LCD_RESET_WAIT_US 120000
 
 /* CPU1 sends frames; CPU0 runs the emulator. */
 #if CONFIG_FREERTOS_UNICORE
@@ -112,10 +115,15 @@ static uint16_t *bars;
 static bool bars_dirty = true;
 #endif
 #if CONFIG_PCSX_P4_OSD_BLEND
-/* The bars blended over the top and bottom rows of the last frame sent
-   (or of its failed successor), written only by the PPA. Clean bars are
-   on the panel over that frame; a failed blend or send leaves them dirty. */
-static uint16_t *shown_bars;
+/* The last frame went out without its bars after a failed blend: the
+   panel shows older bar rows. */
+static bool bars_missing;
+/* Bar text versions: of bars (from 1), and blended into the parts of each
+   buffer's bar rows outside the game (0: black, BORDER_UNKNOWN: unknown).
+   Blending the same text again leaves those parts as they are. */
+#define BORDER_UNKNOWN UINT32_MAX
+static uint32_t bars_version = 1;
+static uint32_t border_version[LCD_BUFFERS];
 static ppa_client_handle_t blend;
 /* Given once per finished blend. */
 static SemaphoreHandle_t blended;
@@ -248,7 +256,7 @@ static esp_err_t draw(const uint16_t *frame)
     return draw_rows(frame, 0, LCD_HEIGHT);
 }
 
-#if CONFIG_PCSX_P4_OSD
+#if CONFIG_PCSX_P4_OSD && !CONFIG_PCSX_P4_OSD_BLEND
 /* Sends both bars; they are clean only when both reached the panel. */
 static esp_err_t send_bars(const uint16_t *pixels)
 {
@@ -274,12 +282,46 @@ static bool blend_done(ppa_client_handle_t client, ppa_event_data_t *event, void
     return next || woken == pdTRUE;
 }
 
-/* Keeps text opaque and blends the game at alpha 128 into shown_bars.
+/* Blends the bars over the top and bottom rows of buffer index in place:
+   text stays opaque, the game shows at alpha 128. The parts of those rows
+   outside the game, which the scale does not write, are cleared first
+   when they hold other text.
    Returns the number started; each callback gives blended. */
-static int start_blends(const uint16_t *frame)
+static int start_blends(int index)
 {
+    uint16_t *frame = buffers[index];
+    const struct geometry *geometry = &drawn[index];
+    int x0 = geometry->out_x, x1 = x0 + geometry->in_w * geometry->scale_x / SCALE_ONE;
+    int y0 = geometry->out_y, y1 = y0 + geometry->in_h * geometry->scale_y / SCALE_ONE;
     int started = 0;
 
+    for (int bar = 0; bar < 2; bar++)
+    {
+        int top = bar ? OSD_BOTTOM : 0;
+        uint16_t *rows = frame + top * LCD_WIDTH;
+
+        if (y0 <= top && y1 >= top + P4_OSD_ROWS && x0 == 0 && x1 == LCD_WIDTH)
+            continue;
+        /* Black, or the same text: no older text shows through. */
+        if (border_version[index] == 0 || border_version[index] == bars_version)
+            continue;
+        /* The CPU writes whole cache lines: drop old copies first. */
+        esp_cache_msync(rows, BAR_BYTES, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+        for (int y = top; y < top + P4_OSD_ROWS; y++)
+        {
+            uint16_t *row = frame + y * LCD_WIDTH;
+
+            if (y < y0 || y >= y1)
+                memset(row, 0, LCD_WIDTH * 2);
+            else
+            {
+                memset(row, 0, x0 * 2);
+                memset(row + x1, 0, (LCD_WIDTH - x1) * 2);
+            }
+        }
+        esp_cache_msync(rows, BAR_BYTES,
+                ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+    }
     for (int bar = 0; bar < 2; bar++)
     {
         const ppa_blend_oper_config_t config = {
@@ -301,12 +343,13 @@ static int start_blends(const uint16_t *frame)
                 .block_offset_y = bar ? OSD_BOTTOM : 0,
                 .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
             },
+            /* In place: the driver syncs the same window for both. */
             .out = {
-                .buffer = shown_bars,
-                .buffer_size = 2 * BAR_BYTES,
+                .buffer = frame,
+                .buffer_size = LCD_BYTES,
                 .pic_w = LCD_WIDTH,
-                .pic_h = 2 * P4_OSD_ROWS,
-                .block_offset_y = bar * P4_OSD_ROWS,
+                .pic_h = LCD_HEIGHT,
+                .block_offset_y = bar ? OSD_BOTTOM : 0,
                 .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
             },
             .bg_alpha_update_mode = PPA_ALPHA_FIX_VALUE,
@@ -347,8 +390,9 @@ static void join_blends(int n)
 
 /* Sends the newest ready buffer; the emulator never waits for the SPI.
    With the overlay, a frame sends only the rows between the bars, and the
-   bars go out only after they change or failed to send. Blended bars go
-   out with every frame. */
+   bars go out only after they change or failed to send. Blended bars are
+   part of every frame, sent in one transfer; new text waits for the next
+   frame. */
 static void lcd_task(void *arg)
 {
     for (;;)
@@ -359,6 +403,9 @@ static void lcd_task(void *arg)
         {
             p4_osd_draw(bars, bars + BAR_BYTES / 2);
             bars_dirty = true;
+#if CONFIG_PCSX_P4_OSD_BLEND
+            bars_version++;
+#endif
         }
 #endif
         bool busy = false;
@@ -380,13 +427,8 @@ static void lcd_task(void *arg)
             capture = capture_request;
             capture_request = NULL;
         }
-        /* Without a new frame, a capture reads the last one sent; with
-           blending, new text also needs it under the bars. */
-#if CONFIG_PCSX_P4_OSD_BLEND
-        bool hold = capture || bars_dirty;
-#else
+        /* Without a new frame, a capture reads the last one sent. */
         bool hold = capture != NULL;
-#endif
         if (hold && index < 0 && last_sent >= 0 && state[last_sent] == BUFFER_FREE)
         {
             shown = last_sent;
@@ -395,15 +437,20 @@ static void lcd_task(void *arg)
         portEXIT_CRITICAL(&lock);
 
         esp_err_t result = ESP_OK;
-#if CONFIG_PCSX_P4_OSD_BLEND
-        /* The frame under the bars: a new one, or the last one for new text. */
-        int under = index >= 0 ? index : bars_dirty ? shown : -1, blends = 0;
-        if (under >= 0)
-            blends = start_blends(buffers[under]);
-#endif
         if (index >= 0)
         {
-#if CONFIG_PCSX_P4_OSD
+#if CONFIG_PCSX_P4_OSD_BLEND
+            int blends = start_blends(index);
+
+            join_blends(blends);
+            border_version[index] = blends == 2 ? bars_version : BORDER_UNKNOWN;
+            /* After a failed blend, the bars go with the next frame. */
+            bars_missing = blends < 2;
+            if (bars_missing)
+                result = draw_rows(buffers[index], P4_OSD_ROWS, OSD_BOTTOM);
+            else
+                result = draw(buffers[index]);
+#elif CONFIG_PCSX_P4_OSD
             result = draw_rows(buffers[index], P4_OSD_ROWS, OSD_BOTTOM);
 #else
             result = draw(buffers[index]);
@@ -418,15 +465,7 @@ static void lcd_task(void *arg)
             else
                 ESP_LOGE(TAG, "Frame send failed: %s", esp_err_to_name(result));
         }
-#if CONFIG_PCSX_P4_OSD_BLEND
-        if (under >= 0)
-        {
-            join_blends(blends);
-            /* After a failure they go again over the last frame. */
-            if (blends < 2 || send_bars(shown_bars) != ESP_OK)
-                bars_dirty = true;
-        }
-#elif CONFIG_PCSX_P4_OSD
+#if CONFIG_PCSX_P4_OSD && !CONFIG_PCSX_P4_OSD_BLEND
         if (bars_dirty)
             send_bars(bars);
 #endif
@@ -436,28 +475,23 @@ static void lcd_task(void *arg)
             int from = index >= 0 ? index : shown;
             esp_err_t taken = from < 0 ? ESP_ERR_INVALID_STATE : index >= 0 ? result : ESP_OK;
 #if CONFIG_PCSX_P4_OSD_BLEND
-            const uint16_t *overlay = shown_bars;
+            if (taken == ESP_OK && bars_missing)
+                taken = ESP_ERR_INVALID_STATE;
 #elif CONFIG_PCSX_P4_OSD
-            const uint16_t *overlay = bars;
-#endif
-#if CONFIG_PCSX_P4_OSD
             if (taken == ESP_OK && bars_dirty)
                 taken = ESP_ERR_INVALID_STATE;
 #endif
-            /* The PPA wrote these pictures; the CPU draws the plain bars. */
+            /* The PPA wrote this picture (with blended bars); the CPU draws
+               the plain bars. */
             if (taken == ESP_OK)
                 taken = p4_nano_cache_settle(buffers[from], LCD_BYTES);
-#if CONFIG_PCSX_P4_OSD_BLEND
-            if (taken == ESP_OK)
-                taken = p4_nano_cache_settle(shown_bars, 2 * BAR_BYTES);
-#endif
             if (taken == ESP_OK)
             {
                 memcpy(capture->pixels, buffers[from], LCD_BYTES);
-#if CONFIG_PCSX_P4_OSD
-                memcpy(capture->pixels, overlay, BAR_BYTES);
+#if CONFIG_PCSX_P4_OSD && !CONFIG_PCSX_P4_OSD_BLEND
+                memcpy(capture->pixels, bars, BAR_BYTES);
                 memcpy(capture->pixels + OSD_BOTTOM * LCD_WIDTH * 2,
-                        overlay + BAR_BYTES / 2, BAR_BYTES);
+                        bars + BAR_BYTES / 2, BAR_BYTES);
 #endif
             }
             capture->result = taken;
@@ -639,6 +673,9 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
         memset(buffer, 0, LCD_BYTES);
         result = esp_cache_msync(buffer, LCD_BYTES, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
         drawn[index] = geometry;
+#if CONFIG_PCSX_P4_OSD_BLEND
+        border_version[index] = 0;
+#endif
         if (frontend)
             pcsx_profile_record(PCSX_PROFILE_COPY, esp_timer_get_time() - start);
     }
@@ -1002,17 +1039,9 @@ esp_err_t p4_nano_lcd_init(void)
         return ESP_ERR_NO_MEM;
 #endif
 #if CONFIG_PCSX_P4_OSD_BLEND
-    shown_bars = heap_caps_aligned_calloc(LCD_ALIGN, 2, BAR_BYTES,
-            MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-    if (!shown_bars)
-    {
-        ESP_LOGW(TAG, "Blended bars in PSRAM: no internal DMA memory");
-        shown_bars = heap_caps_aligned_calloc(LCD_ALIGN, 2, BAR_BYTES,
-                MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-    }
     blended = xSemaphoreCreateCounting(2, 0);
     blend_ready = xSemaphoreCreateBinary();
-    if (!shown_bars || !blended || !blend_ready)
+    if (!blended || !blend_ready)
         return ESP_ERR_NO_MEM;
 #endif
     for (int i = 0; i < LCD_BUFFERS; i++)
@@ -1056,6 +1085,11 @@ esp_err_t p4_nano_lcd_init(void)
         result = esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel);
     if (result == ESP_OK)
         result = esp_lcd_panel_reset(panel);
+    /* ST7789: Sleep Out (the first command of init) at least 120 ms after
+       the reset is released when the panel was awake, as after a P4 reset;
+       the driver's own wait is 10 ms in ticks. */
+    if (result == ESP_OK)
+        pcsx_sleep_us(LCD_RESET_WAIT_US);
     if (result == ESP_OK)
         result = esp_lcd_panel_init(panel);
     if (result == ESP_OK)

@@ -12,8 +12,20 @@ config PCSX_LCD_SPI_MHZ
     range 10 80
     default 80
     help
-        320x240 ST7789 panel on SPI2: SCLK=20, MOSI=21, CS=5, DC=26,
-        RST=25, BL=32.
+        320x240 ST7789 panel on SPI2: SCLK=20, MOSI=21, CS=5, BL=32; DC
+        and RST below.
+
+config PCSX_LCD_PIN_DC
+    int "LCD D/C pin"
+    range 0 54
+    default 26
+
+config PCSX_LCD_PIN_RESET
+    int "LCD reset pin (-1 for none)"
+    range -1 54
+    default 25
+    help
+        With none, the panel driver resets the panel by command.
 
 config PCSX_LCD_BGR
     bool "Use BGR color order"
@@ -79,11 +91,9 @@ config PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
     default y
     help
         The GPU thread adds VRAM to the autoload areas while the emulator
-        waits for it, and takes it out when CPU1 has idle time again. Each
-        change is tried window by window against the old state; VRAM stays
-        in only with shorter frames and with CPU0 waiting for the GPU
-        without it. VRAM fills by the PPA pause autoload while VRAM is
-        covered.
+        waits for it, and takes it out when the emulator does not wait and
+        CPU1 has idle time again (see the README). VRAM fills by the PPA
+        pause autoload while VRAM is covered.
 
 config PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY
     bool "Load next lines on misses only"
@@ -150,11 +160,19 @@ config PCSX_P4_AUDIO
         Turns on frame pacing by default. Measurement configurations turn it
         off.
 
+config PCSX_P4_AUDIO_CODEC_OPTIONAL
+    bool "Keep the I2S output without a codec"
+    depends on PCSX_P4_AUDIO
+    default n
+    help
+        When no codec answers on I2C, the player and the I2S output stay
+        enabled without a DAC; mute and volume changes are skipped.
+
 config PCSX_P4_AUDIO_VOLUME_DB
     int "Speaker volume at first boot (dB)"
     depends on PCSX_P4_AUDIO
     range -60 0
-    default -6
+    default -18
     help
         The DAC volume until a volume is saved in /sdcard/settings.txt.
         The core mix is 6 dB lower to avoid clipping.

@@ -21,7 +21,7 @@ static uint16_t buffers[2][640 * 512];
 static uint16_t vram[1024 * 512 + 1024];
 static struct { int index; unsigned width, height; size_t pitch; uint32_t frame; } submitted;
 static uint32_t convert_age;
-static uint32_t wait_us, vram_windows, vram_on, vram_changes, vram_trials, vram_kept;
+static uint32_t wait_us, vram_windows, vram_on, vram_changes, off_waits, off_wait_total;
 static uint32_t prefetch_calls;
 int64_t mock_time;
 static bool prefetch_ok = true, prefetch_on;
@@ -31,7 +31,7 @@ bool pcsx_board_frame_output(void) { return true; }
 uint32_t pcsx_threads_wait_us(void) { return wait_us; }
 
 /* Rule pins of pcsx_control.c */
-static int pins[2] = {-1, -1};
+static int pins[PCSX_RULES] = {-1};
 int pcsx_control_rule_pin(enum pcsx_control_rule rule) { return pins[rule]; }
 
 /* Other hardware for 15-bit rows: the C convert, or a refusal that leaves
@@ -98,15 +98,15 @@ void pcsx_profile_output(enum pcsx_profile_output event, uint32_t value)
     }
     if (event == PCSX_PROFILE_OUT_VRAM_CHANGE)
         vram_changes++;
+    if (event == PCSX_PROFILE_OUT_VRAM_OFF_WAIT)
+    {
+        off_waits++;
+        off_wait_total += value;
+    }
     if (event == PCSX_PROFILE_OUT_CONVERT_HW)
     {
         hw_outputs++;
         hw_frames += value;
-    }
-    if (event == PCSX_PROFILE_OUT_VRAM_TRIAL)
-    {
-        vram_trials++;
-        vram_kept += value;
     }
 }
 void pcsx_profile_output_clock(uint32_t frame) { output_clock = frame; }
@@ -180,14 +180,6 @@ static void run_frames(int frames, uint32_t wait, uint32_t idle)
         mock_time += 10000;
         flip_frame(0, vram, 64, 0, 8, 4, 304, 224, 320, 240);
     }
-}
-
-/* Windows until the next trial has started, at most 64 */
-static void run_until_trial(uint32_t wait, uint32_t idle)
-{
-    for (int i = 0; i < 64 && !gpu_limit.trying; i++)
-        run_frames(WINDOW, wait, idle);
-    assert(gpu_limit.trying);
 }
 
 int main(void)
@@ -322,66 +314,62 @@ int main(void)
     flip_frame(0, vram, 64, 0, 8, 4, 304, 224, 320, 240);
     assert(buffers[0][0] == 0);
 
-    /* A window of frames with CPU0 waits asks for VRAM prefetch; the trial
-       runs on, off, off, on window by window, and the state with the
-       shorter frames stays (here all frames take 10 ms: off). */
+    /* A window of frames with CPU0 waits turns VRAM prefetch on. It stays
+       on while CPU0 waits, and goes off once CPU0 does not wait and CPU1
+       idles. */
     assert(!prefetch_calls && !vram_on);
     pcsx_vout_reset();
-    run_frames(5 * WINDOW + 1, 2000, 0);
-    assert(prefetch_calls == 4 && !prefetch_on && vram_changes == 4);
-    assert(vram_windows == 5 && vram_on == 2 && vram_trials == 1 && vram_kept == 0);
-
-    /* A refused change ends the trial: the next window starts in the state
-       VRAM has, and no window counts for a state it did not have. */
-    run_until_trial(2000, 0);
-    assert(gpu_limit.on && prefetch_on);
-    prefetch_ok = false;
-    run_frames(WINDOW, 2000, 0);
-    assert(prefetch_on && !gpu_limit.on && gpu_limit.trying);
-    run_frames(WINDOW, 2000, 0);
-    assert(gpu_limit.on && prefetch_on && !gpu_limit.trying);
-    assert(!gpu_limit.sum_off && !gpu_limit.wait_off);
-    prefetch_ok = true;
-
-    /* A reset from the frontend task during a trial: the GPU thread starts
-       the next window in the state VRAM has. Here CPU1 idles, so the trial
-       asks for prefetch off. */
-    run_until_trial(0, 3000);
-    assert(!gpu_limit.on && !prefetch_on);
-    pcsx_vout_reset();
-    run_frames(1, 0, 3000);
-    assert(gpu_limit.on == prefetch_on && !gpu_limit.trying);
-
-    /* A refused change at the end of a trial: no trial result counts, and
-       the next window starts in the state VRAM has. Equal frames end the
-       trial off; going off from its last window is refused. */
-    run_until_trial(2000, 0);
-    assert(gpu_limit.on && prefetch_on);
-    uint32_t trials = vram_trials;
+    run_frames(WINDOW + 1, 2000, 0);
+    assert(prefetch_calls == 1 && prefetch_on && vram_changes == 1);
+    /* the window that turned it on ran with it off */
+    assert(vram_windows == 1 && vram_on == 0);
+    assert(off_waits == 1 && off_wait_total == 2000);
+    run_frames(8 * WINDOW, 500, 0);
+    assert(prefetch_on && vram_changes == 1);
+    assert(vram_windows == 9 && vram_on == 8 && off_waits == 1);
+    run_frames(4 * WINDOW, 0, 1000);
+    assert(prefetch_on && vram_changes == 1);
+    run_frames(WINDOW, 0, 3000);
+    assert(!prefetch_on && vram_changes == 2);
+    /* A change stays 4 windows although CPU0 waits. */
     run_frames(3 * WINDOW, 2000, 0);
-    assert(gpu_limit.trying && gpu_limit.on && prefetch_on);
-    prefetch_ok = false;
+    assert(!prefetch_on);
     run_frames(WINDOW, 2000, 0);
-    assert(!gpu_limit.trying && !gpu_limit.on && prefetch_on && vram_trials == trials);
-    run_frames(WINDOW, 2000, 0);
-    assert(gpu_limit.on && prefetch_on && vram_trials == trials);
-    prefetch_ok = true;
+    assert(prefetch_on && vram_changes == 3);
 
-    /* Pinned VRAM prefetch: no trials, the state as pinned; auto gives the
-       decision back */
+    /* A refused change: the next window starts in the state VRAM has, and
+       the hold counts from there. */
+    prefetch_ok = false;
+    uint32_t windows = vram_windows, on = vram_on, offs = off_waits;
+    run_frames(4 * WINDOW + 1, 0, 3000);
+    assert(prefetch_on && gpu_limit.on && gpu_limit.since == 0 && vram_changes == 3);
+    /* windows of a refused change ran with it on */
+    assert(vram_windows - windows == vram_on - on && off_waits == offs);
+    prefetch_ok = true;
+    run_frames(3 * WINDOW, 0, 3000);
+    assert(prefetch_on);
+    run_frames(WINDOW, 0, 3000);
+    assert(!prefetch_on && vram_changes == 4);
+
+    /* A reset from the frontend task (a state load): the first window may
+       decide at once. */
     pcsx_vout_reset();
-    pins[PCSX_RULE_PREFETCH] = 1;
-    uint32_t pin_calls, changes = vram_changes;
-    run_frames(20 * WINDOW, 0, 3000);
-    assert(prefetch_on && !gpu_limit.trying && vram_changes - changes <= 1);
-    pin_calls = prefetch_calls;
+    run_frames(WINDOW + 1, 2000, 0);
+    assert(prefetch_on && vram_changes == 5);
+
+    /* Pinned VRAM prefetch: the state as pinned; auto gives the decision
+       back */
+    pcsx_vout_reset();
     pins[PCSX_RULE_PREFETCH] = 0;
+    uint32_t pin_calls = prefetch_calls, changes = vram_changes;
     run_frames(20 * WINDOW, 2000, 0);
-    assert(!prefetch_on && !gpu_limit.trying && prefetch_calls == pin_calls + 1);
+    assert(!prefetch_on && prefetch_calls == pin_calls + 1 && vram_changes == changes);
+    pins[PCSX_RULE_PREFETCH] = 1;
+    run_frames(20 * WINDOW, 0, 3000);
+    assert(prefetch_on && prefetch_calls == pin_calls + 2);
     pins[PCSX_RULE_PREFETCH] = -1;
-    for (int i = 0; i < 256 && !gpu_limit.trying; i++)
-        run_frames(WINDOW, 2000, 0);
-    assert(gpu_limit.trying);
+    run_frames(WINDOW + 1, 0, 3000);
+    assert(!prefetch_on);
 
     puts("vout OK");
     return 0;

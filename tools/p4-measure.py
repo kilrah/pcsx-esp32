@@ -4,9 +4,14 @@
 """Measure several saved scenes on the P4 Nano with one boot per game.
 
 Scenes come from a JSON list (name, game folder in /sdcard/roms, slot, warmup,
-frames, optional expect or expect_crc: the stop-picture game CRC) or from the
-state catalog
-with --catalog and --pick GAME:SLOT. For each scene the tool stops the game,
+frames, optional expect or expect_crc: the stop-picture game CRC, optional
+stop_at: the frame since boot to stop at) or from the state catalog
+with --catalog and --pick GAME:SLOT. For each scene the tool stops the game
+(with stop_at or --stop-at, once it reaches that frame: a lower bound, so the
+frames before the load are nearly the same in every leg; the actual stop is
+reported as load_frame; a stopped game is resumed first, and a game already
+past it fails before any resume, stop or load; scenes of one boot need
+increasing stop_at values),
 loads the slot, sends "measure WARMUP FRAMES", waits for the stop at the range
 end and reads the picture CRCs with "screencrc". Nothing else is sent while a
 range runs. A scene fails (exit status 2) when its report does not match the
@@ -54,11 +59,14 @@ def parse_scenes(data):
             expect = scene.get("expect", scene.get("expect_crc"))
             if expect:
                 item["expect"] = str(expect).lower()
+            if "stop_at" in scene:
+                item["stop_at"] = int(scene["stop_at"])
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"scene {i}: {error!r}") from None
         if not 0 <= item["slot"] <= 9 or item["warmup"] < 0 or item["frames"] <= 0 \
                 or "/" in item["game"] or not item["game"] \
-                or not re.fullmatch(r"[0-9a-f]{8}", item.get("expect", "00000000")):
+                or not re.fullmatch(r"[0-9a-f]{8}", item.get("expect", "00000000")) \
+                or item.get("stop_at", 0) < 0:
             raise ValueError(f"scene {i}: invalid slot, frames, game or expect")
         scenes.append(item)
     return scenes
@@ -265,8 +273,24 @@ class Board:
             self.boot(timeout)
         return saved
 
-    def stop(self, timeout):
-        """Stops the game; returns its frame count."""
+    def stop(self, timeout, at=None):
+        """Stops the game; returns its frame count. With at, the game first runs
+        to that frame count (a stopped game is resumed); the stop lands a few
+        frames later."""
+        if at is not None:
+            running, frames = self.state()
+            # Checked before any resume, stop or load.
+            if frames > at:
+                raise RuntimeError(f"Frame {frames} is past stop_at {at}")
+            if not running and frames < at:
+                self.command("resume", "Game resumed at frame", 10)
+            end = self.clock() + timeout + (at - frames) / 20
+            while frames < at:
+                if self.clock() >= end:
+                    raise TimeoutError(f"Frame {at} not reached")
+                # About 50 frames per second; poll more often near the frame.
+                self.sleep(min(1.0, (at - frames) / 100))
+                frames = self.frames()
         self.send("stop")
         end = self.clock() + timeout
         while self.clock() < end:
@@ -275,9 +299,18 @@ class Board:
                 return int(re.search(r"frames=(\d+)", line)[1])
         raise TimeoutError("The game did not stop")
 
+    def state(self):
+        """True while running, and the frame count."""
+        line = self.command("status", "Game state: ", 10)[-1]
+        return "Game state: running" in line, int(re.search(r"frames=(\d+)", line)[1])
+
+    def frames(self):
+        return self.state()[1]
+
     def measure(self, scene, timeout):
         # A load keeps the frame count; the warm-up starts with the next frame.
-        start = self.stop(30) + scene["warmup"]
+        stopped = self.stop(30, scene.get("stop_at"))
+        start = stopped + scene["warmup"]
         end = start + scene["frames"]
         load = self.command(f"load {scene['slot']}", "pcsx_state: State loaded: ", 60,
                             (f"State load slot {scene['slot']} failed", "State request busy"))
@@ -287,6 +320,7 @@ class Board:
         report["load"] = load[-1].split("State loaded: ", 1)[1]
         report["load_line"] = load[-1][load[-1].index("pcsx_state: "):]
         report["stop_frame"] = int(re.search(r"Game stopped at frame (\d+)", lines[-1])[1])
+        report["load_frame"] = stopped
         if report["stop_frame"] != end:
             report["errors"].append(f"stopped at frame {report['stop_frame']}, not {end}")
         report["warnings"] = [l for l in lines if re.match(r"[EW] \(\d+\) ", l)
@@ -388,6 +422,9 @@ def main():
     parser.add_argument("--pictures", type=Path, help="folder for stop pictures (PNG)")
     parser.add_argument("--game-timeout", type=float, default=120,
                         help="seconds from a game change to Game loaded")
+    parser.add_argument("--stop-at", type=int, metavar="FRAME",
+                        help="stop each scene's game once it reaches this frame since boot (scene "
+                        "stop_at wins); later scenes of the same boot need their own larger stop_at")
     parser.add_argument("--reset", action="store_true",
                         help="reset the board first and keep its boot lines")
     p4_serial.add_arguments(parser)
@@ -402,6 +439,11 @@ def main():
             scenes += parse_scenes([pick(entries, spec) for spec in args.pick])
         if not scenes:
             raise ValueError("No scenes: give a JSON file or --pick")
+        if args.stop_at is not None:
+            if args.stop_at < 0:
+                raise ValueError("--stop-at must not be negative")
+            for scene in scenes:
+                scene.setdefault("stop_at", args.stop_at)
         baud = p4_serial.baud(args)
         timeline = p4_shots.folder(args)
         if timeline and not args.pictures:

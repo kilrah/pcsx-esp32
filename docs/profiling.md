@@ -208,7 +208,8 @@ python3 tools/pc-profile.py board.log build-p4/pcsx_esp32.map
     not frame times.
 - The P4 Nano console uses UART0 and a 4 KiB TX buffer. Messages shorter than
   512 bytes use one driver call; the writer sleeps until the message fits.
-  Longer messages and configurations with a secondary console use VFS.
+  Longer messages, USB Serial/JTAG and configurations with a secondary
+  console use VFS.
 - `STAT` shows `report=` as the mean and maximum microseconds per report.
 - The frontend yields one tick at the first frame end after 1 s, so the
   idle tasks run for the task watchdog. `wait` is that time; other frames record 0.

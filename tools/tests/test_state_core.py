@@ -112,6 +112,7 @@ class StateCoreTest(unittest.TestCase):
                 "-Wno-unused-variable", "-ftrivial-auto-var-init=pattern",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
                 "-DHAVE_LIBRETRO", "-I" + str(root), "-I" + str(REPO / "main"),
+                "-I" + str(REPO / "components/pcsx_platform/include"),
                 "-I" + str(CORE / "libpcsxcore"), "-I" + str(CORE / "include"),
                 "-I" + str(CORE / "frontend"), "-I" + str(CORE / "deps/libretro-common/include"),
                 str(REPO / "tools/tests/state_stream_core_test.c"), "-o", str(binary),

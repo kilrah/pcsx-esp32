@@ -30,7 +30,7 @@ HEADERS = {
         "static inline void heap_caps_free(void *p) { free(p); }\n",
     "esp_log.h": "#include <stdio.h>\n"
         "#define ESP_LOGI(tag, ...) (printf(__VA_ARGS__), putchar('\\n'))\n"
-        "#define ESP_LOGW ESP_LOGI\n",
+        "#define ESP_LOGW ESP_LOGI\n#define ESP_LOGE ESP_LOGI\n",
     "driver/bitscrambler.h": "#include \"esp_err.h\"\ntypedef int *bitscrambler_handle_t;\n"
         "enum { BITSCRAMBLER_DIR_TX, BITSCRAMBLER_DIR_RX };\n"
         "typedef struct { int dir, attach_to; } bitscrambler_config_t;\n"

@@ -1,0 +1,10 @@
+# WT9234-TINY on the P4 Nano board code. Build with
+# -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.p4_nano.defaults;sdkconfig.wt9234.defaults".
+# Console on USB Serial/JTAG: the board has no UART bridge.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# CONFIG_ESP_CONSOLE_UART_CUSTOM is not set
+# GPIO 26 is a USB OTG pin and GPIO 25 a USB Serial/JTAG pin.
+CONFIG_PCSX_LCD_PIN_DC=23
+CONFIG_PCSX_LCD_PIN_RESET=-1
+# No codec on I2C 7/8; keep the audio player and I2S output enabled.
+CONFIG_PCSX_P4_AUDIO_CODEC_OPTIONAL=y

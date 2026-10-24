@@ -125,6 +125,7 @@ void heap_caps_free(void *p)
 }
 
 void vTaskDelay(unsigned ticks) { (void)ticks; }
+void pcsx_sleep_us(uint32_t us) { (void)us; }
 void mock_log(const char *format, ...) { (void)format; }
 /* The board restarts: the test goes on after the load. */
 static jmp_buf restarted;

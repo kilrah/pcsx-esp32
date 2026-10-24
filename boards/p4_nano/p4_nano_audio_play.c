@@ -31,6 +31,24 @@
 #define WSOLA_NEED (AUDIO_BLOCK + SEEK + 1)
 #define COARSE AUDIO_WSOLA_COARSE
 
+bool audio_slots_add(struct audio_slots *slots, const int16_t *mono)
+{
+    int16_t *to = slots->frames + 2 * slots->count;
+
+    for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+        to[2 * i] = to[2 * i + 1] = mono[i];
+    slots->count += AUDIO_BLOCK;
+    return slots->count >= AUDIO_I2S_FRAMES;
+}
+
+bool audio_slots_take(struct audio_slots *slots)
+{
+    slots->count -= AUDIO_I2S_FRAMES;
+    memmove(slots->frames, slots->frames + 2 * AUDIO_I2S_FRAMES,
+            slots->count * 2 * sizeof(*slots->frames));
+    return slots->count >= AUDIO_I2S_FRAMES;
+}
+
 void audio_queue_init(struct audio_queue *queue, int16_t *samples)
 {
     queue->samples = samples;

@@ -8,7 +8,8 @@
    (M2C on whole cache lines, no UNALIGNED with M2C) and records the order:
    VRAM written back, output rows written back and dropped, the run, the
    output lines dropped again. Link lists keep their rows until mounted
-   again; each channel runs the list whose head it was given. */
+   again and take as many 4095-byte items as they were made with; each
+   channel runs the list whose head it was given. */
 
 #include <assert.h>
 #include <stdio.h>
@@ -19,15 +20,15 @@
 #define LINE 64
 
 static gdma_rx_event_callbacks_t rx_callbacks;
-/* Mock link lists: rows as mounted */
+/* Mock link lists: rows as mounted and item capacity */
 static struct mock_list
 {
     gdma_buffer_mount_config_t rows[ROWS];
-    size_t n;
+    size_t n, items;
 } lists[2 * LISTS];
 static unsigned lists_made, mounts;
-/* The list each channel runs (TX, RX), or NULL */
-static struct mock_list *started[2];
+/* The list each channel runs (TX, RX), or NULL; the lists of the last run */
+static struct mock_list *started[2], *ran[2];
 static int sem;
 static char order[64];
 static unsigned order_n, msync_rejects;
@@ -88,6 +89,8 @@ esp_err_t bitscrambler_start(bitscrambler_handle_t h)
     const struct mock_list *t = started[0], *r = started[1];
 
     assert(t && r && t->n && r->n);
+    ran[0] = started[0];
+    ran[1] = started[1];
     note('d');
     if (dma_hangs)
         return ESP_OK;
@@ -124,8 +127,10 @@ esp_err_t gdma_new_axi_channel(const gdma_channel_alloc_config_t *config,
 esp_err_t gdma_connect(gdma_channel_handle_t chan, int trigger) { return ESP_OK; }
 esp_err_t gdma_disconnect(gdma_channel_handle_t chan) { return ESP_OK; }
 esp_err_t gdma_del_channel(gdma_channel_handle_t chan) { return ESP_OK; }
+/* TX items are not written back; RX items are. */
 esp_err_t gdma_apply_strategy(gdma_channel_handle_t chan, const gdma_strategy_config_t *config)
 {
+    assert(config->auto_update_desc == (chan == &handles[5]) && !config->owner_check);
     return ESP_OK;
 }
 
@@ -159,7 +164,8 @@ esp_err_t gdma_new_link_list(const gdma_link_list_config_t *config,
         gdma_link_list_handle_t *list)
 {
     assert(config->num_items == ROWS && config->flags.items_in_ext_mem);
-    assert(lists_made < 2 * LISTS);
+    assert(lists_made < sizeof(lists) / sizeof(lists[0]));
+    lists[lists_made] = (struct mock_list){.items = config->num_items};
     *list = (gdma_link_list_handle_t)&lists[lists_made++];
     return ESP_OK;
 }
@@ -170,10 +176,16 @@ esp_err_t gdma_link_mount_buffers(gdma_link_list_handle_t list, int start,
         const gdma_buffer_mount_config_t *buffers, size_t n, int *end)
 {
     struct mock_list *l = (struct mock_list *)list;
+    size_t items = 0;
 
     assert(n <= ROWS && start == 0);
     for (size_t i = 0; i < n; i++)
+    {
         assert(buffers[i].buffer_alignment == 1 && buffers[i].flags.bypass_buffer_align_check);
+        items += (buffers[i].length + 4094) / 4095;
+    }
+    if (items > l->items)
+        return ESP_ERR_INVALID_ARG;
     memcpy(l->rows, buffers, n * sizeof(*buffers));
     l->n = n;
     mounts++;
@@ -200,7 +212,7 @@ BaseType_t xSemaphoreTake(SemaphoreHandle_t s, unsigned ticks)
 
 static uint16_t vram[1024 * 512] __attribute__((aligned(LINE)));
 
-/* Converts a frame at VRAM offset into out (pitch PITCH) and compares it
+/* Converts a frame at VRAM offset into out (pitch 640) and compares it
    with the CPU convert; returns the mounts it took. */
 static unsigned frame(uint8_t *out, uint8_t *ref, size_t bytes, unsigned offset, int w, int h)
 {
@@ -217,10 +229,16 @@ static unsigned frame(uint8_t *out, uint8_t *ref, size_t bytes, unsigned offset,
     return mounts - before;
 }
 
+/* The last run had rx_buffers RX buffers */
+static bool last_run(size_t rx_buffers)
+{
+    return ran[1]->n == rx_buffers;
+}
+
 int main(void)
 {
-    enum { PITCH = 640, W = 304, H = 224, X = 8, Y = 4, BYTES = PITCH * 240 };
-    uint8_t *out = aligned_alloc(128, BYTES), *ref = malloc(BYTES);
+    enum { PITCH = 640, W = 304, H = 224, X = 8, Y = 4, BYTES = PITCH * 240, FB = PITCH * 300 };
+    uint8_t *out = aligned_alloc(128, BYTES), *ref = malloc(FB);
 
     for (unsigned i = 0; i < sizeof(vram) / 2; i++)
         vram[i] = (uint16_t)(i * 0x9e37u ^ i >> 5);
@@ -250,28 +268,46 @@ int main(void)
        again */
     assert(!strcmp(order, "widmwwidm"));
 
-    /* Two VRAM areas into three output buffers: each new pair mounts its
-       new lists, a repeated one none; a fifth geometry replaces the oldest. */
+    assert(last_run(H));
+
+    /* Rows with gaps (one RX buffer per row): two VRAM areas into three
+       output buffers: each new pair mounts its new lists, a repeated one
+       none; a fifth geometry replaces the oldest. */
+    uint8_t *fb[3] = {aligned_alloc(128, FB), aligned_alloc(128, FB), aligned_alloc(128, FB)};
+    unsigned area[2] = {0, 256 * 2048};
     {
-        enum { FB = 640 * 240 };
-        uint8_t *fb[3] = {aligned_alloc(128, FB), aligned_alloc(128, FB), aligned_alloc(128, FB)};
-        unsigned area[2] = {0, 256 * 2048}, first = 0, again = 0;
+        unsigned first = 0, again = 0;
 
         for (int k = 0; k < 6; k++)
-            first += frame(fb[k % 3], ref, FB, area[k % 2], 320, 240);
+            first += frame(fb[k % 3], ref, FB, area[k % 2], 304, 240);
+        assert(last_run(240));
         /* TX: 2 areas; RX: 3 buffers; one list each way already holds the
            frame above */
         assert(first == 2 + 3);
         for (int k = 0; k < 12; k++)
-            again += frame(fb[k % 3], ref, FB, area[k % 2], 320, 240);
+            again += frame(fb[k % 3], ref, FB, area[k % 2], 304, 240);
         assert(again == 0);
         /* Five widths in turn, more than the lists: each frame replaces the
            oldest list both ways. */
         for (int k = 0; k < 10; k++)
             assert(frame(fb[0], ref, FB, area[0], 256 + 8 * (k % 5), 240) == 2);
-        free(fb[0]);
-        free(fb[1]);
-        free(fb[2]);
+    }
+
+    /* Rows that touch: one RX range (38 items) in the same lists. Two VRAM
+       areas into three output buffers keep their lists as above. */
+    {
+        unsigned first = 0, again = 0;
+
+        for (int k = 0; k < 6; k++)
+            first += frame(fb[k % 3], ref, FB, area[k % 2], 320, 240);
+        assert(last_run(1));
+        /* TX: 2 areas; RX: 3 buffers */
+        assert(first == 2 + 3);
+        for (int k = 0; k < 12; k++)
+            again += frame(fb[k % 3], ref, FB, area[k % 2], 320, 240);
+        assert(again == 0);
+        /* 300 rows: one range in 47 items */
+        assert(frame(fb[2], ref, FB, area[0], 320, 300) == 2 && last_run(1));
     }
 
     /* Odd widths and too many rows are left to the CPU. */
@@ -289,6 +325,9 @@ int main(void)
     assert(mounts == before + 2);
     assert(pcsx_board_convert_bgr555(dst, PITCH, (const uint8_t *)vram, offset, stride, W, H));
 
+    free(fb[0]);
+    free(fb[1]);
+    free(fb[2]);
     free(ref);
     free(out);
     printf("PASS BitScrambler convert\n");

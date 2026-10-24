@@ -11,7 +11,8 @@
    as the PIE one makes them, fades at a shortage and a start. With
    "threads", a writer and the
    player run on two threads (built with TSan) and every played sample must
-   follow the last. */
+   follow the last. I2S frames: whole DMA buffers only, every sample once
+   and in order, left = right. */
 
 #include <assert.h>
 #include <math.h>
@@ -949,6 +950,37 @@ static void test_threads(void)
             atomic_load(&queue.underruns));
 }
 
+static void test_slots(void)
+{
+    static int16_t frames[AUDIO_I2S_FRAMES * 2 * 2];
+    struct audio_slots slots = {frames, 0};
+    int16_t mono[AUDIO_BLOCK];
+    unsigned in = 0, out = 0, writes = 0;
+
+    for (unsigned b = 0; b < 1000; b++)
+    {
+        for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+            mono[i] = (int16_t)(in + i);
+        in += AUDIO_BLOCK;
+        for (bool ready = audio_slots_add(&slots, mono); ready; ready = audio_slots_take(&slots))
+        {
+            for (unsigned i = 0; i < AUDIO_I2S_FRAMES; i++)
+            {
+                assert(frames[2 * i] == (int16_t)(out + i));
+                assert(frames[2 * i + 1] == frames[2 * i]);
+            }
+            out += AUDIO_I2S_FRAMES;
+            writes++;
+        }
+        assert(slots.count < AUDIO_I2S_FRAMES);
+        assert(in - out == slots.count);
+    }
+    /* 64-byte cache lines; one write per buffer: 441000 frames in 984 buffers */
+    assert(AUDIO_I2S_FRAMES * 4 % 64 == 0);
+    assert(writes == 1000 * AUDIO_BLOCK / AUDIO_I2S_FRAMES);
+    printf("slots: %u frames in %u whole buffers, %u left\n", out, writes, slots.count);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "threads"))
@@ -973,6 +1005,7 @@ int main(int argc, char **argv)
         test_wsola_fades();
         test_wsola_bounds();
         test_select();
+        test_slots();
     }
     assert(!atomic_load(&bad_reads));
     printf("PASS\n");

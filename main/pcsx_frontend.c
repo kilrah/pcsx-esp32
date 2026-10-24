@@ -20,6 +20,7 @@
 #include "pcsx_vout.h"
 #include "unai_fill.h"
 #include "pcsx_profile.h"
+#include "pcsx_sleep.h"
 #include "pcsx_state.h"
 #include "pcsx_vram.h"
 #if CONFIG_PCSX_RV32REC
@@ -66,8 +67,15 @@
 /* Each yield waits for the next tick. */
 #define YIELD_INTERVAL_US 1000000
 
+#if CONFIG_PCSX_FRAME_PACING
+/* Shorter pacing waits are skipped; later deadlines absorb them. */
+#define PACING_MIN_WAIT_US 200
+#endif
+
 static const struct retro_core_option_v2_definition *core_options;
 static struct pcsx_frameskip frameskip;
+/* The stall choice the core last read */
+static bool stalls = true;
 /* The core's auto frameskip reads the speaker queue through this. */
 static retro_audio_buffer_status_callback_t audio_status;
 
@@ -133,6 +141,12 @@ static bool environment(unsigned command, void *data)
                 changes, pcsx_profile_quiet());
         if (variable->value)
             return true;
+        if (strcmp(variable->key, "pcsx_rearmed_nostalls") == 0)
+        {
+            stalls = pcsx_board_stalls();
+            variable->value = stalls ? "disabled" : "enabled";
+            return true;
+        }
         if (strcmp(variable->key, "pcsx_rearmed_bios") == 0)
         {
             variable->value = "HLE";
@@ -175,7 +189,8 @@ static bool environment(unsigned command, void *data)
         uint32_t changes;
 
         int frames = pcsx_board_frameskip(&threshold, &changes);
-        *(bool *)data = pcsx_frameskip_update(&frameskip, frames, changes, pcsx_profile_quiet());
+        *(bool *)data = pcsx_frameskip_update(&frameskip, frames, changes, pcsx_profile_quiet())
+                || pcsx_board_stalls() != stalls;
         return true;
     }
     case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
@@ -532,16 +547,14 @@ esp_err_t pcsx_frontend_run(const char *path)
                 pcsx_board_frame_end();
                 start = esp_timer_get_time();
 #if CONFIG_PCSX_FRAME_PACING
-                /* Waits for the frame's start time to the nearest tick; the
-                   deadlines add whole periods, so the mean rate stays exact.
-                   The idle task runs meanwhile. */
+                /* Waits for the frame's start time; the deadlines add whole
+                   periods, so the mean rate stays exact. The idle task runs
+                   meanwhile. */
                 int64_t wait_us = pcsx_pacing_next(&pacing, start, pcsx_board_audio_balance(),
                         pcsx_board_audio_fill());
-                TickType_t ticks = (wait_us + portTICK_PERIOD_MS * 500)
-                        / (portTICK_PERIOD_MS * 1000);
-                if (ticks)
+                if (wait_us >= PACING_MIN_WAIT_US)
                 {
-                    vTaskDelay(ticks);
+                    pcsx_sleep_us(wait_us);
                     yield_us = esp_timer_get_time();
                 }
 #endif

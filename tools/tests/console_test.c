@@ -33,6 +33,11 @@ int uart_get_tx_buffer_free_size(int port, size_t *size)
     return 0;
 }
 
+void pcsx_sleep_us(uint32_t us)
+{
+    (void)us;
+}
+
 /* Model TX progress while the writer sleeps. */
 void vTaskDelay(unsigned ticks)
 {
@@ -78,7 +83,7 @@ void pcsx_control_set_running(bool value)
 {
     running = value;
 }
-static int rule_pins[PCSX_RULES] = {-1, -1};
+static int rule_pins[PCSX_RULES] = {-1};
 void pcsx_control_pin_rule(enum pcsx_control_rule rule, int pin) { rule_pins[rule] = pin; }
 int pcsx_control_rule_pin(enum pcsx_control_rule rule) { return rule_pins[rule]; }
 
@@ -101,6 +106,11 @@ int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
 {
     *threshold = 50;
     return frameskip_frames;
+}
+static bool stalls_off;
+bool pcsx_board_stalls(void)
+{
+    return !stalls_off;
 }
 static unsigned infos;
 void p4_nano_info(void)
@@ -450,16 +460,15 @@ static void test_serial(void)
 
     /* Rule pins for measurements */
     receive_text("rule\n");
-    assert(!strcmp(logs, "I Rules: prefetch auto, copies auto\n"));
-    receive_text("rule prefetch on\nrule copies off\n");
-    assert(!strcmp(logs, "I Rules: prefetch on, copies auto\nI Rules: prefetch on, copies off\n"));
-    assert(rule_pins[PCSX_RULE_PREFETCH] == 1 && rule_pins[PCSX_RULE_COPIES] == 0);
+    assert(!strcmp(logs, "I Rules: prefetch auto\n"));
+    receive_text("rule prefetch on\n");
+    assert(!strcmp(logs, "I Rules: prefetch on\n") && rule_pins[PCSX_RULE_PREFETCH] == 1);
+    receive_text("rule prefetch\nrule prefetch maybe\nrule copies off\n");
+    assert(!strcmp(logs, "W Use rule [prefetch on|off|auto]\n"
+            "W Use rule [prefetch on|off|auto]\n"
+            "W Use rule [prefetch on|off|auto]\n") && rule_pins[PCSX_RULE_PREFETCH] == 1);
     receive_text("rule prefetch auto\n");
-    assert(!strcmp(logs, "I Rules: prefetch auto, copies off\n"));
-    receive_text("rule copies\nrule copies maybe\nrule other on\n");
-    assert(!strcmp(logs, "W Use rule [prefetch|copies on|off|auto]\n"
-            "W Use rule [prefetch|copies on|off|auto]\n"
-            "W Use rule [prefetch|copies on|off|auto]\n") && rule_pins[PCSX_RULE_COPIES] == 0);
+    assert(!strcmp(logs, "I Rules: prefetch auto\n") && rule_pins[PCSX_RULE_PREFETCH] == -1);
     receive_text("rules\n");
     assert(!logs[0]);
 
@@ -625,6 +634,14 @@ int main(void)
     command_line("measure 1 2");
     assert(measures == 2 && strstr(logs, "I Frameskip is off for the range\n"));
     frameskip_frames = 0;
+    assert(!strstr(logs, "stalls"));
+    /* Stalls stay as chosen in a range; measure says when they are off. */
+    stalls_off = true;
+    log_size = 0;
+    command_line("measure 1 2");
+    assert(measures == 3 && strstr(logs, "I CPU stalls are off\n")
+            && !strstr(logs, "Frameskip"));
+    stalls_off = false;
 
     /* game, game FOLDER (with spaces) and game -. */
     command_line("game");

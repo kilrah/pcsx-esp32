@@ -23,6 +23,11 @@
    scenes. */
 #define AUDIO_QUEUE 16384u
 #define AUDIO_TARGET (AUDIO_RATE / 10)
+/* Stereo frames per I2S DMA buffer: 10.2 ms, a multiple of 16 frames
+   (64-byte cache lines). The I2S takes only whole buffers: the driver gives
+   up a part-filled buffer when the next one is free, and the DMA then plays
+   its cleared rest. */
+#define AUDIO_I2S_FRAMES 448u
 
 /* What the player does when the game cannot keep up. */
 enum audio_stretch
@@ -96,6 +101,21 @@ struct audio_player
     int16_t range4[(2 * AUDIO_WSOLA_SEEK + AUDIO_WSOLA_OVERLAP) / AUDIO_WSOLA_COARSE
             + AUDIO_WSOLA_PAD] __attribute__((aligned(16)));
 };
+
+/* Stereo frames for the I2S, written in whole DMA buffers. frames holds
+   2 * AUDIO_I2S_FRAMES stereo frames. */
+struct audio_slots
+{
+    int16_t *frames;
+    unsigned count;
+};
+
+/* Appends one block of mono as stereo frames (left = right). Returns true
+   when a whole buffer is ready at frames. */
+bool audio_slots_add(struct audio_slots *slots, const int16_t *mono);
+/* Drops the buffer at frames after its write. Returns true when another
+   whole buffer is ready. */
+bool audio_slots_take(struct audio_slots *slots);
 
 void audio_queue_init(struct audio_queue *queue, int16_t *samples);
 unsigned audio_queue_level(struct audio_queue *queue);

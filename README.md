@@ -6,6 +6,7 @@
   - ESP-EMU (default build target): disc images from a host mount, video in a
     browser viewer.
   - P4 Nano: 320x240 SPI LCD, speaker, SD card.
+  - WT9234-TINY: P4 Nano board code with USB Serial/JTAG.
 - Features on the P4 boards:
   - Optional RV32 dynamic recompiler.
   - Optional GPU thread on CPU1.
@@ -50,6 +51,7 @@ git submodule update --init -- \
 | --- | --- | --- |
 | ESP-EMU | `espemu` (default) | `idf.py -B build-espemu build merge-bin` |
 | P4 Nano | `p4_nano` | `idf.py -B build-p4 -D PCSX_BOARD=p4_nano build` |
+| WT9234-TINY | `p4_nano` with WT9234-TINY defaults | See [P4 boards](docs/p4-boards.md). |
 
 - Flash with `idf.py -B BUILD_DIR -D PCSX_BOARD=BOARD -p PORT flash`.
 - Board notes: [P4 boards](docs/p4-boards.md).
@@ -77,20 +79,20 @@ tools/run-espemu.sh
 - Set in menuconfig (`idf.py -B BUILD_DIR menuconfig`).
 - `-`: not in that build.
 
-| Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano |
-| --- | --- | --- | --- |
-| `FRAME_PACING` | Pace frames to the game's rate | off | on |
-| `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 |
-| `P4_MENU` | Full-screen menu | - | on |
-| `P4_OSD` | Status overlay | - | on |
-| `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty |
-| `P4_AUDIO` | Speaker sound | - | on |
-| `P4_AUDIO_VOLUME_DB` | Volume at first boot (dB) | - | -6 |
-| `P4_AUDIO_STRETCH` | Sound when the game cannot keep up | - | wsola |
-| `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 |
-| `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 |
-| `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on |
-| `GPU_THREAD` | Render GPU commands on CPU1 | off | off |
+| Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano | WT9234-TINY |
+| --- | --- | --- | --- | --- |
+| `FRAME_PACING` | Pace frames to the game's rate | off | on | on |
+| `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 |
+| `P4_MENU` | Full-screen menu | - | on | on |
+| `P4_OSD` | Status overlay | - | on | on |
+| `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty | empty |
+| `P4_AUDIO` | Speaker sound | - | on | on |
+| `P4_AUDIO_VOLUME_DB` | Volume at first boot (dB) | - | -18 | -18 |
+| `P4_AUDIO_STRETCH` | Sound when the game cannot keep up | - | wsola | wsola |
+| `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 | 4 |
+| `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 | 80 |
+| `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on | on |
+| `GPU_THREAD` | Render GPU commands on CPU1 | off | off | off |
 
 ## Use on the P4 boards
 
@@ -104,7 +106,8 @@ tools/run-espemu.sh
   - Main page: Resume, Slot, Save State, Load State, Reset Game, Game List,
     Settings.
   - Frameskip: Off, Auto or a fixed skip from 1 to 9.
-- Console: a serial port at 2000000 baud. Common commands:
+- Console: UART at 2000000 baud, or USB Serial/JTAG on the WT9234-TINY.
+  Common commands:
   - `status`, `stop`, `resume`, `screenshot`.
   - `save [0-9]`, `load [0-9]`, `game FOLDER`, `measure WARMUP FRAMES`.
   - `volume +|-`.

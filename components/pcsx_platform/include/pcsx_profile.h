@@ -66,12 +66,10 @@ enum pcsx_profile_output
     PCSX_PROFILE_OUT_SENT_AGE,
     PCSX_PROFILE_OUT_GPU_YIELD,
     /* VRAM prefetch: 1 or 0 per window of the GPU limit check, the time of
-       each change (trial windows included), 1 or 0 for a trial that changed
-       the state or kept it, and the wait for the GPU thread per frame in
-       windows without prefetch outside trials. */
+       each change, and the wait for the GPU thread per frame in windows
+       without prefetch. */
     PCSX_PROFILE_OUT_VRAM_WINDOW,
     PCSX_PROFILE_OUT_VRAM_CHANGE,
-    PCSX_PROFILE_OUT_VRAM_TRIAL,
     PCSX_PROFILE_OUT_VRAM_OFF_WAIT,
     /* 1 or 0 per frame: converted by other hardware or by the CPU */
     PCSX_PROFILE_OUT_CONVERT_HW,

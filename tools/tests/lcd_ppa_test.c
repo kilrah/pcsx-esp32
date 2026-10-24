@@ -283,6 +283,7 @@ void pcsx_profile_output(enum pcsx_profile_output event, uint32_t value)
         submits[submit_count++] = value;
 }
 uint32_t pcsx_profile_output_age(uint32_t frame) { return 0; }
+void pcsx_sleep_us(uint32_t us) { (void)us; }
 esp_err_t p4_nano_cache_settle(void *addr, size_t size) { return ESP_OK; }
 bool p4_nano_cache_covers(const void *addr, size_t size) { return autoload_vram; }
 
@@ -342,9 +343,16 @@ static bool fill(void)
     return pcsx_board_vram_fill(vram, 0, 0, 512, 256, 0x1234, 1);
 }
 
+/* Blends over buffer 0, set to frame. */
+static int blend_frame(void)
+{
+    buffers[0] = frame;
+    return start_blends(0);
+}
+
 static void blend_bars(const char *name)
 {
-    int started = start_blends(frame);
+    int started = blend_frame();
 
     if (started != 2)
     {
@@ -362,7 +370,7 @@ static void blend_bars(const char *name)
 
 static void fill_behind_blend(const char *name)
 {
-    int started = start_blends(frame), before = fills;
+    int started = blend_frame(), before = fills;
 
     /* The second blend runs: the fill waits for its callback. */
     check(started == 2 && running.client == &blend_client, name);
@@ -378,7 +386,7 @@ static void refused_calls(void)
     int before = fills;
 
     refuse = true;
-    check(start_blends(frame) == 0 && idle(), "refused blend");
+    check(blend_frame() == 0 && idle(), "refused blend");
     blend_bars("blends after a refused blend");
     refuse = true;
     check(!fill() && fills == before && idle(), "refused fill");
@@ -409,7 +417,7 @@ static void stuck_engine(void)
 
     hold_engine();
     stalled = true;
-    check(start_blends(frame) == 0, "stuck engine: no blend starts");
+    check(blend_frame() == 0, "stuck engine: no blend starts");
     check(!fill() && fills == before, "stuck engine: the fill stays on the CPU");
     stalled = false;
     /* The token goes to no waiter that left. */
@@ -614,7 +622,6 @@ int main(void)
         exit(1);
     }
     bars = calloc(2, BAR_BYTES);
-    shown_bars = calloc(2, BAR_BYTES);
     blended = xSemaphoreCreateCounting(2, 0);
     blend_ready = xSemaphoreCreateBinary();
     blend = &blend_client;

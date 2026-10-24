@@ -11,6 +11,7 @@
 #include "pcsx_control.h"
 #include "pcsx_profile.h"
 #include "pcsx_serial.h"
+#include "pcsx_sleep.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -21,6 +22,10 @@
 
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#endif
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -30,6 +35,8 @@
 /* Reserve space for TX ring-buffer bookkeeping. */
 #define CONSOLE_TX_BYTES 4096
 #define TX_MARGIN 32
+/* Other tasks run this long after each base64 line (VFS consoles). */
+#define BASE64_YIELD_US 500
 #define LINE_BYTES 512
 
 static const char *TAG = "p4_nano";
@@ -97,6 +104,8 @@ static void measure_command(const char *args)
 
         if (pcsx_board_frameskip(&threshold, NULL))
             ESP_LOGI(TAG, "Frameskip is off for the range");
+        if (!pcsx_board_stalls())
+            ESP_LOGI(TAG, "CPU stalls are off");
         /* A game stopped after a load starts the count with its next frame. */
         p4_menu_close();
         pcsx_control_set_running(true);
@@ -160,7 +169,7 @@ static void audio_command(const char *args)
 /* Print or set the requested rule states. */
 static void rule_command(const char *args)
 {
-    static const char *const names[PCSX_RULES] = {"prefetch", "copies"};
+    static const char *const names[PCSX_RULES] = {"prefetch"};
     static const char *const pins[3] = {"auto", "off", "on"};
 
     if (args[0])
@@ -181,14 +190,12 @@ static void rule_command(const char *args)
                 !strcmp(pin, "on") ? 1 : -2;
         if (value < -1)
         {
-            ESP_LOGW(TAG, "Use rule [prefetch|copies on|off|auto]");
+            ESP_LOGW(TAG, "Use rule [prefetch on|off|auto]");
             return;
         }
         pcsx_control_pin_rule((enum pcsx_control_rule)rule, value);
     }
-    ESP_LOGI(TAG, "Rules: prefetch %s, copies %s",
-            pins[pcsx_control_rule_pin(PCSX_RULE_PREFETCH) + 1],
-            pins[pcsx_control_rule_pin(PCSX_RULE_COPIES) + 1]);
+    ESP_LOGI(TAG, "Rules: prefetch %s", pins[pcsx_control_rule_pin(PCSX_RULE_PREFETCH) + 1]);
 }
 
 static void command_line(const char *line)
@@ -357,7 +364,9 @@ static void console_receive(const uint8_t *data, size_t size)
    every 20 ms for its key repeat, scrolling and results. */
 static void console_task(void *arg)
 {
+#if !CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     const uart_port_t port = CONFIG_ESP_CONSOLE_UART_NUM;
+#endif
 
     pcsx_serial_parser_init(&parser);
     for (;;)
@@ -368,6 +377,13 @@ static void console_task(void *arg)
         TickType_t wait = p4_menu_active() ? pdMS_TO_TICKS(20)
                 : pcsx_serial_release_expired() ? pdMS_TO_TICKS(50) : portMAX_DELAY;
 
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+        (void)more;
+        if (usb_serial_jtag_read_bytes(data, 1, wait) != 1)
+            continue;
+        int count = usb_serial_jtag_read_bytes(data + 1, sizeof(data) - 1, 0);
+        console_receive(data, 1 + (count > 0 ? count : 0));
+#else
         if (uart_read_bytes(port, data, 1, wait) != 1)
             continue;
         if (uart_get_buffered_data_len(port, &more) == ESP_OK && more)
@@ -378,10 +394,11 @@ static void console_task(void *arg)
         }
         else
             console_receive(data, 1);
+#endif
     }
 }
 
-#if CONFIG_ESP_CONSOLE_SECONDARY_NONE
+#if CONFIG_ESP_CONSOLE_UART && CONFIG_ESP_CONSOLE_SECONDARY_NONE
 /* Yield until the message fits to avoid spinning in the driver. */
 static void write_uart(const char *data, size_t size)
 {
@@ -404,7 +421,7 @@ static int console_write(const char *format, va_list args)
     if (!lock)
         return vprintf(format, args);
     xSemaphoreTake(lock, portMAX_DELAY);
-#if CONFIG_ESP_CONSOLE_SECONDARY_NONE
+#if CONFIG_ESP_CONSOLE_UART && CONFIG_ESP_CONSOLE_SECONDARY_NONE
     static char text[LINE_BYTES], line[2 * LINE_BYTES];
     va_list copy;
 
@@ -477,9 +494,9 @@ void p4_console_base64(const char *tag, const uint8_t *data, size_t size)
         }
         line[length] = '\0';
         p4_console_printf("%s %s\n", tag, line);
-#if !CONFIG_ESP_CONSOLE_SECONDARY_NONE
+#if !(CONFIG_ESP_CONSOLE_UART && CONFIG_ESP_CONSOLE_SECONDARY_NONE)
         /* VFS can poll; direct UART writes yield while waiting for room. */
-        vTaskDelay(1);
+        pcsx_sleep_us(BASE64_YIELD_US);
 #endif
     }
 }
@@ -487,12 +504,28 @@ void p4_console_base64(const char *tag, const uint8_t *data, size_t size)
 void p4_nano_console_drain(void)
 {
     fflush(stdout);
+#if CONFIG_ESP_CONSOLE_UART
     if (uart_is_driver_installed(CONFIG_ESP_CONSOLE_UART_NUM))
         uart_wait_tx_done(CONFIG_ESP_CONSOLE_UART_NUM, portMAX_DELAY);
+#elif CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    /* Bounded: without a host reading, the data does not leave. */
+    if (usb_serial_jtag_is_driver_installed())
+        usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(200));
+#endif
 }
 
 void p4_nano_console_start(void)
 {
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    usb_serial_jtag_driver_config_t usj = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    usj.tx_buffer_size = CONSOLE_TX_BYTES;
+    if (usb_serial_jtag_driver_install(&usj) != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Console commands unavailable");
+        return;
+    }
+    usb_serial_jtag_vfs_use_driver();
+#else
     if (uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, CONSOLE_TX_BYTES, 0, NULL, 0)
             != ESP_OK)
     {
@@ -500,6 +533,7 @@ void p4_nano_console_start(void)
         return;
     }
     uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
+#endif
     lock = xSemaphoreCreateMutex();
     if (lock)
         esp_log_set_vprintf(console_vprintf);

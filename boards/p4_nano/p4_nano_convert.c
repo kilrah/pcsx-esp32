@@ -3,11 +3,12 @@
  */
 
 /* BGR555 to RGB565 frame rows through the BitScrambler: a GDMA loopback on
-   the LCD_CAM trigger (AXI-GDMA), one TX item per VRAM row and one RX item
-   per output row, data bursts of 128 bytes. bgr555_rgb565.bsasm routes the
-   bits as to_rgb565() in cspace_rgb565.c. The loopback uses private GDMA
-   calls and the BitScrambler HAL as the IDF v6.1 loopback driver does; other
-   IDF versions keep the CPU convert.
+   the LCD_CAM trigger (AXI-GDMA), one TX item per VRAM row; output rows that
+   touch (pitch equal to the row bytes) are one RX range in items of up to
+   4095 bytes, else one RX item per row. Data bursts of 128 bytes.
+   bgr555_rgb565.bsasm routes the bits as to_rgb565() in cspace_rgb565.c.
+   The loopback uses private GDMA calls and the BitScrambler HAL as the IDF
+   v6.1 loopback driver does; other IDF versions keep the CPU convert.
 
    Cache order for one frame:
    - The GPU thread wrote the VRAM rows through the cache: they are written
@@ -23,14 +24,16 @@
    Then the PPA reads the rows from PSRAM and the CPU sees them from PSRAM.
 
    Link lists are kept per geometry (LISTS each way, items in PSRAM): frames
-   alternate between a few VRAM areas and output buffers, and mounting 2 x h
-   items through uncached PSRAM costs about 1 us each. Items are mounted
+   alternate between a few VRAM areas and output buffers, and mounting the
+   items through uncached PSRAM costs about 1 us each. The TX channel does
+   not write its items back (no owner check is used). Items are mounted
    without the alignment check: every buffer has alignment 1, and the cache
    lines around them are handled above. */
 
 #include "pcsx_board.h"
 #include "pcsx_vram.h"
 #include "p4_nano_cache.h"
+#include "p4_nano_convert_rows.h"
 
 #include "esp_idf_version.h"
 #include "sdkconfig.h"
@@ -39,6 +42,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "driver/bitscrambler.h"
@@ -94,6 +98,7 @@ static struct
 /* 0 not set up, 1 on, -1 off */
 static int state;
 static EXT_RAM_BSS_ATTR gdma_buffer_mount_config_t tx_rows[ROWS], rx_rows[ROWS];
+static EXT_RAM_BSS_ATTR struct convert_buffer buffers[ROWS];
 
 static bool rx_done(gdma_channel_handle_t chan, gdma_event_data_t *event, void *context)
 {
@@ -151,7 +156,12 @@ static esp_err_t dma_init(void)
         .attach_to = SOC_BITSCRAMBLER_ATTACH_LCD_CAM,
     };
     const gdma_channel_alloc_config_t alloc_config = {0};
-    const gdma_strategy_config_t strategy = {
+    const gdma_strategy_config_t tx_strategy = {
+        .auto_update_desc = false,
+        .owner_check = false,
+        .eof_till_data_popped = true,
+    };
+    const gdma_strategy_config_t rx_strategy = {
         .auto_update_desc = true,
         .owner_check = false,
         .eof_till_data_popped = true,
@@ -192,9 +202,9 @@ static esp_err_t dma_init(void)
     if (result == ESP_OK)
         result = gdma_connect(dma.rx_chan, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_LCD, 0));
     if (result == ESP_OK)
-        result = gdma_apply_strategy(dma.tx_chan, &strategy);
+        result = gdma_apply_strategy(dma.tx_chan, &tx_strategy);
     if (result == ESP_OK)
-        result = gdma_apply_strategy(dma.rx_chan, &strategy);
+        result = gdma_apply_strategy(dma.rx_chan, &rx_strategy);
     if (result == ESP_OK)
         result = gdma_config_transfer(dma.tx_chan, &transfer);
     if (result == ESP_OK)
@@ -262,14 +272,52 @@ static esp_err_t drop_lines(uint8_t *start, size_t size)
     return line ? p4_nano_cache_settle((void *)first, end - first) : ESP_OK;
 }
 
-/* Stops both channels after a run that did not end. */
-static void dma_stop(void)
+/* Stops both channels, then resets the BitScrambler, after a run that did
+   not end; returns the BitScrambler result.
+   - IDF v6.1 stops and resets a valid channel without error. Any error leaves
+     it unknown whether the DMA still writes the rows, so neither the CPU
+     convert nor a free may touch them: the firmware stops.
+   - The BitScrambler reset can time out. The channels are stopped then, so
+     the rows are the caller's; the error is returned. */
+static esp_err_t dma_stop(void)
 {
-    gdma_stop(dma.tx_chan);
-    gdma_stop(dma.rx_chan);
-    gdma_reset(dma.tx_chan);
-    gdma_reset(dma.rx_chan);
+    /* In this order: both channels stop before either is reset */
+    esp_err_t calls[4];
+    calls[0] = gdma_stop(dma.tx_chan);
+    calls[1] = gdma_stop(dma.rx_chan);
+    calls[2] = gdma_reset(dma.tx_chan);
+    calls[3] = gdma_reset(dma.rx_chan);
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++)
+        if (calls[i] != ESP_OK)
+        {
+            ESP_LOGE(TAG, "DMA channel stop failed (%s): rows may still be written",
+                    esp_err_to_name(calls[i]));
+            abort();
+        }
+    esp_err_t result = bitscrambler_reset(dma.tx);
     xSemaphoreTake(dma.done, 0);
+    return result;
+}
+
+/* Mount configurations of buffers: the last one ends the list, and with eof
+   the transfer. */
+static void mount_configs(gdma_buffer_mount_config_t *configs, int n, bool eof)
+{
+    for (int i = 0; i < n; i++)
+    {
+        bool last = i == n - 1;
+
+        configs[i] = (gdma_buffer_mount_config_t){
+            .buffer = (void *)buffers[i].start,
+            .buffer_alignment = 1,
+            .length = buffers[i].length,
+            .flags = {
+                .mark_eof = eof && last,
+                .mark_final = last ? GDMA_FINAL_LINK_TO_NULL : GDMA_FINAL_LINK_TO_DEFAULT,
+                .bypass_buffer_align_check = 1,
+            },
+        };
+    }
 }
 
 static bool run(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset,
@@ -280,30 +328,20 @@ static bool run(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset
 
     if (result == ESP_OK)
         result = write_back(dst, out_bytes, ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+    /* Rows that touch go as one RX range. */
+    bool range = pitch == row_bytes;
     bool tx_mount, rx_mount;
     struct list_slot *tx = list_for(dma.tx_lists, (uintptr_t)vram + offset, stride, w, h,
             &tx_mount);
     struct list_slot *rx = list_for(dma.rx_lists, (uintptr_t)dst, pitch, w, h, &rx_mount);
-    for (int y = 0; y < h && (tx_mount || rx_mount); y++)
+    int rx_n = 0;
+    if (tx_mount)
+        mount_configs(tx_rows, convert_tx_buffers(buffers, (uintptr_t)vram, VRAM_BYTES, offset,
+                stride, row_bytes, h), true);
+    if (rx_mount)
     {
-        bool last = y == h - 1;
-        const struct gdma_buffer_mount_flags flags = {
-            .mark_eof = last,
-            .mark_final = last ? GDMA_FINAL_LINK_TO_NULL : GDMA_FINAL_LINK_TO_DEFAULT,
-            .bypass_buffer_align_check = 1,
-        };
-        tx_rows[y] = (gdma_buffer_mount_config_t){
-            .buffer = (void *)(vram + (offset + y * stride) % VRAM_BYTES),
-            .buffer_alignment = 1,
-            .length = row_bytes,
-            .flags = flags,
-        };
-        rx_rows[y] = (gdma_buffer_mount_config_t){
-            .buffer = dst + y * pitch,
-            .buffer_alignment = 1,
-            .length = row_bytes,
-            .flags = {.mark_final = flags.mark_final, .bypass_buffer_align_check = 1},
-        };
+        rx_n = convert_rx_buffers(buffers, (uintptr_t)dst, pitch, row_bytes, h, range);
+        mount_configs(rx_rows, rx_n, false);
     }
     if (result == ESP_OK)
         result = gdma_reset(dma.rx_chan);
@@ -314,17 +352,29 @@ static bool run(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset
     if (result == ESP_OK && tx_mount)
         result = gdma_link_mount_buffers(tx->list, 0, tx_rows, h, NULL);
     if (result == ESP_OK && rx_mount)
-        result = gdma_link_mount_buffers(rx->list, 0, rx_rows, h, NULL);
+        result = gdma_link_mount_buffers(rx->list, 0, rx_rows, rx_n, NULL);
+    /* Once a start call ran, a failure stops the channels before the
+       caller's CPU convert writes the rows. */
+    bool started = result == ESP_OK;
+    esp_err_t stop = ESP_OK;
     if (result == ESP_OK)
         result = gdma_start(dma.rx_chan, gdma_link_get_head_addr(rx->list));
     if (result == ESP_OK)
         result = gdma_start(dma.tx_chan, gdma_link_get_head_addr(tx->list));
     if (result == ESP_OK)
         result = bitscrambler_start(dma.tx);
+    if (started && result != ESP_OK)
+        stop = dma_stop();
     if (result == ESP_OK && xSemaphoreTake(dma.done, WAIT_TICKS) != pdTRUE)
     {
-        dma_stop();
+        stop = dma_stop();
         result = ESP_ERR_TIMEOUT;
+    }
+    /* BitScrambler in an unknown state: no more DMA conversions */
+    if (stop != ESP_OK)
+    {
+        state = -1;
+        ESP_LOGW(TAG, "BitScrambler convert off: reset failed (%s)", esp_err_to_name(stop));
     }
     /* Lines autoload loaded while the DMA wrote them */
     if (result == ESP_OK)

@@ -32,9 +32,8 @@
 
 #define AUDIO_I2C_ADDRESS 0x18
 #define AUDIO_PIN_AMPLIFIER GPIO_NUM_53
-/* I2S DMA: 2 x 10 ms. */
+/* I2S DMA: 2 buffers of AUDIO_I2S_FRAMES. */
 #define AUDIO_DMA_COUNT 2
-#define AUDIO_DMA_FRAMES AUDIO_BLOCK
 /* Settings are saved this long after the last change. */
 #define AUDIO_SAVE_DELAY_MS 2000
 
@@ -82,12 +81,15 @@ enum es8311_register
 static const char *TAG = "p4_nano_audio";
 static i2c_master_bus_handle_t bus;
 static i2c_master_dev_handle_t codec;
+/* No codec answered (CONFIG_PCSX_P4_AUDIO_CODEC_OPTIONAL). */
+static bool codec_absent;
 static i2s_chan_handle_t channel;
 static bool channel_enabled;
 static struct audio_queue queue;
-/* The player's state, its block and the stereo slots of the I2S write */
+/* The player's state, its block and the stereo frames of the I2S writes */
 static struct audio_player *player;
-static int16_t *block, *slots;
+static int16_t *block;
+static struct audio_slots slots;
 static TaskHandle_t task;
 static atomic_uint i2s_overflows;
 /* Requested DAC volume, stretch and speaker on or off; the player task
@@ -110,10 +112,10 @@ static bool i2s_overflow(i2s_chan_handle_t handle, i2s_event_data_t *event, void
     return false;
 }
 
+/* At least ms: rounds up, plus one tick for the partial current tick. */
 static void delay_ms(unsigned ms)
 {
-    TickType_t ticks = pdMS_TO_TICKS(ms);
-    vTaskDelay(ticks ? ticks : 1);
+    vTaskDelay((ms * configTICK_RATE_HZ + 999) / 1000 + 1);
 }
 
 static esp_err_t codec_transfer(uint8_t reg, uint8_t *value, bool read)
@@ -172,6 +174,8 @@ static esp_err_t codec_field(uint8_t reg, uint8_t mask, uint8_t value)
 /* DAC volume is -95.5 dB + register / 2 dB. */
 static esp_err_t codec_volume(int db)
 {
+    if (codec_absent)
+        return ESP_OK;
     return codec_set(ES_DAC_VOLUME, (uint8_t)(2 * db + 191));
 }
 
@@ -181,11 +185,15 @@ static bool codec_try_volume(int db)
 {
     uint8_t message[2] = {ES_DAC_VOLUME, (uint8_t)(2 * db + 191)};
 
+    if (codec_absent)
+        return true;
     return i2c_master_transmit(codec, message, sizeof(message), 5) == ESP_OK;
 }
 
 static esp_err_t codec_mute(bool mute)
 {
+    if (codec_absent)
+        return ESP_OK;
     return codec_field(ES_DAC_CONTROL, AUDIO_MUTE, mute ? AUDIO_MUTE : 0);
 }
 
@@ -233,16 +241,19 @@ static esp_err_t codec_start(void)
 
 #undef CODEC_TRY
 
-/* Writes one block of mono as the stereo slots the ES8311 reads. */
+/* Adds one block of mono as the stereo frames the ES8311 reads; writes each
+   whole DMA buffer. */
 static void write_block(const int16_t *mono)
 {
     size_t written = 0;
 
-    for (unsigned i = 0; i < AUDIO_BLOCK; i++)
-        slots[2 * i] = slots[2 * i + 1] = mono[i];
-    /* A stalled I2S must not stop the player for good. */
-    if (i2s_channel_write(channel, slots, AUDIO_BLOCK * 4, &written, 1000) != ESP_OK)
-        ESP_LOGW(TAG, "I2S write timed out");
+    for (bool ready = audio_slots_add(&slots, mono); ready; ready = audio_slots_take(&slots))
+    {
+        /* A stalled I2S must not stop the player for good. */
+        if (i2s_channel_write(channel, slots.frames, AUDIO_I2S_FRAMES * 4, &written, 1000)
+                != ESP_OK)
+            ESP_LOGW(TAG, "I2S write timed out");
+    }
 }
 
 static bool dac_mute(bool on)
@@ -326,10 +337,11 @@ static void release(void)
     heap_caps_free(queue.samples);
     heap_caps_free(player);
     heap_caps_free(block);
-    heap_caps_free(slots);
+    heap_caps_free(slots.frames);
     queue.samples = NULL;
     player = NULL;
-    block = slots = NULL;
+    block = slots.frames = NULL;
+    slots.count = 0;
 }
 
 #define AUDIO_TRY(call) do { result = (call); if (result != ESP_OK) goto fail; } while (0)
@@ -381,10 +393,10 @@ esp_err_t p4_nano_audio_init(void)
     /* Aligned for the search's dot product */
     player = heap_caps_aligned_alloc(16, sizeof(*player), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     block = heap_caps_malloc(AUDIO_BLOCK * sizeof(*block), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    slots = heap_caps_malloc(AUDIO_BLOCK * 2 * sizeof(*slots),
+    slots.frames = heap_caps_malloc(AUDIO_I2S_FRAMES * 2 * 2 * sizeof(*slots.frames),
             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     audio_queue_init(&queue, samples);
-    if (!samples || !player || !block || !slots)
+    if (!samples || !player || !block || !slots.frames)
     {
         result = ESP_ERR_NO_MEM;
         goto fail;
@@ -407,10 +419,17 @@ esp_err_t p4_nano_audio_init(void)
     AUDIO_TRY(gpio_set_level(AUDIO_PIN_AMPLIFIER, 0));
     AUDIO_TRY(gpio_config(&amplifier));
     AUDIO_TRY(i2c_new_master_bus(&bus_config, &bus));
+#if CONFIG_PCSX_P4_AUDIO_CODEC_OPTIONAL
+    codec_absent = i2c_master_probe(bus, AUDIO_I2C_ADDRESS, 100) != ESP_OK;
+    if (codec_absent)
+        ESP_LOGW(TAG, "No codec on I2C; I2S output without a DAC");
+    else
+#else
     AUDIO_TRY(i2c_master_probe(bus, AUDIO_I2C_ADDRESS, 100));
-    AUDIO_TRY(i2c_master_bus_add_device(bus, &device, &codec));
+#endif
+        AUDIO_TRY(i2c_master_bus_add_device(bus, &device, &codec));
     dma.dma_desc_num = AUDIO_DMA_COUNT;
-    dma.dma_frame_num = AUDIO_DMA_FRAMES;
+    dma.dma_frame_num = AUDIO_I2S_FRAMES;
     dma.auto_clear_after_cb = true;
     /* The APLL gives MCLK = 256 x 44100 Hz. */
     wire.clk_cfg.clk_src = I2S_CLK_SRC_APLL;
@@ -419,7 +438,8 @@ esp_err_t p4_nano_audio_init(void)
     AUDIO_TRY(i2s_channel_register_event_callback(channel, &callbacks, NULL));
     AUDIO_TRY(i2s_channel_enable(channel));
     channel_enabled = true;
-    AUDIO_TRY(codec_start());
+    if (!codec_absent)
+        AUDIO_TRY(codec_start());
     /* The DAC stays muted until the first queued sound plays. */
     AUDIO_TRY(gpio_set_level(AUDIO_PIN_AMPLIFIER, 1));
     /* Above the GPU thread (4) and the LCD task (5) on CPU1. The stack is in
@@ -431,7 +451,7 @@ esp_err_t p4_nano_audio_init(void)
         result = ESP_ERR_NO_MEM;
         goto fail;
     }
-    if (i2s_channel_get_info(channel, &clocks) == ESP_OK)
+    if (!codec_absent && i2s_channel_get_info(channel, &clocks) == ESP_OK)
         ESP_LOGI(TAG, "Speaker: ES8311 %u Hz, MCLK %lu Hz, volume %d dB, stretch %s%s",
                 AUDIO_RATE, (unsigned long)clocks.mclk_hz, volume_saved,
                 stretch_names[stretch_saved], speaker_saved ? "" : ", off");

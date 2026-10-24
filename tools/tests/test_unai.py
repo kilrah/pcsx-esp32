@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from pathlib import Path
+import itertools
 import shutil
 import subprocess
 import tempfile
@@ -47,14 +48,16 @@ class UnaiTest(unittest.TestCase):
 
     def test_polygon_spans_match_renderer(self):
         # gcol_t adds as one 64-bit value on 64-bit hosts and as 32-bit halves
-        # on the P4; the port and the reference follow UNAI_GCOL_64.
-        for gcol64 in ("1", "0"):
-            with self.subTest(gcol64=gcol64), tempfile.TemporaryDirectory() as directory:
+        # on the P4; the port and the reference follow UNAI_GCOL_64. VRAM rows
+        # of 1024 and 1056 halfwords.
+        for gcol64, stride in itertools.product(("1", "0"), ([], ["-DPCSX_VRAM_STRIDE=1056"])):
+            with self.subTest(gcol64=gcol64, stride=stride), \
+                    tempfile.TemporaryDirectory() as directory:
                 binary = Path(directory) / "unai_poly_test"
                 build = subprocess.run([
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-                    "-DUNAI_GCOL_64=" + gcol64,
+                    "-DUNAI_GCOL_64=" + gcol64, *stride,
                     "-I" + str(REPO / "components/pcsx/unai"),
                     str(REPO / "tools/tests/unai_poly_test.c"),
                     str(REPO / "components/pcsx/unai/unai_poly.c"), "-o", str(binary),
@@ -190,9 +193,9 @@ class UnaiTest(unittest.TestCase):
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         return subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
 
-    def run_edge(self, root, stride, mutant=None):
+    def run_renderer(self, root, test, stride, mutant=None, fast=True):
         # The renderer and the port spans from copies, so that mutants can
-        # edit them
+        # edit them; fast=False draws polygons with the core loops only
         core = REPO / "components/pcsx/core"
         shutil.copytree(core / "plugins/gpu_unai", root / "plugins/gpu_unai")
         shutil.copytree(REPO / "components/pcsx/unai", root / "unai")
@@ -204,7 +207,9 @@ class UnaiTest(unittest.TestCase):
             self.assertEqual(text.count(old), 1, old)
             (root / path).write_text(text.replace(old, new))
         defines = ["-DUSE_GPULIB=1", "-DGPU_UNAI", "-DGPU_UNAI_NO_OLD",
-                   "-DPCSX_UNAI_FAST_POLYS", "-DPCSX_UNAI_FAST_SPRITES"]
+                   "-DPCSX_UNAI_FAST_SPRITES"]
+        if fast:
+            defines.append("-DPCSX_UNAI_FAST_POLYS")
         if stride != 1024:
             defines.append("-DPCSX_VRAM_STRIDE=%d" % stride)
         sanitize = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
@@ -223,8 +228,8 @@ class UnaiTest(unittest.TestCase):
                       "-Wno-unused-parameter", "-O1", *sanitize, *defines,
                       "-I" + str(core / "plugins/gpulib"), "-I" + str(core / "frontend"),
                       "-I" + str(unai), "-c",
-                      str(REPO / "tools/tests/unai_edge_test.c"), "-o", str(root / "test.o")])
-        binary = root / "unai_edge_test"
+                      str(REPO / "tools/tests" / (test + ".c")), "-o", str(root / "test.o")])
+        binary = root / test
         steps.append([shutil.which("c++"), *sanitize, str(root / "renderer.o"),
                       *map(str, objects), str(root / "test.o"), "-o", str(binary)])
         for step in steps:
@@ -239,7 +244,7 @@ class UnaiTest(unittest.TestCase):
         runs = []
         for stride in (1024, 1056):
             with tempfile.TemporaryDirectory() as directory:
-                runs.append(self.run_edge(Path(directory), stride))
+                runs.append(self.run_renderer(Path(directory), "unai_edge_test", stride))
         for run in runs:
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("unai_edge ", run.stdout)
@@ -254,13 +259,52 @@ class UnaiTest(unittest.TestCase):
             "sprites keep their span": ("plugins/gpu_unai/gpu_inner.h",
                 "\t\t\treturn gpuSpriteDriverLogical;\n", "\t\t\treturn driver;\n"),
             "CLUT not checked": ("plugins/gpu_unai/gpu_inner.h",
-                "(tmode == 2 || coff % FRAME_WIDTH + (tmode ? 256 : 16) <= 1024)", "true"),
+                "(tmode == 2 || gpu_unai.clut_x + (tmode ? 256 : 16) <= 1024)", "true"),
         }
         with tempfile.TemporaryDirectory() as directory:
-            reference = self.run_edge(Path(directory), 1024).stdout
+            reference = self.run_renderer(Path(directory), "unai_edge_test", 1024).stdout
         for name, mutant in mutants.items():
             with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:
-                run = self.run_edge(Path(directory), 1056, mutant)
+                run = self.run_renderer(Path(directory), "unai_edge_test", 1056, mutant)
+                self.assertTrue(run.returncode != 0 or run.stdout != reference, name)
+
+    def run_rows(self, stride, mutant=None, fast=True):
+        with tempfile.TemporaryDirectory() as directory:
+            run = self.run_renderer(Path(directory), "unai_rows_test", stride, mutant, fast)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("unai rows hash", run.stdout)
+        return run.stdout
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_port_rows_match_core_loops(self):
+        # Textured polygons: the port rows and the interlace row steps draw
+        # what the core loops draw, in unpadded and padded VRAM.
+        reference = self.run_rows(1024, fast=False)
+        for fast, stride in ((False, 1056), (True, 1024), (True, 1056)):
+            with self.subTest(fast=fast, stride=stride):
+                self.assertEqual(self.run_rows(stride, fast=fast), reference)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_port_rows_mutants(self):
+        mutants = {
+            "u rounding": ("unai/unai_poly.c", "\t\tu += 512;\n", "\t\tu += 511;\n"),
+            "no clip at xmin": ("unai/unai_poly.c", "\t\tif (xmin > xa) {", "\t\tif (0) {"),
+            "first kept row": ("unai/unai_poly.c", "\twhile (y & r->skip) {",
+                               "\twhile (0) {"),
+            "rows for interlace masks over 1": ("unai/unai_poly.c",
+                "\tif (r->skip > 1)\n\t\treturn 0;\n", ""),
+            "row steps not scaled": ("unai/unai_poly.c", "\tdu3 *= step;\n", ""),
+            "rows over their CLUT": ("plugins/gpu_unai/gpu_raster_polygon.h",
+                "(crow < ya || crow >= ya + loop1) &&", ""),
+            "Gouraud odd first row": ("plugins/gpu_unai/gpu_raster_polygon.h",
+                "\t\t\t\tif (ya & 1) {", "\t\t\t\tif (0) {"),
+            "Gouraud steps not scaled": ("plugins/gpu_unai/gpu_raster_polygon.h",
+                "sg3 = dg3 * rstep", "sg3 = dg3"),
+        }
+        reference = self.run_rows(1024, fast=False)
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:
+                run = self.run_renderer(Path(directory), "unai_rows_test", 1056, mutant)
                 self.assertTrue(run.returncode != 0 or run.stdout != reference, name)
 
     @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")

@@ -112,10 +112,13 @@ class SerialPadTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             master, slave = os.openpty()
             start = time.monotonic()
+            # A shell starts background jobs with SIGINT ignored, and SDL then
+            # leaves SIGINT alone: give the app the default, as at a terminal.
             app = subprocess.Popen(
                 [str(Path(directory) / "serial-pad"), os.ttyname(slave), "--baud", "115200"],
                 env={**os.environ, "SDL_VIDEODRIVER": "dummy"},
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
             try:
                 reader = Reader(master)
                 # A status request every 500 ms: the third no sooner than 1 s in

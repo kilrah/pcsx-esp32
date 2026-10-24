@@ -79,6 +79,7 @@ class StateTest(unittest.TestCase):
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-function", "-fsanitize=address,undefined", "-g",
                 "-I" + str(root), "-I" + str(REPO / "main"),
+                "-I" + str(REPO / "components/pcsx_platform/include"),
                 str(REPO / "tools/tests/state_boot_test.c"), "-o", str(binary),
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
@@ -146,7 +147,9 @@ class StateTest(unittest.TestCase):
                 build = subprocess.run([
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-variable", *flags, "-I" + str(root),
-                    "-I" + str(REPO / "main"), str(REPO / "tools/tests/state_test.c"),
+                    "-I" + str(REPO / "main"),
+                    "-I" + str(REPO / "components/pcsx_platform/include"),
+                    str(REPO / "tools/tests/state_test.c"),
                     "-o", str(binary),
                 ], capture_output=True, text=True)
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)

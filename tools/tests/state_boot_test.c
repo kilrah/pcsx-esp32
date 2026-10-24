@@ -18,6 +18,7 @@
 void *heap_caps_malloc(size_t size, unsigned caps) { (void)size; (void)caps; return NULL; }
 void heap_caps_free(void *p) { (void)p; }
 void vTaskDelay(unsigned ticks) { (void)ticks; }
+void pcsx_sleep_us(uint32_t us) { (void)us; }
 void esp_restart(void) { assert(!"restart"); for (;;); }
 void mock_log(const char *format, ...) { (void)format; }
 uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *p, uint32_t n) { (void)p; (void)n; return crc; }

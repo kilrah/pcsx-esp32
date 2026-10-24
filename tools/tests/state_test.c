@@ -53,6 +53,8 @@ void heap_caps_free(void *p)
 }
 
 void vTaskDelay(unsigned ticks) { assert(ticks == 1); yields++; }
+/* The state code yields with pcsx_sleep_us(). */
+void pcsx_sleep_us(uint32_t us) { (void)us; yields++; }
 void mock_log(const char *format, ...) { (void)format; }
 
 /* The board restarts: the test goes on after the load, which leaves the

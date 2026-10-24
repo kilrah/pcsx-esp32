@@ -20,8 +20,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "libretro.h"
+#include "pcsx_sleep.h"
 
 #define CHUNK_BYTES 65536
+/* Other tasks run this long once per chunk. */
+#define YIELD_US 500
 #define HEADER_BYTES 24
 
 /* The core reads and writes states through these (libpcsxcore/psxcommon.h). */
@@ -102,7 +105,7 @@ static void advance(struct stream *s, size_t n)
 
     s->pos += n;
     if (before / CHUNK_BYTES != s->pos / CHUNK_BYTES)
-        vTaskDelay(1);
+        pcsx_sleep_us(YIELD_US);
 }
 
 static bool read_chunk(struct stream *s, size_t i)
@@ -146,7 +149,7 @@ static void load_chunk(struct stream *s, size_t i)
         if (read_chunk(s, i))
         {
             s->chunk = i;
-            vTaskDelay(1);
+            pcsx_sleep_us(YIELD_US);
             return;
         }
     }
@@ -278,7 +281,7 @@ static bool checksum(struct stream *s, uint32_t *crc)
             return false;
         *crc = esp_rom_crc32_le(*crc, s->buffer, n);
         s->crcs[i] = esp_rom_crc32_le(0, s->buffer, n);
-        vTaskDelay(1);
+        pcsx_sleep_us(YIELD_US);
     }
     return fgetc(s->file) == EOF && !ferror(s->file);
 }

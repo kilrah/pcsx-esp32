@@ -72,6 +72,7 @@ enum item
     ITEM_FRAMESKIP,
     ITEM_THRESHOLD,
     ITEM_VOLUME,
+    ITEM_STALLS,
     ITEMS
 };
 
@@ -86,12 +87,13 @@ static const char *TAG = "p4_nano";
 static const char *const page_names[] = {"Main", "Settings", "Game List"};
 static const char *const item_names[ITEMS] = {
     "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "Settings",
-    "Frameskip", "Threshold", "Volume",
+    "Frameskip", "Threshold", "Volume", "CPU Stalls",
 };
 static const enum page item_pages[ITEMS] = {
     [ITEM_FRAMESKIP] = PAGE_SETTINGS,
     [ITEM_THRESHOLD] = PAGE_SETTINGS,
     [ITEM_VOLUME] = PAGE_SETTINGS,
+    [ITEM_STALLS] = PAGE_SETTINGS,
 };
 /* The frameskip, changed by the console task and read by the frontend task:
    0 off, PCSX_BOARD_FRAMESKIP_AUTO, or frames skipped after each drawn one */
@@ -101,6 +103,11 @@ static atomic_uint frameskip_changes;
 /* As in the settings file; frontend task only */
 static int frames_saved;
 static unsigned threshold_saved = THRESHOLD_DEFAULT;
+/* CPU and GTE stall emulation, changed by the console task and read by the
+   frontend task; on at first */
+static atomic_bool stalls_on = true;
+/* As in the settings file; frontend task only */
+static bool stalls_saved = true;
 
 /* The console task owns all of it. */
 static struct
@@ -222,6 +229,8 @@ static bool item_value(enum item item, char *value, size_t size)
         snprintf(value, size, "< %u%% >", atomic_load(&frameskip_threshold));
     else if (item == ITEM_VOLUME && p4_audio_volume(0, &db))
         snprintf(value, size, "< %d dB >", db);
+    else if (item == ITEM_STALLS)
+        snprintf(value, size, "< %s >", atomic_load(&stalls_on) ? "On" : "Off");
     else if (item == ITEM_GAME_LIST || item == ITEM_SETTINGS)
         snprintf(value, size, ">");
     else
@@ -523,6 +532,8 @@ static void direction(uint16_t buttons)
         step_frameskip(right ? 1 : -1);
     else if (menu.items[menu.cursor] == ITEM_THRESHOLD)
         step_threshold(right ? 1 : -1);
+    else if (menu.items[menu.cursor] == ITEM_STALLS)
+        atomic_store(&stalls_on, !atomic_load(&stalls_on));
     else if (menu.items[menu.cursor] == ITEM_SLOT || menu.items[menu.cursor] == ITEM_SAVE
             || menu.items[menu.cursor] == ITEM_LOAD)
     {
@@ -788,6 +799,8 @@ void p4_menu_init(void)
             threshold_saved = (unsigned)n / THRESHOLD_STEP * THRESHOLD_STEP;
     }
     set_frameskip(frames_saved, threshold_saved);
+    stalls_saved = !p4_setting_get("stalls", text, sizeof(text)) || strcmp(text, "off");
+    atomic_store(&stalls_on, stalls_saved);
 }
 
 static void save(const char *key, const char *value)
@@ -803,9 +816,11 @@ void p4_menu_upkeep(void)
 {
     int frames = atomic_load(&frameskip_frames);
     unsigned threshold = atomic_load(&frameskip_threshold);
+    bool stalls = atomic_load(&stalls_on);
     char text[12];
 
-    if ((frames == frames_saved && threshold == threshold_saved) || pcsx_profile_quiet())
+    if ((frames == frames_saved && threshold == threshold_saved && stalls == stalls_saved)
+            || pcsx_profile_quiet())
         return;
     pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
     if (frames != frames_saved)
@@ -825,6 +840,11 @@ void p4_menu_upkeep(void)
         save("frameskip_threshold", text);
         threshold_saved = threshold;
     }
+    if (stalls != stalls_saved)
+    {
+        save("stalls", stalls ? "on" : "off");
+        stalls_saved = stalls;
+    }
 }
 
 int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
@@ -841,6 +861,11 @@ int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
     if (changes)
         *changes = atomic_load(&frameskip_changes) * 2 + playing;
     return automatic && !playing ? 0 : frames;
+}
+
+bool pcsx_board_stalls(void)
+{
+    return atomic_load(&stalls_on);
 }
 
 #else
@@ -886,6 +911,11 @@ int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
     if (changes)
         *changes = 0;
     return 0;
+}
+
+bool pcsx_board_stalls(void)
+{
+    return true;
 }
 
 #endif

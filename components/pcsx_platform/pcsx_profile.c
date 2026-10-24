@@ -629,14 +629,12 @@ static void log_ranges(void)
                     yield->count, yield->total / yield->count, yield->max);
         const struct output_stat *window = &r->outputs[PCSX_PROFILE_OUT_VRAM_WINDOW];
         const struct output_stat *change = &r->outputs[PCSX_PROFILE_OUT_VRAM_CHANGE];
-        const struct output_stat *trial = &r->outputs[PCSX_PROFILE_OUT_VRAM_TRIAL];
         const struct output_stat *off_wait = &r->outputs[PCSX_PROFILE_OUT_VRAM_OFF_WAIT];
-        if (window->total || change->count)
+        if (window->count || change->count)
             ESP_LOGI("pcsx_profile", "%sVRAM_PREFETCH windows=%"PRIu32" on=%"PRIu32
-                    " changes=%"PRIu32" %"PRIu32"/%"PRIu32"us trials=%"PRIu32" changed=%"PRIu32
-                    " off_wait=%"PRIu32"/%"PRIu32"us", tag, window->count, window->total,
-                    change->count, change->count ? change->total / change->count : 0, change->max,
-                    trial->count, trial->total,
+                    " changes=%"PRIu32" %"PRIu32"/%"PRIu32"us off_wait=%"PRIu32"/%"PRIu32"us",
+                    tag, window->count, window->total, change->count,
+                    change->count ? change->total / change->count : 0, change->max,
                     off_wait->count ? off_wait->total / off_wait->count : 0, off_wait->max);
         const struct output_stat *hw = &r->outputs[PCSX_PROFILE_OUT_CONVERT_HW];
         if (hw->total)

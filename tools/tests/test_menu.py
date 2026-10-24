@@ -137,6 +137,13 @@ class MenuTest(unittest.TestCase):
         update = update[:update.index("return true;")]
         self.assertIn("pcsx_frameskip_update(&frameskip, frames, changes, pcsx_profile_quiet())",
                       update)
+        # The stall choice: read as pcsx_rearmed_nostalls, and a change is an update.
+        self.assertIn("|| pcsx_board_stalls() != stalls;", update)
+        nostalls = get[get.index('"pcsx_rearmed_nostalls"'):]
+        nostalls = nostalls[:nostalls.index("return true;")]
+        self.assertIn("stalls = pcsx_board_stalls();", nostalls)
+        self.assertIn('variable->value = stalls ? "disabled" : "enabled";', nostalls)
+        self.assertLess(get.index('"pcsx_rearmed_nostalls"'), get.index("option->default_value"))
         status = frontend[frontend.index("case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:"):]
         self.assertIn("callback && pcsx_board_audio() ? callback->callback : NULL",
                       status[:status.index("}")])

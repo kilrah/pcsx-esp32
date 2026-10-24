@@ -62,7 +62,7 @@ class ConsoleTest(unittest.TestCase):
                     (root / name).parent.mkdir(exist_ok=True)
                     (root / name).write_text("#pragma once\n" + text)
                 (root / "sdkconfig.h").write_text(
-                    "#define CONFIG_ESP_CONSOLE_UART_NUM 0\n"
+                    "#define CONFIG_ESP_CONSOLE_UART 1\n#define CONFIG_ESP_CONSOLE_UART_NUM 0\n"
                     + ("#define CONFIG_ESP_CONSOLE_SECONDARY_NONE 1\n" if direct else ""))
                 (root / "mutex.c").write_text("int mock_mutex;\n")
                 binary = root / "console_test"

@@ -3,7 +3,8 @@
  */
 
 /* Compare polygon spans with C copies of gpuPolySpanFn(). Spans share VRAM
-   and lighting tables across command boundaries. Test both gcol_t add widths. */
+   and lighting tables across command boundaries. Test both gcol_t add widths
+   and VRAM rows of 1024 or PCSX_VRAM_STRIDE halfwords. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -17,7 +18,11 @@
 #define UNAI_GCOL_64 (SIZE_MAX > 0xffffffffu)
 #endif
 
+#ifdef PCSX_VRAM_STRIDE
+#define W PCSX_VRAM_STRIDE
+#else
 #define W 1024
+#endif
 #define H 512
 /* Texture rows may run past the last VRAM row, as in the renderer. */
 #define WORDS (W * (H + 256))
@@ -41,6 +46,12 @@ static uint32_t rnd(void)
 	seed ^= seed >> 17;
 	seed ^= seed << 5;
 	return seed;
+}
+
+/* Byte offset of texel row offset tv, counted in 2048-byte rows */
+static uint32_t trow(uint32_t tv)
+{
+	return tv / 2048 * (W * 2) + tv % 2048;
 }
 
 static int32_t clamp_c(int32_t x)
@@ -85,7 +96,7 @@ static void ref(uint16_t *dst, uint32_t count, int y, const uint8_t *tba, const 
 	v_inc *= 2;
 	do {
 		uint32_t tu = (u >> 10) & mask, tv = v & (mask >> 13);
-		uint16_t s = cba[(tba[tv + (tu >> 1)] >> ((tu & 1) << 2)) & 0xf];
+		uint16_t s = cba[(tba[trow(tv) + (tu >> 1)] >> ((tu & 1) << 2)) & 0xf];
 		if (s) {
 			s = light(s, bgr & 0xff, (bgr >> 8) & 0xff, (bgr >> 16) & 0xff,
 				dither[y & 3][((uintptr_t)dst >> 1) & 3]);
@@ -138,7 +149,7 @@ static void ref_gt(uint16_t *dst, uint32_t count, int y, const uint8_t *tba, con
 	v_inc *= 2;
 	do {
 		uint32_t tu = (u >> 10) & mask, tv = v & (mask >> 13);
-		uint16_t s = cba[(tba[tv + (tu >> 1)] >> ((tu & 1) << 2)) & 0xf];
+		uint16_t s = cba[(tba[trow(tv) + (tu >> 1)] >> ((tu & 1) << 2)) & 0xf];
 		if (s)
 			*dst = light(s, (c0 & 0xffff) >> 8, c0 >> 24, (c1 & 0xffff) >> 8,
 				(int8_t)dlut[y & 3][((uintptr_t)dst >> 1) & 3]) | maskset;
@@ -225,7 +236,7 @@ static int flat(long n)
 				}
 		}
 		for (int spans = 1 + (int)(rnd() % 8); spans && i < n; spans--, i++) {
-			int y = rnd() % H;
+			int y = rnd() % H, smode = mode;
 			uint32_t x = rnd() % W, count = 1 + rnd() % ((q & 3) ? 64 : 700), t = rnd();
 			if (step != 0 && step != 2 && (t & 0x3c) == 0) {
 				/* a span over its CLUT */
@@ -242,13 +253,28 @@ static int flat(long n)
 				vi = 0;
 			if ((t & 0xc00) == 0)
 				ui = 1024, vi = 0;
+			if (step != 0 && step != 2 && (t & 0x7000) == 0) {
+				/* one texel row, a few pixels, U falling and wrapping in
+				   the window; often over its own texels */
+				vi = 0;
+				ui = -(int32_t)(1 + rnd() % 2048);
+				count = 1 + rnd() % 5;
+				smode = -1;
+				if (t & 0x8000) {
+					y = (int)(tp / W + (((v << 1) & (wmask >> 13)) >> 11));
+					x = tp % W + (((u >> 10) & wmask & 0xff) >> 2);
+					x = x >= 2 ? x - 2 : 0;
+				}
+				if (x + count > W)
+					count = W - x;
+			}
 			ref(vram_a + y * W + x, count, y, (const uint8_t *)(vram_a + tp),
-				vram_a + cy * W + cx, u, v, ui, vi, wmask, bgr, mode, dither);
+				vram_a + cy * W + cx, u, v, ui, vi, wmask, bgr, smode, dither);
 			struct unai_poly_inn inn = {
 				.tba = (const uint8_t *)(vram_b + tp), .cba = vram_b + cy * W + cx,
 				.u = u, .v = v, .mask_v00u = wmask, .u_inc = ui, .v_inc = vi, .bgr0888 = bgr,
 			};
-			if (unai_poly_4bpp_ld(vram_b + y * W + x, count, &inn, dither, y, mode)) {
+			if (unai_poly_4bpp_ld(vram_b + y * W + x, count, &inn, dither, y, smode)) {
 				if (!(wmask & 1)) {
 					printf("FAIL 4bpp flat light span %ld: window %08x drawn\n", i,
 						(unsigned)wmask);
@@ -257,7 +283,7 @@ static int flat(long n)
 				drawn = 1;
 			} else
 				ref(vram_b + y * W + x, count, y, inn.tba, inn.cba, u, v, ui, vi, wmask, bgr,
-					mode, dither);
+					smode, dither);
 			if (differs("4bpp flat light", i, y))
 				return 1;
 		}
@@ -269,6 +295,77 @@ static int flat(long n)
 		return 1;
 	}
 	return 0;
+}
+
+/* One 4 bpp light table span through the port and the reference; count
+   pixels from texel u0 of a texture row holding texels 0..15. */
+static int lit_span(long i, int y, uint32_t x, uint32_t u0, uint32_t count, uint32_t cx,
+	uint32_t cy, uint32_t tp, uint32_t bgr, int mode)
+{
+	uint32_t u = u0 << 10;
+
+	ref(vram_a + y * W + x, count, y, (const uint8_t *)(vram_a + tp), vram_a + cy * W + cx,
+		u, 0, 1024, 0, 0xff0000ff, bgr, mode, dlut);
+	struct unai_poly_inn inn = {
+		.tba = (const uint8_t *)(vram_b + tp), .cba = vram_b + cy * W + cx,
+		.u = u, .v = 0, .mask_v00u = 0xff0000ff, .u_inc = 1024, .v_inc = 0, .bgr0888 = bgr,
+	};
+	if (!unai_poly_4bpp_ld(vram_b + y * W + x, count, &inn, dlut, y, mode)) {
+		printf("FAIL light table span %ld: not drawn\n", i);
+		return 1;
+	}
+	return differs("light table", i, y);
+}
+
+/* All 16 colors (transparent and mask bit included) in both table halves:
+   16 spans over 4 rows. */
+static int lit_all(long *i, uint32_t cx, uint32_t cy, uint32_t tp, uint32_t bgr, int mode)
+{
+	for (int y = 0; y < 4; y++)
+		for (uint32_t x = 0; x < 4; x++)
+			if (lit_span((*i)++, 200 + y, 64 + x * 32, 0, 16, cx, cy, tp, bgr, mode))
+				return 1;
+	return 0;
+}
+
+/* The light table at its limit, before other tests use it: an empty clear,
+   a full table reused over commands, a light change, one CLUT color
+   changed, and a clear of a partly filled table. */
+static int lit_table(void)
+{
+	const uint32_t cx = 512, cy = 100, tp = 768 + 300 * W;
+	long i = 0;
+	uint32_t bgr = 0x808080;
+
+	for (int k = 0; k < 16; k++) {
+		uint16_t c = k ? (uint16_t)((rnd() & 0x7fff) | 1 | (k & 1) << 15) : 0;
+		vram_a[cy * W + cx + k] = vram_b[cy * W + cx + k] = c;
+	}
+	for (int k = 0; k < 8; k++)
+		((uint8_t *)(vram_a + tp))[k] = ((uint8_t *)(vram_b + tp))[k] =
+			(uint8_t)(2 * k | (2 * k + 1) << 4);
+	for (int cmd = 0; cmd < 4; cmd++) {
+		unai_poly_checked = 0;
+		if (lit_all(&i, cx, cy, tp, bgr, cmd & 1 ? 1 : -1) ||
+		    lit_all(&i, cx, cy, tp, bgr, -1))
+			return 1;
+	}
+	unai_poly_checked = 0;
+	bgr = 0x4060a0;
+	if (lit_all(&i, cx, cy, tp, bgr, -1))
+		return 1;
+	unai_poly_checked = 0;
+	vram_a[cy * W + cx + 5] = vram_b[cy * W + cx + 5] ^= 0x0421;
+	if (lit_all(&i, cx, cy, tp, bgr, 3))
+		return 1;
+	/* fill 3 colors in one half, then change the light */
+	unai_poly_checked = 0;
+	bgr = 0x20c040;
+	if (lit_span(i++, 210, 64, 4, 3, cx, cy, tp, bgr, -1))
+		return 1;
+	unai_poly_checked = 0;
+	bgr = 0x808080;
+	return lit_all(&i, cx, cy, tp, bgr, -1);
 }
 
 static int gouraud(long n)
@@ -417,7 +514,7 @@ int main(int argc, char **argv)
 		}
 	for (int i = 0; i < WORDS; i++)
 		vram_a[i] = vram_b[i] = rnd();
-	if (flat(n) || gouraud(n) || gouraud_4bpp(n) || entry(n) || differs("final", 0, 0))
+	if (lit_table() || flat(n) || gouraud(n) || gouraud_4bpp(n) || entry(n) || differs("final", 0, 0))
 		return 1;
 	printf("PASS %ld spans of each kind, gcol %d-bit adds\n", n, UNAI_GCOL_64 ? 64 : 32);
 	return 0;

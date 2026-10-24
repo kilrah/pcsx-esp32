@@ -11,7 +11,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 
 HEADERS = {
-    "sdkconfig.h": "#define CONFIG_PCSX_LCD_SPI_MHZ 80\n#define CONFIG_PCSX_P4_OSD 1\n"
+    "sdkconfig.h": "#define CONFIG_PCSX_LCD_SPI_MHZ 80\n#define CONFIG_PCSX_LCD_PIN_DC 26\n#define CONFIG_PCSX_LCD_PIN_RESET 25\n#define CONFIG_PCSX_P4_OSD 1\n"
         "#define CONFIG_PCSX_P4_OSD_BLEND 1\n#define CONFIG_PCSX_GPU_THREAD_VOUT 1\n"
         "#define CONFIG_PCSX_LCD_INVERT_COLORS 1\n#define CONFIG_PCSX_LCD_ROTATE_180 1\n",
     "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_FAIL -1\n"
@@ -29,6 +29,7 @@ HEADERS = {
         "static inline uint32_t esp_rom_crc32_le(uint32_t c, const uint8_t *p, size_t n) "
         "{ return c; }\n",
     "esp_cache.h": "#include <stddef.h>\n#define ESP_CACHE_MSYNC_FLAG_DIR_C2M 1\n"
+        "#define ESP_CACHE_MSYNC_FLAG_DIR_M2C 2\n#define ESP_CACHE_MSYNC_FLAG_INVALIDATE 4\n"
         "static inline int esp_cache_msync(void *p, size_t n, int f) { return 0; }\n",
     "esp_heap_caps.h": "#include <stdlib.h>\n#define MALLOC_CAP_SPIRAM 1\n"
         "#define MALLOC_CAP_INTERNAL 2\n#define MALLOC_CAP_DMA 4\n#define MALLOC_CAP_8BIT 8\n"

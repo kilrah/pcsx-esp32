@@ -26,11 +26,11 @@ void p4_menu_tick(void);
 /* Logs "Menu open, page=NAME item=NAME slot=N" while open. */
 void p4_menu_status(void);
 
-/* The main task at boot, before the console: reads the frameskip from
-   /sdcard/settings.txt (only from a mounted card). */
+/* The main task at boot, before the console: reads the frameskip and the
+   stall choice from /sdcard/settings.txt (only from a mounted card). */
 void p4_menu_init(void);
-/* The frontend task between frames: saves a changed frameskip, outside
-   measured ranges. */
+/* The frontend task between frames: saves a changed frameskip or stall
+   choice, outside measured ranges. */
 void p4_menu_upkeep(void);
 
 #endif

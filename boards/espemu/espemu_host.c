@@ -362,6 +362,11 @@ int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
     return 0;
 }
 
+bool pcsx_board_stalls(void)
+{
+    return true;
+}
+
 bool pcsx_board_prefetch_vram(bool on)
 {
     return false;

@@ -11,6 +11,16 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano build
 idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
 ```
 
+- WT9234-TINY uses USB Serial/JTAG for console input and output, LCD D/C
+  on GPIO 23, and software panel reset. Without an I2C codec, the I2S
+  output and audio player remain enabled. Use a separate build directory:
+
+```sh
+idf.py -B build-wt9234 -D PCSX_BOARD=p4_nano \
+  -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.p4_nano.defaults;sdkconfig.wt9234.defaults" \
+  build
+```
+
 - For faster flashing, add `-b 2000000` after `-p PORT`.
 - The P4 Nano uses a 4 MiB app partition in `partitions_p4_nano.csv`.
 
@@ -117,12 +127,8 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
     - VRAM goes in when CPU0 waits for the GPU 1 ms per frame or more.
     - It goes out when CPU0 waits less than 0.25 ms and CPU1 idles 2 ms per
       frame or more.
-    - Each change is a trial over the next 4 checks, in the order new, old,
-      old, new. VRAM stays in only if its frames are 2 % shorter and CPU0
-      waited 0.5 ms per frame or more without it. A trial that keeps the old
-      state makes the next one wait longer. A change that cannot be made,
-      also the one a trial ends with, or a state load, ends the trial without
-      a result.
+    - A state stays at least 4 checks after a change, also after a change
+      that cannot be made. A state load starts the checks again.
     - `CONFIG_PCSX_VRAM_PREFETCH_TRACE` (debug) logs each check after a quiet
       profile range.
   - DMA writes into a covered area: PPA VRAM fills pause autoload; SD reads
@@ -192,7 +198,6 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
   - `rule prefetch on|off|auto`: pin VRAM prefetch for a measurement or
     restore automatic decisions. The GPU thread applies it at the next
     frame. The setting lasts until changed or the next boot.
-  - `rule copies on|off|auto`: store a setting; it has no effect yet.
   - `game FOLDER`: restart with the game in `/sdcard/roms/FOLDER` for the
     next boot only (`/sdcard/game.txt`, removed when read). `game keep
     FOLDER` keeps it for every boot; `game -` removes it, so
@@ -296,10 +301,14 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     Auto and fixed frameskip follow the game's display-address updates,
     so some games display only half their frames. Skipping reduces drawing
     work; emulation work still runs. Auto is off while the speaker is off.
-    Volume in 3 dB steps (with a speaker). Changes apply at once.
-    `/sdcard/settings.txt` keeps `frameskip=off|auto|1-9` and
-    `frameskip_threshold=N`, saved between frames after the menu closes.
-    Measured ranges run without frameskip; `measure` says so when it is on.
+    Volume in 3 dB steps (with a speaker). CPU Stalls On (default) or Off:
+    Off skips CPU and GTE waits and can change game timing.
+    Changes apply at once.
+    `/sdcard/settings.txt` keeps `frameskip=off|auto|1-9`,
+    `frameskip_threshold=N` and `stalls=on|off`, saved between frames after
+    the menu closes. Measured ranges run without frameskip; `measure` says
+    so when it is on. Stalls stay as chosen; `measure` says when they are
+    off.
   - Closing with CROSS or `home` restores the state from before opening;
     `resume` and `measure` close the menu first. The status bars stay.
   - `status` adds `Menu open, page=NAME item=NAME slot=N` while it is open.

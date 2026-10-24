@@ -71,7 +71,7 @@ config PCSX_VRAM_PREFETCH_TRACE
     default n
     help
         Debug: the GPU thread keeps up to 256 windows of the rule (frame,
-        state, wait, CPU1 idle and frame time per frame, trial) in PSRAM and
+        state, wait, CPU1 idle and frame time per frame) in PSRAM and
         logs them as VRAM_TRACE lines once a quiet profile range ends.
 
 config PCSX_VIDEO_RGB565

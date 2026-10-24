@@ -155,5 +155,8 @@ void pcsx_board_frame_end(void);
    change. */
 #define PCSX_BOARD_FRAMESKIP_AUTO (-1)
 int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes);
+/* True while CPU and GTE stalls are emulated, as chosen on the board; on at
+   first. */
+bool pcsx_board_stalls(void);
 
 #endif

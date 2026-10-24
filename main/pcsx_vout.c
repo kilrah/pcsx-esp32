@@ -72,8 +72,7 @@ static uint32_t other_time(void)
 struct trace_window
 {
     uint32_t frame, wait, idle, frame_us;
-    uint8_t was_on, on, trying;
-    int8_t trial;
+    uint8_t was_on, on;
 };
 static EXT_RAM_BSS_ATTR struct trace_window trace[TRACE_WINDOWS];
 static EXT_RAM_BSS_ATTR unsigned trace_n, trace_lost;
@@ -85,9 +84,9 @@ static void trace_log(void)
     for (unsigned i = 0; i < trace_n; i++)
     {
         const struct trace_window *w = &trace[i];
-        ESP_LOGI("pcsx", "VRAM_TRACE %u frame=%"PRIu32" was=%u on=%u trying=%u trial=%d wait=%"
-                PRIu32" idle=%"PRIu32" frame_us=%"PRIu32, i, w->frame, w->was_on, w->on,
-                w->trying, w->trial, w->wait, w->idle, w->frame_us);
+        ESP_LOGI("pcsx", "VRAM_TRACE %u frame=%"PRIu32" was=%u on=%u wait=%"PRIu32" idle=%"
+                PRIu32" frame_us=%"PRIu32, i, w->frame, w->was_on, w->on, w->wait, w->idle,
+                w->frame_us);
     }
     if (trace_lost)
         ESP_LOGI("pcsx", "VRAM_TRACE %u windows not kept", trace_lost);
@@ -113,9 +112,10 @@ static void check_gpu_limit(uint32_t frame)
         if (pin != vram_prefetch && pcsx_board_prefetch_vram(pin))
             vram_prefetch = pin;
         pcsx_gpu_limit_reset(&gpu_limit);
-        gpu_limit.trying = false;
         return;
     }
+    /* window statistics belong to the state the window ran in */
+    bool was_on = vram_prefetch;
     int limited = pcsx_gpu_limit_update(&gpu_limit, vram_prefetch, frame, pcsx_threads_wait_us(),
             idle, esp_timer_get_time());
 
@@ -125,8 +125,7 @@ static void check_gpu_limit(uint32_t frame)
     {
         if (trace_n < TRACE_WINDOWS)
             trace[trace_n++] = (struct trace_window){frame, gpu_limit.last_wait,
-                gpu_limit.last_idle, gpu_limit.last_frame_us, vram_prefetch, limited,
-                gpu_limit.trying, gpu_limit.trial};
+                gpu_limit.last_idle, gpu_limit.last_frame_us, vram_prefetch, limited};
         else
             trace_lost++;
     }
@@ -142,19 +141,9 @@ static void check_gpu_limit(uint32_t frame)
             pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_CHANGE, esp_timer_get_time() - start);
         }
     }
-    pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_WINDOW, vram_prefetch);
-    if (!vram_prefetch && !gpu_limit.trying)
+    pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_WINDOW, was_on);
+    if (!was_on)
         pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_OFF_WAIT, gpu_limit.last_wait);
-    /* A trial result counts once its state is in place. */
-    if (gpu_limit.trial < 0 || limited != vram_prefetch)
-        return;
-    pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_TRIAL, gpu_limit.trial);
-    if (pcsx_profile_quiet())
-        pcsx_profile_skip_log();
-    else
-        ESP_LOGI("pcsx", "VRAM prefetch %s after a trial at frame %"PRIu32": %"PRIu32" us per "
-                "frame with it, %"PRIu32" without", vram_prefetch ? "on" : "off", frame,
-                gpu_limit.trial_on_us, gpu_limit.trial_off_us);
 }
 
 /* Output size of the libretro frontend with scale_hires (narrow panels). */

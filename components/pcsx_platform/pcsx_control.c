@@ -44,7 +44,7 @@ static struct result
     esp_err_t result;
 } results[RESULTS], kept;
 static uint32_t results_written;
-static int8_t rule_pins[PCSX_RULES] = {-1, -1};
+static int8_t rule_pins[PCSX_RULES] = {-1};
 
 esp_err_t pcsx_control_init(void)
 {

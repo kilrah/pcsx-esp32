@@ -411,6 +411,15 @@ int main(void)
     run(4);
     assert(find("3-4 GPU_YIELD 1 1200/1200us") && !find("1-2 GPU_YIELD"));
 
+    /* VRAM prefetch windows are reported also when all of them were off. */
+    start("1-2,3-4");
+    run(3);
+    pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_WINDOW, 0);
+    pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_OFF_WAIT, 700);
+    run(4);
+    assert(find("3-4 VRAM_PREFETCH windows=1 on=0 changes=0 0/0us off_wait=700/700us") &&
+            !find("1-2 VRAM_PREFETCH"));
+
     /* A timeout between ranges cannot have a known dump completion time. */
     start("1-2,3-4");
     run(2);

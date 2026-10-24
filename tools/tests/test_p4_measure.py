@@ -109,6 +109,11 @@ class Firmware:
             if self.running:
                 self.running = False
                 self.say(f"pcsx: Game stopped at frame {self.frames}; send resume to continue")
+        elif command == "resume":
+            self.say("pcsx: Resume requested")
+            if not self.running:
+                self.running = True
+                self.say(f"pcsx: Game resumed at frame {self.frames}")
         elif command == "status":
             self.say(f"pcsx: Game state: {'running' if self.running else 'stopped'}, "
                      f"frames={self.frames}")
@@ -287,6 +292,102 @@ class MeasureTest(unittest.TestCase):
         # Each range starts the warm-up after the frame count at the stop.
         self.assertEqual([r["range"] for r in results["scenes"]], [[356, 1380], [1636, 2020]])
         self.assertEqual(tool.failures(results), [])
+
+    def test_stop_at(self):
+        """With stop_at the game runs to that frame since boot before the stop,
+        so the frames before the load are nearly the same in every leg."""
+        clock = self.clock
+
+        class Running(Firmware):
+            # Frames advance with the clock at 50 per second while running.
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.run_from, self.run_base = clock.now, self.frames
+
+            def handle(self, command):
+                if self.running:
+                    self.frames = max(self.frames,
+                                      self.run_base + int((clock.now - self.run_from) * 50))
+                was = self.running
+                super().handle(command)
+                if self.running and not was:
+                    self.run_from, self.run_base = clock.now, self.frames
+
+            def boot(self):
+                super().boot()
+                self.run_from, self.run_base = clock.now, 0
+
+        def advance(seconds):
+            clock.now += seconds
+
+        def board(firmware):
+            return tool.Board(firmware, self.clock, sleep=advance)
+
+        def scene(name, slot, stop_at, **extra):
+            return dict({"name": name, "game": "Mr. Driller (USA)", "slot": slot, "warmup": 0,
+                         "frames": 64, "stop_at": stop_at}, **extra)
+
+        firmware = Running(self.clock)
+        firmware.frames = firmware.run_base = 0
+        results = tool.run(board(firmware), tool.parse_scenes([scene("one", 0, 900, warmup=256)]),
+                           30, lambda s: 60)
+        one = results["scenes"][0]
+        self.assertTrue(900 <= one["load_frame"] <= 910, one["load_frame"])
+        self.assertEqual(one["range"], [one["load_frame"] + 256, one["load_frame"] + 320])
+        self.assertEqual(one["errors"], [])
+        self.assertEqual(firmware.commands[firmware.commands.index("stop") - 1], "status")
+        self.assertNotIn("resume", firmware.commands)
+
+        # Scenes of one game in a row: the first measure leaves the game stopped,
+        # so the second resumes it and waits for its larger stop_at.
+        firmware = Running(self.clock)
+        firmware.frames = firmware.run_base = 0
+        results = tool.run(board(firmware), tool.parse_scenes(
+            [scene("first", 0, 900), scene("second", 1, 1200)]), 30, lambda s: 60)
+        first, second = results["scenes"]
+        self.assertTrue(900 <= first["load_frame"] <= 910)
+        self.assertTrue(1200 <= second["load_frame"] <= 1210, second["load_frame"])
+        self.assertEqual(firmware.commands.count("resume"), 1)
+        self.assertLess(firmware.commands.index("resume"), firmware.commands.index("load 1"))
+        self.assertEqual(second["errors"], [])
+
+        # Already stopped exactly at stop_at: no resume, the stop and load follow.
+        firmware = Running(self.clock)
+        firmware.frames, firmware.running = 900, False
+        results = tool.run(board(firmware), tool.parse_scenes([scene("equal", 0, 900)]), 30,
+                           lambda s: 60)
+        self.assertEqual(results["scenes"][0]["load_frame"], 900)
+        self.assertNotIn("resume", firmware.commands)
+
+        # Past stop_at, running or stopped: fails before any resume, stop or load.
+        for running in (True, False):
+            firmware = Firmware(self.clock)
+            firmware.frames, firmware.running = 2000, running
+            with self.assertRaisesRegex(RuntimeError, "Frame 2000 is past stop_at 900"):
+                tool.run(board(firmware), tool.parse_scenes([scene("past", 0, 900)]), 30,
+                         lambda s: 60)
+            self.assertFalse(any(c in ("resume", "stop") or c.startswith("load ")
+                                 for c in firmware.commands), firmware.commands)
+        # The second of two scenes past its stop_at: the first is kept, nothing more is sent.
+        firmware = Running(self.clock)
+        firmware.frames = firmware.run_base = 0
+        results = {}
+        with self.assertRaisesRegex(RuntimeError, "past stop_at 900"):
+            tool.run(board(firmware), tool.parse_scenes([scene("first", 0, 900),
+                                                         scene("again", 1, 900)]),
+                     30, lambda s: 60, results=results)
+        self.assertEqual(len(results["scenes"]), 1)
+        self.assertNotIn("load 1", firmware.commands)
+        self.assertNotIn("resume", firmware.commands)
+
+        # Without stop_at the stop comes first, as before.
+        firmware = Running(self.clock)
+        tool.run(board(firmware), tool.parse_scenes([dict(SCENES[0])]), 30, lambda s: 60)
+        self.assertEqual([c for c in firmware.commands if c in ("stop", "status")][:1], ["stop"])
+        self.assertNotIn("resume", firmware.commands)
+        with self.assertRaises(ValueError):
+            tool.parse_scenes([dict(SCENES[0], stop_at=-1)])
+        self.assertNotIn("stop_at", tool.parse_scenes(SCENES)[0])
 
     def test_frame_times(self):
         lines = ["pcsx_profile: Measure 1: frames 256-1280",

@@ -36,11 +36,10 @@ bool pcsx_control_wait(void (*quiesce)(void), esp_err_t (*state)(bool load, unsi
         void (*reset)(void));
 
 /* Rule pins: -1 (auto), 0 (off), 1 (on). The GPU thread applies prefetch
-   at the next frame; the copies setting is stored but not applied. */
+   at the next frame. */
 enum pcsx_control_rule
 {
     PCSX_RULE_PREFETCH,
-    PCSX_RULE_COPIES,
     PCSX_RULES
 };
 void pcsx_control_pin_rule(enum pcsx_control_rule rule, int pin);
