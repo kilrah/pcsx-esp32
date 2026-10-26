@@ -108,9 +108,18 @@ typedef struct {
         u32 v;
 } le32_t;
 
+#ifdef UNAI_STORE_HOOK
+// tests: every store through a le16_t reports its address first
+extern "C" void unai_store_hook(const void *dst);
+struct le16_t {
+        u16 v;
+        le16_t &operator=(const le16_t &o) { unai_store_hook(this); v = o.v; return *this; }
+};
+#else
 typedef struct {
         u16 v;
 } le16_t;
+#endif
 
 #define LExRead(v_) (v_.v)
 
@@ -293,7 +302,7 @@ struct gpu_unai_inner_t {
 	// Color for flat-shaded, untextured prims
 	u16 PixelData;     // 38 bgr555 color for untextured flat-shaded polys
 
-	u8 unused2;
+	u8 ilace_phase;         // rows y with ((y ^ ilace_phase) & ilace_mask) skipped
 
 	u8 ilace_mask;          // Determines what lines to skip when rendering.
 	                        //  Normally 0 when PS1 240 vertical res is in
@@ -383,6 +392,17 @@ struct gpu_unai_t {
 	bool prog_ilace_flag;   // Tracks successive frames for 'prog_ilace' option
 	s32 clut_x, clut_y;     // CLUT position of inn.CBA, as gpuSetCLUT() sets it
 
+	// 480-line field filter (renderer_set_field, renderer_notify_screen_change)
+	struct {
+		s8 mode;           // enum gpu_ilace_mode
+		u8 i480;           // 480-line interlace
+		u8 d;              // displayed field
+		u8 src_y;          // display start row parity
+		u8 lines;          // the filter is on (bob, weave)
+		u8 track;          // bob or weave in 480i: commands take the filter forms
+		u8 last;           // row parity of the last filtered command that drew
+	} ilace;
+
 	u8 BLEND_MODE;
 	u8 TEXT_MODE;
 	u8 Masking;
@@ -395,6 +415,13 @@ struct gpu_unai_t {
 };
 
 static __attribute__((aligned(32))) gpu_unai_t gpu_unai;
+
+// A filtered command drew a row with pixels (before mask and transparency)
+static inline void ilace_mark(void)
+{
+	if (gpu_unai.ilace.lines)
+		gpu_unai.ilace.last = gpu_unai.inn.ilace_phase;
+}
 
 // Global config that frontend can alter.. Values are read in GPU_init().
 // TODO: if frontend menu modifies a setting, add a function that can notify

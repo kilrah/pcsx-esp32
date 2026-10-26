@@ -41,6 +41,7 @@
 #define FAKECMD_DMA_WRITE     0xddu
 #define FAKECMD_BREAK         0xdcu
 #define FAKECMD_FLIP          0xdbu
+#define FAKECMD_SET_FIELD     0xdau
 
 #if defined(__aarch64__) || defined(HAVE_ARMV7)
 #define BARRIER() __asm__ __volatile__ ("dmb ishst" ::: "memory")
@@ -126,6 +127,15 @@ union cmd_set_interlace
   };
 };
 
+union cmd_set_field
+{
+  uint32_t u32s[5];
+  struct {
+    uint32_t cmd;
+    int mode, i480, d, reset;
+  };
+};
+
 union cmd_dma_write
 {
   uint32_t u32s[3];
@@ -152,6 +162,7 @@ static int noinline do_notify_screen_change(struct psx_gpu *gpu,
     const union cmd_screen_change *cmd);
 static int do_set_interlace(struct psx_gpu *gpu,
     const union cmd_set_interlace *cmd);
+static int do_set_field(const union cmd_set_field *cmd);
 static int do_dma_write(struct psx_gpu *gpu,
     const union cmd_dma_write *cmd, uint32_t pos);
 static int do_flip(const void *list);
@@ -739,6 +750,10 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
           done += do_set_interlace(gpup, list);
           renderer_dirty = 0;
           break;
+        case FAKECMD_SET_FIELD:
+          done += do_set_field(list);
+          renderer_dirty = 0;
+          break;
         case FAKECMD_DMA_WRITE:
           done += do_dma_write(gpup, list, pos + done);
           renderer_dirty = 0;
@@ -849,6 +864,33 @@ static int do_set_interlace(struct psx_gpu *gpu,
   return sizeof(*cmd) / 4;
 }
 
+void gpu_async_set_field(struct psx_gpu *gpu, int mode, int i480, int d, int reset)
+{
+  struct psx_gpu_async *agpu = gpu->async;
+  union cmd_set_field cmd;
+
+  if (!agpu)
+    return;
+  if (RDPOS(agpu->idle) && agpu->pos_added == RDPOS(agpu->pos_used)) {
+    renderer_flush_queues();
+    renderer_set_field(mode, i480, d, reset);
+    return;
+  }
+  cmd.cmd = HTOLE32(FAKECMD_SET_FIELD << 24);
+  cmd.mode = mode;
+  cmd.i480 = i480;
+  cmd.d = d;
+  cmd.reset = reset;
+  do_add_with_wait(gpu->async, cmd.u32s, sizeof(cmd) / 4);
+}
+
+static int do_set_field(const union cmd_set_field *cmd)
+{
+  renderer_flush_queues();
+  renderer_set_field(cmd->mode, cmd->i480, cmd->d, cmd->reset);
+  return sizeof(*cmd) / 4;
+}
+
 static int do_dma_write(struct psx_gpu *gpu,
     const union cmd_dma_write *cmd, uint32_t pos)
 {
@@ -911,6 +953,9 @@ static int do_flip(const void *list)
 
   memcpy(&cmd, list, sizeof(cmd));
   renderer_flush_queues();
+  // the rows drawn last before this flip in queue order
+  if (cmd.frame.ilace)
+    cmd.frame.field = renderer_get_field();
   cmd.flip(&cmd.frame);
   return sizeof(cmd) / 4;
 }

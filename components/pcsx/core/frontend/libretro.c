@@ -859,6 +859,7 @@ struct rearmed_cbs pl_rearmed_cbs = {
    /* from psxcounters */
    .gpu_hcnt         = &hSyncCount,
    .gpu_frame_count  = &frame_counter,
+   .ilace_mode       = -1,
 };
 
 void pl_frame_limit(void)
@@ -2883,6 +2884,22 @@ static void update_variables(bool in_flight)
          pl_rearmed_cbs.scale_hires = 0;
       else if (strcmp(var.value, "enabled") == 0)
          pl_rearmed_cbs.scale_hires = 1;
+   }
+
+   var.key = "pcsx_rearmed_ilace_mode";
+   var.value = NULL;
+   pl_rearmed_cbs.ilace_mode = -1;
+
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+   {
+      if (strcmp(var.value, "progressive") == 0)
+         pl_rearmed_cbs.ilace_mode = 0;
+      else if (strcmp(var.value, "discard") == 0)
+         pl_rearmed_cbs.ilace_mode = 1;
+      else if (strcmp(var.value, "bob") == 0)
+         pl_rearmed_cbs.ilace_mode = 2;
+      else if (strcmp(var.value, "weave") == 0)
+         pl_rearmed_cbs.ilace_mode = 3;
    }
 
 #ifdef USE_ASYNC_GPU

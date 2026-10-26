@@ -53,11 +53,64 @@
 // do most divisions. With enough accuracy, this should be OK.
 #define USE_LINES_ALL_FIXED_PT_MATH
 
+// Bob and weave: lines draw only the rows of the drawn field. Pixels of other
+// rows are not drawn; Gouraud colors step over them.
+static PSD ilace_line_driver;
+
+static inline int ilace_line_row(const le16_t* pDst)
+{
+	return (int)((pDst - gpu_unai.vram) / FRAME_WIDTH);
+}
+
+static le16_t* gpuPixelSpanIlace(le16_t* pDst, uintptr_t data, ptrdiff_t incr, size_t len)
+{
+	// the drivers draw one pixel for len 0
+	size_t n = len ? len : 1;
+	do {
+		if ((ilace_line_row(pDst) ^ gpu_unai.inn.ilace_phase) & 1)
+			pDst += incr / 2;
+		else {
+			ilace_mark();
+			pDst = ilace_line_driver(pDst, data, incr, 1);
+		}
+	} while (--n);
+	return pDst;
+}
+
+static le16_t* gpuPixelSpanIlaceG(le16_t* pDst, uintptr_t data, ptrdiff_t incr, size_t len)
+{
+	struct GouraudColor *gc = (struct GouraudColor *)data;
+	size_t n = len ? len : 1;
+	do {
+		if ((ilace_line_row(pDst) ^ gpu_unai.inn.ilace_phase) & 1) {
+			gc->r += gc->r_incr;
+			gc->g += gc->g_incr;
+			gc->b += gc->b_incr;
+			pDst += incr / 2;
+		} else {
+			ilace_mark();
+			pDst = ilace_line_driver(pDst, data, incr, 1);
+		}
+	} while (--n);
+	return pDst;
+}
+
+static inline PSD ilace_line(PSD driver, int gouraud)
+{
+	if (!gpu_unai.ilace.lines)
+		return driver;
+	ilace_line_driver = driver;
+	return gouraud ? gpuPixelSpanIlaceG : gpuPixelSpanIlace;
+}
+
 //////////////////////
 // Flat-shaded line //
 //////////////////////
-void gpuDrawLineF(PtrUnion packet, const PSD gpuPixelSpanDriver)
+// IL: the bob and weave form
+template <bool IL = false>
+void gpuDrawLineF(PtrUnion packet, const PSD gpuPixelSpanDriverIn)
 {
+	const PSD gpuPixelSpanDriver = IL ? ilace_line(gpuPixelSpanDriverIn, 0) : gpuPixelSpanDriverIn;
 	int x0, y0, x1, y1;
 	int dx, dy;
 
@@ -299,8 +352,10 @@ void gpuDrawLineF(PtrUnion packet, const PSD gpuPixelSpanDriver)
 /////////////////////////
 // Gouraud-shaded line //
 /////////////////////////
-void gpuDrawLineG(PtrUnion packet, const PSD gpuPixelSpanDriver)
+template <bool IL = false>
+void gpuDrawLineG(PtrUnion packet, const PSD gpuPixelSpanDriverIn)
 {
+	const PSD gpuPixelSpanDriver = IL ? ilace_line(gpuPixelSpanDriverIn, 1) : gpuPixelSpanDriverIn;
 	int x0, y0, x1, y1;
 	int dx, dy, dr, dg, db;
 	u32 r0, g0, b0, r1, g1, b1;

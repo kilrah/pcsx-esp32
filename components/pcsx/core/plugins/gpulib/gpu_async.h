@@ -26,6 +26,7 @@ void gpu_async_sync_ecmds(struct psx_gpu *gpu);
 void gpu_async_try_delayed_flip(struct psx_gpu *gpu, int force);
 void gpu_async_notify_screen_change(struct psx_gpu *gpu);
 void gpu_async_set_interlace(struct psx_gpu *gpu, int enable, int is_odd);
+void gpu_async_set_field(struct psx_gpu *gpu, int mode, int i480, int d, int reset);
 struct pl_vout_frame;
 void gpu_async_flip(struct psx_gpu *gpu,
       void (*flip)(const struct pl_vout_frame *frame), const struct pl_vout_frame *frame);
@@ -44,6 +45,7 @@ void gpu_async_flip(struct psx_gpu *gpu,
 #define gpu_async_try_delayed_flip(gpu, force)
 #define gpu_async_notify_screen_change(gpu)
 #define gpu_async_set_interlace(gpu, enable, is_odd)
+#define gpu_async_set_field(gpu, mode, i480, d, reset)
 #define gpu_async_flip(gpu, flip, frame) (void)(frame)
 
 #endif

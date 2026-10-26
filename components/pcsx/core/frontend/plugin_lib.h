@@ -56,6 +56,9 @@ struct pl_vout_frame {
 	int mode_w;		// pl_vout_set_mode raw_w
 	int downscale;		// hires modes are drawn without odd lines
 	unsigned int frame;	// gpu_frame_count when requested
+	int ilace;		// 480-line interlaced frame
+	int ilace_mode;		// enum gpu_ilace_mode in use
+	int field;		// VRAM row parity drawn last (ilace frames)
 };
 
 struct rearmed_cbs {
@@ -129,6 +132,8 @@ struct rearmed_cbs {
 	// if set, threaded rendering converts frames on its thread, in order
 	// with drawing, instead of pl_vout_flip on the emulation thread
 	void  (*pl_vout_flip_async)(const struct pl_vout_frame *frame);
+	// 480-line mode: enum gpu_ilace_mode (-1: discard with scale_hires, else progressive)
+	int ilace_mode;
 };
 
 extern struct rearmed_cbs pl_rearmed_cbs;

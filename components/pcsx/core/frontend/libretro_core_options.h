@@ -525,6 +525,23 @@ struct retro_core_option_v2_definition option_defs_us[] = {
 #endif
    },
    {
+      "pcsx_rearmed_ilace_mode",
+      "480-line Interlace",
+      NULL,
+      "Rows drawn in 480-line interlaced modes. Auto: discard with Hi-Res Downscaling, else progressive. Progressive: all rows. Discard: even rows. Bob: the rows of the selected field, shown alone. Weave: the console's field drawing, both fields shown.",
+      NULL,
+      "video",
+      {
+         { "auto",        NULL },
+         { "progressive", NULL },
+         { "discard",     NULL },
+         { "bob",         NULL },
+         { "weave",       NULL },
+         { NULL, NULL},
+      },
+      "auto",
+   },
+   {
       "pcsx_rearmed_gpu_slow_llists",
       "(GPU) Slow linked list processing",
       NULL,

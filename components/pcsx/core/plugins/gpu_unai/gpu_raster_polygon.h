@@ -243,9 +243,11 @@ static bool polyUseTriangle(const PolyVertex *vbuf, int tri_num, const PolyVerte
 /*----------------------------------------------------------------------
 gpuDrawPolyF - Flat-shaded, untextured poly
 ----------------------------------------------------------------------*/
+template <bool IL = false>
 void gpuDrawPolyF(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad,
 	PolyType ptype = POLYTYPE_F)
 {
+	bool drew = false;
 	// Set up bgr555 color to be used across calls in inner driver
 	gpu_unai.inn.PixelData = GPU_RGB16(le32_to_u32(packet.U4[0]));
 
@@ -374,31 +376,36 @@ void gpuDrawPolyF(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad
 
 			le16_t* PixelBase = &gpu_unai.vram[FRAME_OFFSET(0, ya)];
 			int li=gpu_unai.inn.ilace_mask;
+			int lp=IL ? gpu_unai.inn.ilace_phase : 0;
 			int pi=(ProgressiveInterlaceEnabled()?(gpu_unai.inn.ilace_mask+1):0);
 			int pif=(ProgressiveInterlaceEnabled()?(gpu_unai.prog_ilace_flag?(gpu_unai.inn.ilace_mask+1):0):1);
 
 			for (; loop1; --loop1, ya++, PixelBase += FRAME_WIDTH,
 					x3 += dx3, x4 += dx4 )
 			{
-				if (ya&li) continue;
+				if ((ya^lp)&li) continue;
 				if ((ya&pi)==pif) continue;
 
 				xa = FixedCeilToInt(x3);  xb = FixedCeilToInt(x4);
 				if ((xmin - xa) > 0) xa = xmin;
 				if (xb > xmax) xb = xmax;
 				if ((xb - xa) > 0)
-					gpuPolySpanDriver(gpu_unai, PixelBase + xa, (xb - xa), ya);
+					{ if (IL) drew = true; gpuPolySpanDriver(gpu_unai, PixelBase + xa, (xb - xa), ya); }
 			}
 		}
 	} while (++cur_pass < total_passes);
+	if (IL && drew)
+		ilace_mark();
 }
 
 /*----------------------------------------------------------------------
 gpuDrawPolyFT - Flat-shaded, textured poly
 ----------------------------------------------------------------------*/
+template <bool IL = false>
 void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_quad,
 	PolyType ptype = POLYTYPE_FT)
 {
+	bool drew = false;
 	// r8/g8/b8 used if texture-blending & dithering is applied (24-bit light)
 	gpu_unai.inn.r8 = packet.U1[0];
 	gpu_unai.inn.g8 = packet.U1[1];
@@ -434,7 +441,15 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 		c.skip = gpu_unai.inn.ilace_mask;
 		c.stride = ptype & POLYATTR_GOURAUD ? 12 : 8;
 		c.kind = ft_kind;
-		if (unai_poly_ft(&c, (unai_poly_inn *)&gpu_unai.inn, gpu_unai.DitherLut16))
+		if (IL) {
+			c.phase = gpu_unai.inn.ilace_phase;
+			int done = unai_poly_ft_il(&c, (unai_poly_inn *)&gpu_unai.inn, gpu_unai.DitherLut16);
+			if (done) {
+				if (done > 1)
+					ilace_mark();
+				return;
+			}
+		} else if (unai_poly_ft(&c, (unai_poly_inn *)&gpu_unai.inn, gpu_unai.DitherLut16))
 			return;
 	}
 #endif
@@ -722,6 +737,7 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 
 			le16_t* PixelBase = &gpu_unai.vram[FRAME_OFFSET(0, ya)];
 			int li=gpu_unai.inn.ilace_mask;
+			int lp=IL ? gpu_unai.inn.ilace_phase : 0;
 			int pi=(ProgressiveInterlaceEnabled()?(gpu_unai.inn.ilace_mask+1):0);
 			int pif=(ProgressiveInterlaceEnabled()?(gpu_unai.prog_ilace_flag?(gpu_unai.inn.ilace_mask+1):0):1);
 
@@ -731,7 +747,16 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 				s32 crow = gpu_unai.clut_y;
 				struct unai_poly_rows r = { (uint16_t *)PixelBase, ya, loop1, x3, dx3, x4, dx4,
 					u3, du3, v3, dv3, xmin, xmax, (uint32_t)li };
-				if ((crow < ya || crow >= ya + loop1) &&
+				if (IL) {
+					struct unai_poly_rows_il ri = { r, (uint32_t)lp };
+					int done;
+					if ((crow < ya || crow >= ya + loop1) &&
+					    (done = unai_poly_4bpp_ld_rows_il(&ri, (const unai_poly_inn *)&gpu_unai.inn,
+					      gpu_unai.DitherLut16))) {
+						drew |= done > 1;
+						continue;
+					}
+				} else if ((crow < ya || crow >= ya + loop1) &&
 				    unai_poly_4bpp_ld_rows(&r, (const unai_poly_inn *)&gpu_unai.inn,
 				      gpu_unai.DitherLut16))
 					continue;
@@ -741,7 +766,7 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 					x3 += dx3, x4 += dx4,
 					u3 += du3, v3 += dv3 )
 			{
-				if (ya&li) continue;
+				if ((ya^lp)&li) continue;
 				if ((ya&pi)==pif) continue;
 
 				u32 u4, v4;
@@ -770,17 +795,21 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 
 				if (xb > xmax) xb = xmax;
 				if ((xb - xa) > 0)
-					gpuPolySpanDriver(gpu_unai, PixelBase + xa, (xb - xa), ya);
+					{ if (IL) drew = true; gpuPolySpanDriver(gpu_unai, PixelBase + xa, (xb - xa), ya); }
 			}
 		}
 	} while (++cur_pass < total_passes);
+	if (IL && drew)
+		ilace_mark();
 }
 
 /*----------------------------------------------------------------------
 gpuDrawPolyG - Gouraud-shaded, untextured poly
 ----------------------------------------------------------------------*/
+template <bool IL = false>
 void gpuDrawPolyG(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad)
 {
+	bool drew = false;
 	PolyVertex vbuf[4];
 	polyInitVertexBuffer(vbuf, packet, POLYTYPE_G, is_quad);
 
@@ -1080,6 +1109,7 @@ void gpuDrawPolyG(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad
 
 			le16_t* PixelBase = &gpu_unai.vram[FRAME_OFFSET(0, ya)];
 			int li=gpu_unai.inn.ilace_mask;
+			int lp=IL ? gpu_unai.inn.ilace_phase : 0;
 			int pi=(ProgressiveInterlaceEnabled()?(gpu_unai.inn.ilace_mask+1):0);
 			int pif=(ProgressiveInterlaceEnabled()?(gpu_unai.prog_ilace_flag?(gpu_unai.inn.ilace_mask+1):0):1);
 
@@ -1087,7 +1117,7 @@ void gpuDrawPolyG(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad
 					x3 += dx3, x4 += dx4,
 					r3 += dr3, g3 += dg3, b3 += db3 )
 			{
-				if (ya&li) continue;
+				if ((ya^lp)&li) continue;
 				if ((ya&pi)==pif) continue;
 
 				u32 r4, g4, b4;
@@ -1119,17 +1149,21 @@ void gpuDrawPolyG(const PtrUnion packet, const PP gpuPolySpanDriver, u32 is_quad
 
 				if (xb > xmax) xb = xmax;
 				if ((xb - xa) > 0)
-					gpuPolySpanDriver(gpu_unai, PixelBase + xa, (xb - xa), ya);
+					{ if (IL) drew = true; gpuPolySpanDriver(gpu_unai, PixelBase + xa, (xb - xa), ya); }
 			}
 		}
 	} while (++cur_pass < total_passes);
+	if (IL && drew)
+		ilace_mark();
 }
 
 /*----------------------------------------------------------------------
 gpuDrawPolyGT - Gouraud-shaded, textured poly
 ----------------------------------------------------------------------*/
+template <bool IL = false>
 void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_quad)
 {
+	bool drew = false;
 #if defined(PCSX_UNAI_FAST_POLYS) && defined(PCSX_UNAI_ROWS_ASM)
 	// Port setup and rows for Gouraud textured 4 bpp polygons whose texels
 	// and CLUT need no logical reads (page x <= 960)
@@ -1149,7 +1183,13 @@ void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 		c.off_y = gpu_unai.DrawingOffset[1];
 		c.skip = gpu_unai.inn.ilace_mask;
 		c.inn = (unai_poly_inn *)&gpu_unai.inn;
-		unai_poly_gt(&c, gpu_unai.DitherLut32);
+		if (IL) {
+			c.phase = gpu_unai.inn.ilace_phase;
+			unai_poly_gt_il(&c, gpu_unai.DitherLut32);
+			if (c.drew)
+				ilace_mark();
+		} else
+			unai_poly_gt(&c, gpu_unai.DitherLut32);
 		return;
 	}
 #endif
@@ -1504,6 +1544,7 @@ void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 
 			le16_t* PixelBase = &gpu_unai.vram[FRAME_OFFSET(0, ya)];
 			int li=gpu_unai.inn.ilace_mask;
+			int lp=IL ? gpu_unai.inn.ilace_phase : 0;
 			int pi=(ProgressiveInterlaceEnabled()?(gpu_unai.inn.ilace_mask+1):0);
 			int pif=(ProgressiveInterlaceEnabled()?(gpu_unai.prog_ilace_flag?(gpu_unai.inn.ilace_mask+1):0):1);
 
@@ -1511,7 +1552,7 @@ void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 #ifdef PCSX_UNAI_FAST_POLYS
 			// Step over the rows that interlace skips
 			if (li == 1 && !pi) {
-				if (ya & 1) {
+				if ((ya ^ lp) & 1) {
 					if (!--loop1)
 						continue;
 					++ya; PixelBase += FRAME_WIDTH;
@@ -1529,7 +1570,7 @@ void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 					u3 += su3, v3 += sv3,
 					r3 += sr3, g3 += sg3, b3 += sb3 )
 			{
-				if (ya&li) continue;
+				if ((ya^lp)&li) continue;
 				if ((ya&pi)==pif) continue;
 
 				u32 u4, v4;
@@ -1571,10 +1612,12 @@ void gpuDrawPolyGT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 
 				if (xb > xmax) xb = xmax;
 				if ((xb - xa) > 0)
-					gpuPolySpanDriver(gpu_unai, PixelBase + xa, (xb - xa), ya);
+					{ if (IL) drew = true; gpuPolySpanDriver(gpu_unai, PixelBase + xa, (xb - xa), ya); }
 			}
 		}
 	} while (++cur_pass < total_passes);
+	if (IL && drew)
+		ilace_mark();
 }
 
 #endif /* __GPU_UNAI_GPU_RASTER_POLYGON_H__ */

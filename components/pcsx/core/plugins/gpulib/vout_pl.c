@@ -101,8 +101,10 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
     src_x2 *= 2;
   }
 
-  // gpu_unai skips drawing odd lines
-  if (h > 256 && gpu->state.downscale_enable && (src_y & 1))
+  // gpu_unai skips drawing odd lines; for queued 480i frames the frontend
+  // picks the rows from the frame's field
+  if (h > 256 && gpu->state.downscale_enable && (src_y & 1)
+      && !(vout_flip_is_async(gpu) && gpu_ilace_i480(gpu)))
     src_y++;
 
   offset = (src_y * VRAM_STRIDE + src_x) * 2;
@@ -114,6 +116,7 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
       x, y, w, h, gpu->state.dims_changed,
       gpu->state.w_out_old, gpu->state.h_out_old, gpu->screen.hres,
       gpu->state.downscale_enable, *gpu->state.frame_count,
+      gpu_ilace_i480(gpu), gpu_ilace_mode(gpu), 0,
     };
     gpu_async_flip(gpu, cbs->pl_vout_flip_async, &frame);
   }
@@ -146,6 +149,7 @@ void vout_blank(struct psx_gpu *gpu)
       NULL, 0, !!(gpu->status & PSX_GPU_STATUS_RGB24), 0, 0, w, h, 0,
       gpu->state.w_out_old, gpu->state.h_out_old, gpu->screen.hres,
       gpu->state.downscale_enable, *gpu->state.frame_count,
+      0, gpu_ilace_mode(gpu), 0,
     };
     gpu_async_flip(gpu, cbs->pl_vout_flip_async, &frame);
   }

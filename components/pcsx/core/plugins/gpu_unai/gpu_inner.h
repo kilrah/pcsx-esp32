@@ -309,10 +309,19 @@ static noinline void gpuTileDriverFn(le16_t *pDst, u16 data, u32 count,
 #ifdef PCSX_UNAI_FAST_FILL
 	// Plain fills may go to other hardware
 	if (!CF_MASKCHECK && !CF_BLEND && unai_fill && !ProgressiveInterlaceEnabled() &&
-	    gpu_unai.inn.ilace_mask <= 1 &&
-	    unai_fill((uint16_t *)gpu_unai.vram, pDst - gpu_unai.vram - FRAME_OFFSET(0, inn.y0), inn.y0, count,
-	      inn.y1 - inn.y0, CF_MASKSET ? data | 0x8000 : data, gpu_unai.inn.ilace_mask + 1))
-		return;
+	    gpu_unai.inn.ilace_mask <= 1) {
+		int x = pDst - gpu_unai.vram - FRAME_OFFSET(0, inn.y0), y = inn.y0;
+		// Odd bob fields start one row above inn.y0: with step 2, column
+		// x + stride of row y - 1 is column x of row y
+		if (x < 0) {
+			x += FRAME_OFFSET(0, 2);
+			y -= 2;
+		}
+		if ((x < FRAME_WIDTH || gpu_unai.inn.ilace_mask) &&
+		    unai_fill((uint16_t *)gpu_unai.vram, x, y, count, inn.y1 - inn.y0,
+		      CF_MASKSET ? data | 0x8000 : data, gpu_unai.inn.ilace_mask + 1))
+			return;
+	}
 #endif
 	const int li=gpu_unai.inn.ilace_mask;
 	const int pi=(ProgressiveInterlaceEnabled()?(gpu_unai.inn.ilace_mask+1):0);

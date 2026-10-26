@@ -24,6 +24,9 @@
 ///////////////////////////////////////////////////////////////////////////////
 //  GPU internal sprite drawing functions
 
+// IL: the bob and weave forms. The drivers skip rows with y & ilace_mask, so
+// for phase 1 they get the rows one down.
+template <bool IL = false>
 void gpuDrawS(PtrUnion packet, const PS gpuSpriteDriver, s32 *w_out, s32 *h_out)
 {
 	s32 x0, x1, y0, y1;
@@ -73,6 +76,13 @@ void gpuDrawS(PtrUnion packet, const PS gpuSpriteDriver, s32 *w_out, s32 *h_out)
 	gpu_unai.inn.v = v0;
 	gpu_unai.inn.y0 = y0;
 	gpu_unai.inn.y1 = y1;
+	if (IL && gpu_unai.ilace.lines) {
+		const int p = gpu_unai.inn.ilace_phase;
+		if (y1 - y0 >= 2 || !((y0 ^ p) & 1))
+			ilace_mark();
+		gpu_unai.inn.y0 = y0 + p;
+		gpu_unai.inn.y1 = y1 + p;
+	}
 #ifdef PCSX_VRAM_STRIDE
 	// Port: the logical span when the texels pass column 1023
 	logicalSpriteDriver(gpuSpriteDriver, u0, u0 + x1 - 1, v0, v0 + y1 - y0 - 1)
@@ -82,6 +92,7 @@ void gpuDrawS(PtrUnion packet, const PS gpuSpriteDriver, s32 *w_out, s32 *h_out)
 #endif
 }
 
+template <bool IL = false>
 void gpuDrawT(PtrUnion packet, const PT gpuTileDriver, s32 *w_out, s32 *h_out)
 {
 	s32 x0, x1, y0, y1;
@@ -115,6 +126,15 @@ void gpuDrawT(PtrUnion packet, const PT gpuTileDriver, s32 *w_out, s32 *h_out)
 
 	gpu_unai.inn.y0 = y0;
 	gpu_unai.inn.y1 = y1;
+	if (IL && gpu_unai.ilace.lines) {
+		const int p = gpu_unai.inn.ilace_phase;
+		if (y1 - y0 >= 2 || !((y0 ^ p) & 1))
+			ilace_mark();
+		if (p) {
+			gpu_unai.inn.y0 = y0 + 1;
+			gpu_unai.inn.y1 = y1 + 1;
+		}
+	}
 	gpuTileDriver(Pixel, Data, x1, gpu_unai.inn);
 }
 

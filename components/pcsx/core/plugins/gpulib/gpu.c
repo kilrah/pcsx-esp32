@@ -70,6 +70,8 @@ static noinline void do_cmd_reset(struct psx_gpu *gpu)
   gpu->dma.h = 0;
 }
 
+static void ilace_send(struct psx_gpu *gpu, int reset);
+
 static noinline void do_reset(struct psx_gpu *gpu)
 {
   unsigned int i;
@@ -91,6 +93,8 @@ static noinline void do_reset(struct psx_gpu *gpu)
   gpu->screen.y1 = 0x010, gpu->screen.y2 = 0x010+240;
   renderer_sync_ecmds(gpu->ex_regs);
   renderer_notify_screen_change(&gpu->screen);
+  gpu->state.ilace_f = gpu->state.ilace_d = 0;
+  ilace_send(gpu, 1);
   gpu_async_sync_ecmds(gpu);
 }
 
@@ -347,6 +351,7 @@ long GPUinit(void)
   gpu.zero = 0;
   gpu.state.frame_count = &gpu.zero;
   gpu.state.hcnt = &gpu.zero;
+  gpu.state.ilace_mode = GPU_ILACE_AUTO;
   gpu.cmd_len = 0;
   do_reset(&gpu);
 
@@ -383,6 +388,15 @@ void GPUwriteStatus(uint32_t data)
     if (cmd > 1 && cmd != 5 && gpu.regs[cmd] == data)
       return;
     gpu.regs[cmd] = data;
+  }
+
+  // bob and weave in 480i: commands written before a display start or mode
+  // change are drawn with the field state they were sent under (a change into
+  // 480i flushes in ilace_send)
+  if ((cmd == 0x05 || cmd == 0x08) && gpu.cmd_len > 0 &&
+      gpu_ilace_mode(&gpu) >= GPU_ILACE_BOB && gpu_ilace_i480(&gpu)) {
+    flush_cmd_buffer(&gpu);
+    sync_ecmds_status_bits(&gpu);
   }
 
   switch (cmd) {
@@ -454,6 +468,8 @@ void GPUwriteStatus(uint32_t data)
         gpu_async_notify_screen_change(&gpu);
       else
         renderer_notify_screen_change(&gpu.screen);
+      // 240/480 changes reach the renderer in order with the drawing
+      ilace_send(&gpu, 0);
       break;
     default:
       if ((cmd & 0xf0) == 0x10)
@@ -1122,6 +1138,8 @@ long GPUfreeze(uint32_t type, GPUFreeze_t *freeze, uint16_t **vram_ptr)
       renderer_sync_ecmds(gpu.ex_regs);
       renderer_update_caches(0, 0, 1024, 512, 0);
       gpu_async_sync_ecmds(&gpu);
+      gpu.state.ilace_f = gpu.state.ilace_d = 0;
+      ilace_send(&gpu, 1);
       break;
   }
 
@@ -1221,6 +1239,48 @@ void GPUvBlank(int is_vblank, int lcf)
   }
   if ((!is_vblank) == gpu.state.use_alternative_flip)
     GPUupdateLace();
+
+  // after the present: the field shown next; GPUSTAT bit 31 is not changed here
+  if (!is_vblank)
+    gpu.state.ilace_f = lcf;
+  gpu.state.ilace_d = gpu_ilace_i480(&gpu) ? gpu.state.ilace_f ^ !!is_vblank : 0;
+  ilace_send(&gpu, 0);
+}
+
+int gpu_ilace_i480(const struct psx_gpu *gpu)
+{
+  const uint32_t bits = PSX_GPU_STATUS_DHEIGHT | PSX_GPU_STATUS_INTERLACE;
+  return (gpu->status & bits) == bits;
+}
+
+// the mode the renderer uses, auto resolved
+int gpu_ilace_mode(const struct psx_gpu *gpu)
+{
+  if (gpu->state.ilace_mode != GPU_ILACE_AUTO)
+    return gpu->state.ilace_mode;
+  return gpu->state.downscale_enable ? GPU_ILACE_DISCARD : GPU_ILACE_PROGRESSIVE;
+}
+
+// renderer field state in queue order, when it changed (or on reset)
+static void ilace_send(struct psx_gpu *gpu, int reset)
+{
+  int i480 = gpu_ilace_i480(gpu);
+  int mode = gpu_ilace_mode(gpu);
+  // only bob and weave use the displayed field; the others send no change per frame
+  int d = (mode == GPU_ILACE_BOB || mode == GPU_ILACE_WEAVE) ? gpu->state.ilace_d : 0;
+  int sent = ((gpu->state.ilace_mode + 1) << 2) | (i480 << 1) | d;
+
+  if (!reset && sent == gpu->state.ilace_sent)
+    return;
+  gpu->state.ilace_sent = sent;
+  if (gpu->cmd_len > 0) {
+    flush_cmd_buffer(gpu);
+    sync_ecmds_status_bits(gpu);
+  }
+  if (gpu_async_enabled(gpu))
+    gpu_async_set_field(gpu, gpu->state.ilace_mode, i480, d, reset);
+  else
+    renderer_set_field(gpu->state.ilace_mode, i480, d, reset);
 }
 
 void GPUgetScreenInfo(int *y, int *base_hres)
@@ -1248,6 +1308,9 @@ void GPUrearmedCallbacks(const struct rearmed_cbs *cbs)
   gpu.state.enhancement_enable = cbs->gpu_neon.enhancement_enable;
   gpu.state.enhancement_active = 0;
   gpu.state.downscale_enable = cbs->scale_hires;
+  // read between frames, after the present
+  gpu.state.ilace_mode = cbs->ilace_mode;
+  ilace_send(&gpu, 0);
   gpu.state.use_alternative_flip = cbs->alt_flip;
   gpu.state.screen_centering_type_default = cbs->screen_centering_type_default;
   if (gpu.state.screen_centering_type != cbs->screen_centering_type

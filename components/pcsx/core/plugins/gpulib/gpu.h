@@ -59,6 +59,15 @@ extern "C" {
 #define PSX_GPU_STATUS_DMA(x)		((x) << 29)
 #define PSX_GPU_STATUS_DMA_MASK		(BIT(29) | BIT(30))
 
+// 480-line interlaced modes (rows the renderer draws)
+enum gpu_ilace_mode {
+  GPU_ILACE_AUTO = -1,
+  GPU_ILACE_PROGRESSIVE,
+  GPU_ILACE_DISCARD,
+  GPU_ILACE_BOB,
+  GPU_ILACE_WEAVE,
+};
+
 struct psx_gpu_async;
 
 struct psx_gpu_screen {
@@ -112,6 +121,10 @@ struct psx_gpu {
     short screen_centering_x;
     short screen_centering_y;
     int screen_centering_h_adj;
+    signed char ilace_mode;             // enum gpu_ilace_mode in use
+    unsigned char ilace_f;              // field of the current frame
+    unsigned char ilace_d;              // displayed field the renderer skips
+    int ilace_sent;                     // last renderer_set_field() arguments
   } state;
   struct {
     int32_t set:3; /* -1 auto, 0 off, 1-3 fixed */
@@ -153,6 +166,12 @@ void renderer_sync_ecmds(uint32_t * ecmds);
 void renderer_update_caches(int x, int y, int w, int h, int state_changed);
 void renderer_flush_queues(void);
 void renderer_set_interlace(int enable, int is_odd);
+// mode, 480i, displayed field; reset also clears the last drawn field
+void renderer_set_field(int mode, int i480, int d, int reset);
+int  renderer_get_field(void);
+
+int gpu_ilace_i480(const struct psx_gpu *gpu);
+int gpu_ilace_mode(const struct psx_gpu *gpu);
 void renderer_set_config(const struct rearmed_cbs *config);
 void renderer_notify_screen_change(const struct psx_gpu_screen *screen);
 

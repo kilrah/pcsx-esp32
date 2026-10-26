@@ -84,6 +84,7 @@ int renderer_init(void)
   // present in latest PCSX4ALL sources we were using.
   //gpu_unai.config.enableAbbeyHack = gpu_unai_config_ext.abe_hack;
   gpu_unai.inn.ilace_mask = gpu_unai.config.ilace_force;
+  gpu_unai.ilace.mode = GPU_ILACE_AUTO;
 
 #if defined(GPU_UNAI_USE_INT_DIV_MULTINV) || (!defined(GPU_UNAI_NO_OLD) && !defined(GPU_UNAI_USE_FLOATMATH))
   // s_invTable
@@ -109,14 +110,58 @@ void renderer_finish(void)
 {
 }
 
+// Rows y with ((y ^ ilace_phase) & ilace_mask) != 0 are not drawn. Bob and weave
+// skip the displayed field (weave only with GP0(E1h) bit 10 clear). Kept out of
+// line so gpuGP0Cmd_0xEx() stays inlined in the command loops.
+static noinline __attribute__((cold)) void ilace_update(void)
+{
+  int m = gpu_unai.config.ilace_force, p = 0;
+
+  gpu_unai.ilace.track = gpu_unai.ilace.i480 &&
+    (gpu_unai.ilace.mode == GPU_ILACE_BOB || gpu_unai.ilace.mode == GPU_ILACE_WEAVE);
+  gpu_unai.ilace.lines = 0;
+  switch (gpu_unai.ilace.mode) {
+  case GPU_ILACE_PROGRESSIVE:
+    break;
+  case GPU_ILACE_BOB:
+  case GPU_ILACE_WEAVE:
+    if (gpu_unai.ilace.i480 && (gpu_unai.ilace.mode == GPU_ILACE_BOB || !(gpu_unai.GPU_GP1 & 0x400))) {
+      m = 1;
+      p = (gpu_unai.ilace.src_y ^ gpu_unai.ilace.d ^ 1) & 1;
+      gpu_unai.ilace.lines = 1;
+    }
+    break;
+  case GPU_ILACE_DISCARD:
+    m |= gpu_unai.ilace.i480;
+    break;
+  default:
+    if (gpu.state.downscale_enable)
+      m |= gpu_unai.ilace.i480;
+    break;
+  }
+  gpu_unai.inn.ilace_mask = m;
+  gpu_unai.inn.ilace_phase = p;
+}
+
+void renderer_set_field(int mode, int i480, int d, int reset)
+{
+  gpu_unai.ilace.mode = mode;
+  gpu_unai.ilace.i480 = i480;
+  gpu_unai.ilace.d = d;
+  if (reset)
+    gpu_unai.ilace.last = 0;
+  ilace_update();
+}
+
+int renderer_get_field(void)
+{
+  return gpu_unai.ilace.last;
+}
+
 void renderer_notify_screen_change(const struct psx_gpu_screen *screen)
 {
-  gpu_unai.inn.ilace_mask = gpu_unai.config.ilace_force;
-
-  if (gpu.state.downscale_enable)
-  {
-    gpu_unai.inn.ilace_mask |= !!(gpu.status & PSX_GPU_STATUS_INTERLACE);
-  }
+  gpu_unai.ilace.src_y = screen->src_y & 1;
+  ilace_update();
 
   /*
   printf("res change hres: %d   vres: %d   depth: %d   ilace_mask: %d\n",
@@ -126,8 +171,8 @@ void renderer_notify_screen_change(const struct psx_gpu_screen *screen)
 }
 
 #ifdef USE_GPULIB
-// Handles GP0 draw settings commands 0xE1...0xE6
-static void gpuGP0Cmd_0xEx(gpu_unai_t &gpu_unai, u32 cmd_word)
+// Handles GP0 draw settings commands 0xE1...0xE6; inlined in both command loops
+static inline __attribute__((always_inline)) void gpuGP0Cmd_0xEx(gpu_unai_t &gpu_unai, u32 cmd_word)
 {
   // Assume incoming GP0 command is 0xE1..0xE6, convert to 1..6
   u8 num = (cmd_word >> 24) & 7;
@@ -139,6 +184,8 @@ static void gpuGP0Cmd_0xEx(gpu_unai_t &gpu_unai, u32 cmd_word)
       if (cur_texpage != new_texpage) {
         gpu_unai.GPU_GP1 = (gpu_unai.GPU_GP1 & ~0x7FF) | new_texpage;
         gpuSetTexture(gpu_unai.GPU_GP1);
+        if ((cur_texpage ^ new_texpage) & 0x400)
+          ilace_update();
       }
     } break;
 
@@ -200,6 +247,7 @@ static inline bool need_lighting(u32 rgb_raw)
   return (rgb_raw & HTOLE32(0xF8F8F8)) != HTOLE32(0x808080);
 }
 
+template <bool IL>
 static inline void textured_sprite(int &cpu_cycles_sum, int &cpu_cycles)
 {
   u32 PRIM = le32_to_u32(gpu_unai.PacketBuffer.U4[0]) >> 24;
@@ -223,7 +271,7 @@ static inline void textured_sprite(int &cpu_cycles_sum, int &cpu_cycles)
     driver_idx |= Lighting;
   PS driver = gpuSpriteDrivers[driver_idx];
   PtrUnion packet = { .ptr = (void*)&gpu_unai.PacketBuffer };
-  gpuDrawS(packet, driver, &w, &h);
+  gpuDrawS<IL>(packet, driver, &w, &h);
   gput_sum(cpu_cycles_sum, cpu_cycles, gput_sprite(w, h));
 }
 
@@ -256,7 +304,9 @@ static inline void poly_set_texture(u32 tpage)
   }
 }
 
-int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
+// IL: the commands in their bob and weave forms, which set ilace.last
+template <bool IL>
+static inline __attribute__((always_inline)) int do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
  int *cycles_sum_out, int *cycles_last, int *last_cmd)
 {
   int cpu_cycles_sum = 0, cpu_cycles = *cycles_last;
@@ -264,11 +314,6 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
   le32_t *list = (le32_t *)list_;
   le32_t *list_start = list;
   le32_t *list_end = list + list_len;
-
-  if (IS_OLD_RENDERER()) {
-    return oldunai_do_cmd_list(list_, list_len, ex_regs,
-             cycles_sum_out, cycles_last, last_cmd);
-  }
 
   for (; list < list_end; list += 1 + len)
   {
@@ -294,7 +339,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
     switch (cmd)
     {
       case 0x02:
-        gpuClearImage(packet);
+        gpuClearImage<IL>(packet);
         gput_sum(cpu_cycles_sum, cpu_cycles,
            gput_fill(le16_to_s16(packet.U2[4]) & 0x3ff, le16_to_s16(packet.U2[5]) & 0x1ff));
         break;
@@ -307,7 +352,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           Blending_Mode |
           gpu_unai.Masking | Blending | gpu_unai.PixelMSB
         ];
-        gpuDrawPolyF(packet, driver, false);
+        gpuDrawPolyF<IL>(packet, driver, false);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_poly_base());
       } break;
 
@@ -331,7 +376,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         }
 
         PP driver = gpuPolySpanDrivers[driver_idx];
-        gpuDrawPolyFT(packet, driver, false);
+        gpuDrawPolyFT<IL>(packet, driver, false);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_poly_base_t());
       } break;
 
@@ -343,7 +388,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           Blending_Mode |
           gpu_unai.Masking | Blending | gpu_unai.PixelMSB
         ];
-        gpuDrawPolyF(packet, driver, true); // is_quad = true
+        gpuDrawPolyF<IL>(packet, driver, true); // is_quad = true
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_quad_base());
       } break;
 
@@ -360,7 +405,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         {
           poly_clut = ~0u;  // textured_sprite() sets the CLUT
           for (i = 0;; ) {
-            textured_sprite(cpu_cycles_sum, cpu_cycles);
+            textured_sprite<IL>(cpu_cycles_sum, cpu_cycles);
             if (++i >= simplified_count)
               break;
             memcpy(&gpu_unai.PacketBuffer.U4[0], &gpu_unai.PacketBuffer.U4[i * 4], 16);
@@ -382,7 +427,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         }
 
         PP driver = gpuPolySpanDrivers[driver_idx];
-        gpuDrawPolyFT(packet, driver, true); // is_quad = true
+        gpuDrawPolyFT<IL>(packet, driver, true); // is_quad = true
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_quad_base_t());
       } break;
 
@@ -409,9 +454,9 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           gpu_unai.Masking | Blending | gouraud | gpu_unai.PixelMSB
         ];
         if (gouraud)
-          gpuDrawPolyG(packet, driver, false);
+          gpuDrawPolyG<IL>(packet, driver, false);
         else
-          gpuDrawPolyF(packet, driver, false, POLYTYPE_G);
+          gpuDrawPolyF<IL>(packet, driver, false, POLYTYPE_G);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_poly_base_g());
       } break;
 
@@ -440,9 +485,9 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           gpu_unai.Masking | Blending | gouraud | lighting | gpu_unai.PixelMSB
         ];
         if (gouraud)
-          gpuDrawPolyGT(packet, driver, false); // is_quad = true
+          gpuDrawPolyGT<IL>(packet, driver, false); // is_quad = true
         else
-          gpuDrawPolyFT(packet, driver, false, POLYTYPE_GT);
+          gpuDrawPolyFT<IL>(packet, driver, false, POLYTYPE_GT);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_poly_base_gt());
       } break;
 
@@ -466,9 +511,9 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           gpu_unai.Masking | Blending | gouraud | gpu_unai.PixelMSB
         ];
         if (gouraud)
-          gpuDrawPolyG(packet, driver, true); // is_quad = true
+          gpuDrawPolyG<IL>(packet, driver, true); // is_quad = true
         else
-          gpuDrawPolyF(packet, driver, true, POLYTYPE_G);
+          gpuDrawPolyF<IL>(packet, driver, true, POLYTYPE_G);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_quad_base_g());
       } break;
 
@@ -485,7 +530,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         {
           poly_clut = ~0u;  // textured_sprite() sets the CLUT
           for (i = 0;; ) {
-            textured_sprite(cpu_cycles_sum, cpu_cycles);
+            textured_sprite<IL>(cpu_cycles_sum, cpu_cycles);
             if (++i >= simplified_count)
               break;
             memcpy(&gpu_unai.PacketBuffer.U4[0], &gpu_unai.PacketBuffer.U4[i * 4], 16);
@@ -511,9 +556,9 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           gpu_unai.Masking | Blending | gouraud | lighting | gpu_unai.PixelMSB
         ];
         if (gouraud)
-          gpuDrawPolyGT(packet, driver, true); // is_quad = true
+          gpuDrawPolyGT<IL>(packet, driver, true); // is_quad = true
         else
-          gpuDrawPolyFT(packet, driver, true, POLYTYPE_GT);
+          gpuDrawPolyFT<IL>(packet, driver, true, POLYTYPE_GT);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_quad_base_gt());
       } break;
 
@@ -524,7 +569,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         // Shift index right by one, as untextured prims don't use lighting
         u32 driver_idx = (Blending_Mode | gpu_unai.Masking | Blending | (gpu_unai.PixelMSB>>3)) >> 1;
         PSD driver = gpuPixelSpanDrivers[driver_idx];
-        gpuDrawLineF(packet, driver);
+        gpuDrawLineF<IL>(packet, driver);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_line(0));
       } break;
 
@@ -535,13 +580,13 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         // Shift index right by one, as untextured prims don't use lighting
         u32 driver_idx = (Blending_Mode | gpu_unai.Masking | Blending | (gpu_unai.PixelMSB>>3)) >> 1;
         PSD driver = gpuPixelSpanDrivers[driver_idx];
-        gpuDrawLineF(packet, driver);
+        gpuDrawLineF<IL>(packet, driver);
 
         while(1)
         {
           gpu_unai.PacketBuffer.U4[1] = gpu_unai.PacketBuffer.U4[2];
           gpu_unai.PacketBuffer.U4[2] = *list_position++;
-          gpuDrawLineF(packet, driver);
+          gpuDrawLineF<IL>(packet, driver);
           gput_sum(cpu_cycles_sum, cpu_cycles, gput_line(0));
 
           num_vertexes++;
@@ -565,7 +610,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         // Index MSB selects Gouraud-shaded PixelSpanDriver:
         driver_idx |= (1 << 5);
         PSD driver = gpuPixelSpanDrivers[driver_idx];
-        gpuDrawLineG(packet, driver);
+        gpuDrawLineG<IL>(packet, driver);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_line(0));
       } break;
 
@@ -578,7 +623,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         // Index MSB selects Gouraud-shaded PixelSpanDriver:
         driver_idx |= (1 << 5);
         PSD driver = gpuPixelSpanDrivers[driver_idx];
-        gpuDrawLineG(packet, driver);
+        gpuDrawLineG<IL>(packet, driver);
 
         while(1)
         {
@@ -586,7 +631,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
           gpu_unai.PacketBuffer.U4[1] = gpu_unai.PacketBuffer.U4[3];
           gpu_unai.PacketBuffer.U4[2] = *list_position++;
           gpu_unai.PacketBuffer.U4[3] = *list_position++;
-          gpuDrawLineG(packet, driver);
+          gpuDrawLineG<IL>(packet, driver);
           gput_sum(cpu_cycles_sum, cpu_cycles, gput_line(0));
 
           num_vertexes++;
@@ -607,7 +652,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
       case 0x63: {          // Monochrome rectangle (variable size)
         PT driver = gpuTileDrivers[(Blending_Mode | gpu_unai.Masking | Blending | (gpu_unai.PixelMSB>>3)) >> 1];
         s32 w = 0, h = 0;
-        gpuDrawT(packet, driver, &w, &h);
+        gpuDrawT<IL>(packet, driver, &w, &h);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_sprite(w, h));
       } break;
 
@@ -615,7 +660,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
       case 0x65:
       case 0x66:
       case 0x67:            // Textured rectangle (variable size)
-        textured_sprite(cpu_cycles_sum, cpu_cycles);
+        textured_sprite<IL>(cpu_cycles_sum, cpu_cycles);
         break;
 
       case 0x68:
@@ -625,7 +670,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         gpu_unai.PacketBuffer.U4[2] = u32_to_le32(0x00010001);
         PT driver = gpuTileDrivers[(Blending_Mode | gpu_unai.Masking | Blending | (gpu_unai.PixelMSB>>3)) >> 1];
         s32 w = 0, h = 0;
-        gpuDrawT(packet, driver, &w, &h);
+        gpuDrawT<IL>(packet, driver, &w, &h);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_sprite(1, 1));
       } break;
 
@@ -636,7 +681,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         gpu_unai.PacketBuffer.U4[2] = u32_to_le32(0x00080008);
         PT driver = gpuTileDrivers[(Blending_Mode | gpu_unai.Masking | Blending | (gpu_unai.PixelMSB>>3)) >> 1];
         s32 w = 0, h = 0;
-        gpuDrawT(packet, driver, &w, &h);
+        gpuDrawT<IL>(packet, driver, &w, &h);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_sprite(w, h));
       } break;
 
@@ -645,7 +690,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
       case 0x76:
       case 0x77: {          // Textured rectangle (8x8)
         gpu_unai.PacketBuffer.U4[3] = u32_to_le32(0x00080008);
-        textured_sprite(cpu_cycles_sum, cpu_cycles);
+        textured_sprite<IL>(cpu_cycles_sum, cpu_cycles);
       } break;
 
       case 0x78:
@@ -655,7 +700,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
         gpu_unai.PacketBuffer.U4[2] = u32_to_le32(0x00100010);
         PT driver = gpuTileDrivers[(Blending_Mode | gpu_unai.Masking | Blending | (gpu_unai.PixelMSB>>3)) >> 1];
         s32 w = 0, h = 0;
-        gpuDrawT(packet, driver, &w, &h);
+        gpuDrawT<IL>(packet, driver, &w, &h);
         gput_sum(cpu_cycles_sum, cpu_cycles, gput_sprite(w, h));
       } break;
 
@@ -664,7 +709,7 @@ int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
       case 0x7E:
       case 0x7F: {          // Textured rectangle (16x16)
         gpu_unai.PacketBuffer.U4[3] = u32_to_le32(0x00100010);
-        textured_sprite(cpu_cycles_sum, cpu_cycles);
+        textured_sprite<IL>(cpu_cycles_sum, cpu_cycles);
       } break;
 
 #ifdef TEST
@@ -707,6 +752,25 @@ breakloop:
   *cycles_last = cpu_cycles;
   *last_cmd = cmd;
   return list - list_start;
+}
+
+static noinline int do_cmd_list_il(u32 *list, int list_len, uint32_t *ex_regs,
+ int *cycles_sum_out, int *cycles_last, int *last_cmd)
+{
+  return do_cmd_list<true>(list, list_len, ex_regs, cycles_sum_out, cycles_last, last_cmd);
+}
+
+int renderer_do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
+ int *cycles_sum_out, int *cycles_last, int *last_cmd)
+{
+  if (IS_OLD_RENDERER()) {
+    return oldunai_do_cmd_list(list_, list_len, ex_regs,
+             cycles_sum_out, cycles_last, last_cmd);
+  }
+  // bob and weave in 480i
+  if (__builtin_expect(gpu_unai.ilace.track, 0))
+    return do_cmd_list_il(list_, list_len, ex_regs, cycles_sum_out, cycles_last, last_cmd);
+  return do_cmd_list<false>(list_, list_len, ex_regs, cycles_sum_out, cycles_last, last_cmd);
 }
 
 void renderer_sync_ecmds(u32 *ecmds_)

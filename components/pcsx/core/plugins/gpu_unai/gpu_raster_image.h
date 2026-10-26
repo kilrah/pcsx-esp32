@@ -154,6 +154,8 @@ void gpuMoveImage(PtrUnion packet)
 	}
 }
 
+// IL: the bob and weave form
+template <bool IL = false>
 void gpuClearImage(PtrUnion packet)
 {
 	s32   x0, y0, w0, h0;
@@ -183,10 +185,22 @@ void gpuClearImage(PtrUnion packet)
 	{
 		le32_t* pixel = (le32_t*)gpu_unai.vram + ((FRAME_OFFSET(x0, y0))>>1);
 		u32 _rgb = GPU_RGB16(le32_to_u32(packet.U4[0]));
+		// bob and weave fill the rows of the drawn field only (odd rows on the CPU)
+		const int m = IL && gpu_unai.ilace.lines, odd = m && gpu_unai.inn.ilace_phase;
+		if (m && (h0 >= 2 || !((y0 ^ odd) & 1)))
+			ilace_mark();
 #ifdef PCSX_UNAI_FAST_FILL
-		if (unai_fill && unai_fill((uint16_t *)gpu_unai.vram, x0, y0, w0, h0, _rgb, 1))
+		if (unai_fill && !odd && unai_fill((uint16_t *)gpu_unai.vram, x0, y0, w0, h0, _rgb, m + 1))
 			return;
 #endif
+		if (m) {
+			for (s32 y = y0 + ((y0 ^ odd) & 1); y < y0 + h0; y += 2) {
+				le16_t *row = gpu_unai.vram + FRAME_OFFSET(x0, y);
+				for (s32 x = 0; x < w0; x++)
+					row[x] = u16_to_le16(_rgb);
+			}
+			return;
+		}
 		le32_t rgb = u32_to_le32(_rgb | (_rgb << 16));
 #ifdef __arm__
 		gpu_fill_asm(pixel, le32_to_u32(rgb), w0, h0);
