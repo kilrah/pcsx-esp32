@@ -240,6 +240,9 @@ void renderer_set_interlace(int enable, int odd)
     interlace_count++;
 }
 
+void renderer_set_field(int mode, int i480, int d, int reset) {}
+int renderer_get_field(void) { return 0; }
+
 int vout_update(struct psx_gpu *g, int x, int y)
 {
     assert(mock_core == 0 && rendered == expected);
@@ -344,7 +347,8 @@ static void test_flip(void)
     {
         assert(enqueue());
         assert(enqueue());
-        struct pl_vout_frame frame = {vram, 0x1234, 0, 0, 0, 320, 240, 0, 320, 240, 320, 0, i + 10};
+        struct pl_vout_frame frame = {.vram = vram, .vram_offset = 0x1234, .w = 320, .h = 240,
+            .out_w = 320, .out_h = 240, .mode_w = 320, .frame = i + 10};
         gpu_async_flip(&gpu, record_flip, &frame);
     }
     check_idle();
@@ -355,7 +359,8 @@ static void test_flip(void)
     while (enqueue()) {}
     flip_count = 0;
     unsigned before = expected;
-    struct pl_vout_frame frame = {vram, 0x1234, 0, 0, 0, 320, 240, 0, 320, 240, 320, 0, 10};
+    struct pl_vout_frame frame = {.vram = vram, .vram_offset = 0x1234, .w = 320, .h = 240,
+            .out_w = 320, .out_h = 240, .mode_w = 320, .frame = 10};
     gpu_async_flip(&gpu, record_flip, &frame);
     check_idle();
     assert(flip_count == 1 && flip_seen[0] == before);

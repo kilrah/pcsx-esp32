@@ -174,7 +174,7 @@ if(CONFIG_IDF_TARGET_ESP32P4)
         target_include_directories(${COMPONENT_LIB} PRIVATE "pie")
         target_sources(${COMPONENT_LIB} PRIVATE "cspace/cspace_rgb565_esp_pie.S"
             "mdec/mdec_rgb24.c" "mdec/mdec_rgb24_esp_pie.S" "unai/unai_poly_esp_pie.S")
-        set_source_files_properties("unai/unai_poly.c" "unai/unai_poly_gt.S"
+        set_source_files_properties("unai/unai_poly.c" "unai/unai_poly_gt.S" "unai/unai_poly_gt_il.S"
             PROPERTIES COMPILE_DEFINITIONS "PCSX_UNAI_PIE")
         set_source_files_properties("cspace/cspace_rgb565.c"
             PROPERTIES COMPILE_DEFINITIONS "PCSX_CSPACE_ESP_PIE")
@@ -190,8 +190,9 @@ if(CONFIG_IDF_TARGET_ESP32P4)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_VRAM_COPY48)
     endif()
     target_compile_options(${COMPONENT_LIB} PRIVATE "-march=${pcsx_isa}")
-    # Setup and rows of flat-lit 4 bpp triangles (Zba, Zbb)
-    target_sources(${COMPONENT_LIB} PRIVATE "unai/unai_poly_rows.S" "unai/unai_poly_gt.S")
+    # Setup and rows of flat-lit 4 bpp triangles (Zba, Zbb); _il: bob and weave forms
+    target_sources(${COMPONENT_LIB} PRIVATE "unai/unai_poly_rows.S" "unai/unai_poly_gt.S"
+        "unai/unai_poly_rows_il.S" "unai/unai_poly_gt_il.S")
     set_property(SOURCE "unai/unai_poly.c" "core/plugins/gpu_unai/gpulib_if.cpp" APPEND PROPERTY
         COMPILE_DEFINITIONS "PCSX_UNAI_ROWS_ASM")
 endif()

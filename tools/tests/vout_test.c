@@ -131,6 +131,10 @@ static void set_mode(int w, int h, int raw_w, int raw_h, int bpp) {}
 
 struct psx_gpu gpu;
 
+struct psx_gpu;
+int gpu_ilace_i480(const struct psx_gpu *g) { return 0; }
+int gpu_ilace_mode(const struct psx_gpu *g) { return 0; }
+
 #include "vout_pl.c"
 
 static uint16_t pixel(int x, int y)
@@ -161,8 +165,9 @@ static int dims_changed;
 static void flip_frame(int index, const void *source, int offset, int bgr24,
         int x, int y, int w, int h, int out_w, int out_h)
 {
-    struct pl_vout_frame frame = {source, offset, bgr24, x, y, w, h, dims_changed,
-        out_w, out_h, w, 0, frame_count};
+    struct pl_vout_frame frame = {.vram = source, .vram_offset = offset, .bgr24 = bgr24,
+        .x = x, .y = y, .w = w, .h = h, .dims_changed = dims_changed,
+        .out_w = out_w, .out_h = out_h, .mode_w = w, .frame = frame_count};
     next_index = index;
     pl_rearmed_cbs.pl_vout_flip_async(&frame);
 }

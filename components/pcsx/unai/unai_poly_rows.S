@@ -8,7 +8,15 @@
 
 /* void unai_poly_4bpp_ld_rows_rv(const struct unai_rows_rv *st)
    Draws st->n rows (n > 0) as the C loop in unai_poly_4bpp_ld_rows().
-   Fills light table entries not filled yet as lit_fill(). */
+   Fills light table entries not filled yet as lit_fill().
+   With UNAI_ROWS_IL (unai_poly_rows_il.S) the same code builds the bob and
+   weave forms: names with _il, the first row by phase and RS_DREW / C_DREW
+   set by rows with pixels. */
+
+#ifdef UNAI_ROWS_IL
+#define unai_poly_ft_rv			unai_poly_ft_rv_il
+#define unai_poly_4bpp_ld_rows_rv	unai_poly_4bpp_ld_rows_rv_il
+#endif
 
 /* Byte offsets in struct unai_rows_rv (unai_poly.c) */
 #define RS_BASE		0
@@ -33,6 +41,9 @@
 #define RS_STEP		76
 #define RS_STEPB	80
 #define RS_LIT		84
+#ifdef UNAI_ROWS_IL
+#define RS_DREW		88	/* nonzero after a row with pixels */
+#endif
 
 /* Byte offsets in lit (unai_poly.c) */
 #define LIT_FILLED	512
@@ -222,14 +233,28 @@
 #define C_LIT		60
 #define C_INN		64
 #define C_STRIDE	68
+#ifdef UNAI_ROWS_IL
+#define C_PHASE		80
+#define C_DREW		84
+#endif
 #define INN_UINC	24
 
 /* Frame: the row frame, the vertices (x, y, texture word), four records,
    the last steps, the command, the end of the records, whether a triangle
    was set up and whether a half reached the rows */
-#define FT_FRAME	528
 #define FT_V		96
 #define FT_REC		144
+#ifdef UNAI_ROWS_IL
+#define FT_FRAME	544
+#define REC		92
+#define FT_DU		512
+#define FT_DV		516
+#define FT_CMD		520
+#define FT_END		524
+#define FT_SET		528
+#define FT_LIT		532
+#else
+#define FT_FRAME	528
 #define REC		88
 #define FT_DU		496
 #define FT_DV		500
@@ -237,6 +262,7 @@
 #define FT_END		508
 #define FT_SET		512
 #define FT_LIT		516
+#endif
 
 #ifdef PCSX_VRAM_STRIDE
 #define UNAI_ROW_BYTES	(PCSX_VRAM_STRIDE * 2)
@@ -279,7 +305,13 @@
 2:	sw	s0, FT_LIT(sp)		/* the core would check the light table here */
 	lw	s11, C_SKIP(s0)
 	beqz	s11, 3f
+#ifdef UNAI_ROWS_IL
+	lw	t0, C_PHASE(s0)
+	xor	t0, t0, t1
+	andi	t0, t0, 1
+#else
 	andi	t0, t1, 1
+#endif
 	beqz	t0, 3f
 	addi	t2, t2, -1
 	beqz	t2, 9f
@@ -331,6 +363,9 @@
 	sw	t0, RS_ROWS(s3)
 	lw	t0, C_LIT(s0)
 	sw	t0, RS_LIT(s3)
+#ifdef UNAI_ROWS_IL
+	sw	zero, RS_DREW(s3)
+#endif
 	addi	s3, s3, REC
 9:
 .endm
@@ -634,6 +669,13 @@ unai_poly_ft_rv:
 	addi	s0, sp, FT_REC
 	bgeu	s0, t1, 15f
 16:	jal	.Lbody
+#ifdef UNAI_ROWS_IL
+	lw	t0, RS_DREW(s0)
+	beqz	t0, 19f
+	lw	t1, FT_CMD(sp)
+	sw	t0, C_DREW(t1)
+19:
+#endif
 	lw	t0, FT_END(sp)
 	addi	s0, s0, REC
 	bltu	s0, t0, 16b
@@ -683,6 +725,9 @@ unai_poly_ft_rv:
 	max	t6, t0, t5
 	sub	t4, t4, t6
 	blez	t4, .Lnext\sfx
+#ifdef UNAI_ROWS_IL
+	sw	t4, RS_DREW(s0)
+#endif
 	/* u and v at xa */
 	slli	t1, t0, 10
 	sub	t1, t1, a1

@@ -52,19 +52,29 @@ int unai_poly_4bpp_ld(uint16_t *dst, uint32_t count, const struct unai_poly_inn 
 
 /* Rows of a triangle half as gpuDrawPolyFT() steps them: 22.10 edges x3,
    x4 and texture start u3, v3 with their row steps, the clip columns and
-   the interlace mask of rows to skip (0 or 1). base is the VRAM row of ya. */
+   the interlace mask of rows to skip (0 or 1). base is the VRAM row of
+   ya. */
 struct unai_poly_rows {
 	uint16_t *base;
 	int32_t ya, rows, x3, dx3, x4, dx4, u3, du3, v3, dv3, xmin, xmax;
 	uint32_t skip;
 };
 
+/* The rows for bob and weave: rows y with (y ^ phase) & skip are skipped. */
+struct unai_poly_rows_il {
+	struct unai_poly_rows r;
+	uint32_t phase;
+};
+
 /* Draws the rows of an unblended 4 bpp triangle half with flat lighting
    and dithering as unai_poly_4bpp_ld() would draw each span; inn holds the
    u and v steps along a row. Returns 0, drawing nothing, when skip is more
-   than 1 or the texture window masks the lowest u bit. The caller keeps
-   the rows off the CLUT row. */
+   than 1 or the texture window masks the lowest u bit. The caller keeps the
+   rows off the CLUT row. The _il form takes the phase and returns 2 when a
+   row had pixels. */
 int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_poly_inn *inn,
+	const int16_t (*dither)[4]);
+int unai_poly_4bpp_ld_rows_il(const struct unai_poly_rows_il *r, const struct unai_poly_inn *inn,
 	const int16_t (*dither)[4]);
 
 /* A 4 bpp polygon command for unai_poly_ft(): the command words, 1 for
@@ -85,6 +95,9 @@ struct unai_poly_ft_cmd {
 	uint32_t stride;	/* bytes from one vertex to the next: 8, or 12 with colors */
 	const int16_t (*dither)[4];
 	int32_t kind;		/* UNAI_FT_LIT, UNAI_FT_RAW or UNAI_FT_BLEND0 */
+	/* _il form only */
+	uint32_t phase;		/* rows y with (y ^ phase) & skip are skipped */
+	int32_t drew;		/* nonzero after a row with pixels */
 };
 
 /* Kinds of unai_poly_ft_cmd: flat light with dither (driver 0x221), raw
@@ -94,9 +107,12 @@ enum { UNAI_FT_LIT, UNAI_FT_RAW, UNAI_FT_BLEND0 };
 /* Sets up and draws the command as gpuDrawPolyFT() with the port rows
    (RV32 only), leaving inn->u_inc and v_inc as the core does. Returns 0,
    drawing nothing, when the core must draw it: skip over 1, the texture
-   window masks the lowest u bit, or a half's rows hold the CLUT row. The
-   caller checks that the texels and the CLUT need no logical reads. */
+   window masks the lowest u bit, or a half's rows hold the CLUT row; else 1.
+   The caller checks that the texels and the CLUT need no logical reads. The
+   _il form (bob and weave) uses phase and returns 2 when a row had pixels. */
 int unai_poly_ft(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
+	const int16_t (*dither)[4]);
+int unai_poly_ft_il(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
 	const int16_t (*dither)[4]);
 
 /* A Gouraud textured 4 bpp polygon command for unai_poly_gt(): the
@@ -112,15 +128,22 @@ struct unai_poly_gt_cmd {
 	uint32_t dw[4];		/* dither values of row y & 3 as bytes, x 0..3 */
 	void *pie;		/* PIE pass state, or 0 without the pass */
 	uint32_t umask, vmask, tex_end;
+	/* _il form only */
+	uint32_t phase;		/* rows y with (y ^ phase) & skip are skipped */
+	int32_t drew;		/* nonzero after a row with pixels */
 };
 
 /* Sets up and draws the command as gpuDrawPolyGT() with the dithered
    Gouraud span of PolySpanPort<0x2a1> (RV32 only). The caller checks the
    driver, skip <= 1, the lowest u bit of the texture window and that the
    texels and the CLUT need no logical reads. dither_words holds the
-   dither values of each row as bytes (the core's DitherLut32). */
+   dither values of each row as bytes (the core's DitherLut32). The _il form
+   (bob and weave) uses phase; c->drew is then nonzero after a row with
+   pixels. */
 void unai_poly_gt(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4]);
+void unai_poly_gt_il(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4]);
 void unai_poly_gt_rv(const struct unai_poly_gt_cmd *c);
+void unai_poly_gt_rv_il(struct unai_poly_gt_cmd *c);
 
 /* Draws a span of row y of an untextured Gouraud polygon with dithering,
    without blending or mask check; mask sets the mask bit. Returns 0,

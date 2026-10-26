@@ -50,11 +50,7 @@ struct lit_table {
 	uint32_t bgr;
 	int valid;
 };
-/* Tables by light and CLUT: a key met again finds its entries filled. lit_cur
-   is the table of the current command. */
-#define LIT_TABLES 16
-static struct lit_table lit_tables[LIT_TABLES];
-static struct lit_table *lit_cur = lit_tables;
+static struct lit_table lit;
 #ifdef PCSX_UNAI_ROWS_ASM
 /* Tables of the raw kinds: light 0x808080 and dither value 0 give the
    CLUT color; every row points at the dither row of value 0 (row 4). The
@@ -80,17 +76,17 @@ static inline int32_t lit_color(uint32_t s, int32_t r, int32_t g, int32_t b, int
    The other half stays empty until used. */
 static __attribute__((noinline)) int32_t lit_fill(const int32_t *row, unsigned c)
 {
-	uint32_t s = lit_cur->clut[c];
+	uint32_t s = lit.clut[c];
 	/* Start of the row with the same k & 2 as row: (k & 2) * 16 */
-	int32_t start = (int32_t)(row - lit_cur->e) & 32;
-	int32_t *e = lit_cur->e + start + c;
+	int32_t start = (int32_t)(row - lit.e) & 32;
+	int32_t *e = lit.e + start + c;
 
-	lit_cur->filled[lit_cur->nfilled++] = start + c;
+	lit.filled[lit.nfilled++] = start + c;
 	if (!s) {
 		e[0] = e[16] = e[64] = e[80] = (int32_t)LIT_SKIP;
 	} else {
-		int32_t r = (s & 0x001f) * (lit_cur->bgr & 0xff), g = (s & 0x03e0) * ((lit_cur->bgr >> 8) & 0xff),
-			b = (s & 0x7c00) * ((lit_cur->bgr >> 16) & 0xff), dv = start - 64;
+		int32_t r = (s & 0x001f) * (lit.bgr & 0xff), g = (s & 0x03e0) * ((lit.bgr >> 8) & 0xff),
+			b = (s & 0x7c00) * ((lit.bgr >> 16) & 0xff), dv = start - 64;
 		e[0] = lit_color(s, r, g, b, dv);
 		e[16] = lit_color(s, r, g, b, dv + 16);
 		e[64] = lit_color(s, r, g, b, dv + 64);
@@ -122,24 +118,9 @@ static void lit_use_table(struct lit_table *t, const uint16_t *cba, uint32_t bgr
 	t->valid = 1;
 }
 
-/* The table of light bgr and the 16 colors at cba: the current one, the
-   one in the key's slot, or that slot cleared for the key */
 static void lit_use(const uint16_t *cba, uint32_t bgr)
 {
-	const u32a *c = (const u32a *)cba, *k = (const u32a *)lit_cur->clut;
-	uint32_t d = lit_cur->bgr ^ bgr, h = bgr;
-
-#pragma GCC unroll 8
-	for (int i = 0; i < 8; i++) {
-		d |= c[i] ^ k[i];
-		h ^= c[i];
-	}
-	if (lit_cur->valid && !d)
-		return;
-	h ^= h >> 16;
-	h ^= h >> 8;
-	lit_cur = &lit_tables[(h ^ h >> 4) % LIT_TABLES];
-	lit_use_table(lit_cur, cba, bgr);
+	lit_use_table(&lit, cba, bgr);
 }
 
 static void lit_rows(const int16_t (*dither)[4])
@@ -149,8 +130,8 @@ static void lit_rows(const int16_t (*dither)[4])
 	for (y = 0; y < 4; y++)
 		for (x = 0; x < 4; x++)
 			for (i = 0; i < 4; i++)
-				lit_cur->rows[y][x][i] = lit_cur->e + ((dither[y][(x + i) & 3] >> 4) + 4) * 16;
-	lit_cur->dither = dither;
+				lit.rows[y][x][i] = lit.e + ((dither[y][(x + i) & 3] >> 4) + 4) * 16;
+	lit.dither = dither;
 }
 
 /* gpuBlending<mode, false>(src, dst) | 0x8000 for modes 1 and 3 */
@@ -195,7 +176,7 @@ static inline __attribute__((always_inline)) void span_uv(int mode, uint16_t *ds
 	uint32_t count, const uint8_t *tba, uint32_t u, uint32_t v, int32_t u_inc, int32_t v_inc,
 	uint32_t umask, uint32_t vmask, int y)
 {
-	int32_t *const *rows = lit_cur->rows[y & 3][((uintptr_t)dst >> 1) & 3];
+	int32_t *const *rows = lit.rows[y & 3][((uintptr_t)dst >> 1) & 3];
 	int32_t *r0 = rows[0], *r1 = rows[1], *r2 = rows[2], *r3 = rows[3];
 
 	if (!mode && !v_inc) {
@@ -266,7 +247,7 @@ int unai_poly_4bpp_ld(uint16_t *dst, uint32_t count, const struct unai_poly_inn 
 			return 0;
 		lit_use(cba, inn->bgr0888);
 		/* The dither values never change. */
-		if (lit_cur->dither != dither)
+		if (lit.dither != dither)
 			lit_rows(dither);
 		unai_poly_checked = 1;
 	}
@@ -288,16 +269,24 @@ struct unai_rows_rv {
 	int32_t y, step, step_bytes;
 	void *lit;
 };
+/* unai_poly_rows_il.S */
+struct unai_rows_rv_il {
+	struct unai_rows_rv r;
+	int32_t drew;		/* nonzero after a row with pixels */
+};
 _Static_assert(sizeof(void *) != 4 || (offsetof(struct unai_rows_rv, lit) == 84 &&
+	offsetof(struct unai_rows_rv_il, drew) == 88 &&
 	offsetof(struct lit_table, filled) == 512 && offsetof(struct lit_table, nfilled) == 544 &&
 	offsetof(struct lit_table, clut) == 808 && offsetof(struct lit_table, bgr) == 840),
 	"unai_rows_rv and lit offsets");
 
 void unai_poly_4bpp_ld_rows_rv(const struct unai_rows_rv *st);
+void unai_poly_4bpp_ld_rows_rv_il(struct unai_rows_rv_il *st);
 #endif
 
-int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_poly_inn *inn,
-	const int16_t (*dither)[4])
+/* il: the bob and weave form (phase, and 2 when a row had pixels) */
+static inline __attribute__((always_inline)) int ld_rows(const struct unai_poly_rows *r,
+	uint32_t phase, const struct unai_poly_inn *inn, const int16_t (*dither)[4], const int il)
 {
 	if (r->skip > 1)
 		return 0;
@@ -305,7 +294,7 @@ int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_pol
 		if (!(inn->mask_v00u & 1))
 			return 0;
 		lit_use(inn->cba, inn->bgr0888);
-		if (lit_cur->dither != dither)
+		if (lit.dither != dither)
 			lit_rows(dither);
 		unai_poly_checked = 1;
 	}
@@ -319,7 +308,7 @@ int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_pol
 	uint16_t *base = r->base;
 
 	/* the rows that skip keeps, as gpuDrawPolyFT() with 22.10 fixed point */
-	while (y & r->skip) {
+	while ((y ^ phase) & r->skip) {
 		if (!--n)
 			return 1;
 		y++;
@@ -335,11 +324,21 @@ int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_pol
 	du3 *= step;
 	dv3 *= step;
 #ifdef PCSX_UNAI_ROWS_ASM
+	if (il) {
+		struct unai_rows_rv_il st = { { base, n, x3, x4, u3, v3, dx3, dx4, du3, dv3, xmin, xmax,
+			du, dv, tba, umask, vmask, &lit.rows[0][0][0], y, (int32_t)step,
+			(int32_t)(step * UNAI_ROW_BYTES), &lit }, 0 };
+		unai_poly_4bpp_ld_rows_rv_il(&st);
+		return st.drew ? 2 : 1;
+	}
 	struct unai_rows_rv st = { base, n, x3, x4, u3, v3, dx3, dx4, du3, dv3, xmin, xmax, du, dv,
-		tba, umask, vmask, &lit_cur->rows[0][0][0], y, (int32_t)step,
-		(int32_t)(step * UNAI_ROW_BYTES), lit_cur };
+		tba, umask, vmask, &lit.rows[0][0][0], y, (int32_t)step,
+		(int32_t)(step * UNAI_ROW_BYTES), &lit };
 	unai_poly_4bpp_ld_rows_rv(&st);
+	return 1;
 #else
+	int drew = 0;
+
 	for (; n; n--, y += step, base += step * (UNAI_ROW_BYTES / 2),
 	     x3 += dx3, x4 += dx4, u3 += du3, v3 += dv3) {
 		int32_t xa = (x3 + 1023) >> 10, xb = (x4 + 1023) >> 10;
@@ -359,20 +358,36 @@ int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_pol
 		}
 		if (xb > xmax)
 			xb = xmax;
-		if (xb > xa)
+		if (xb > xa) {
 			span_uv(0, base + xa, xb - xa, tba, u, v << 1, du, dv * 2, umask, vmask, y);
+			drew = il;
+		}
 	}
+	return drew ? 2 : 1;
 #endif
-	return 1;
+}
+
+int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_poly_inn *inn,
+	const int16_t (*dither)[4])
+{
+	return ld_rows(r, 0, inn, dither, 0);
+}
+
+int unai_poly_4bpp_ld_rows_il(const struct unai_poly_rows_il *r, const struct unai_poly_inn *inn,
+	const int16_t (*dither)[4])
+{
+	return ld_rows(&r->r, r->phase, inn, dither, 1);
 }
 
 #ifdef PCSX_UNAI_ROWS_ASM
 _Static_assert(sizeof(void *) != 4 || (offsetof(struct unai_poly_ft_cmd, skip) == 40 &&
 	offsetof(struct unai_poly_ft_cmd, inn) == 64 && offsetof(struct unai_poly_ft_cmd, stride) == 68 &&
+	offsetof(struct unai_poly_ft_cmd, phase) == 80 && offsetof(struct unai_poly_ft_cmd, drew) == 84 &&
 	offsetof(struct unai_poly_inn, u_inc) == 24),
 	"unai_poly_ft_cmd offsets");
 
 int unai_poly_ft_rv(const struct unai_poly_ft_cmd *c);
+int unai_poly_ft_rv_il(struct unai_poly_ft_cmd *c);
 
 /* From unai_poly_ft_rv() before the first half with rows, as
    unai_poly_4bpp_ld_rows() checks the table there */
@@ -385,14 +400,14 @@ void unai_poly_ft_lit(const struct unai_poly_ft_cmd *c)
 	}
 	if (!unai_poly_checked) {
 		lit_use(c->inn->cba, c->inn->bgr0888);
-		if (lit_cur->dither != c->dither)
+		if (lit.dither != c->dither)
 			lit_rows(c->dither);
 		unai_poly_checked = 1;
 	}
 }
 
-int unai_poly_ft(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
-	const int16_t (*dither)[4])
+static inline __attribute__((always_inline)) int poly_ft(struct unai_poly_ft_cmd *c,
+	struct unai_poly_inn *inn, const int16_t (*dither)[4], const int il)
 {
 	if (c->skip > 1 || !(inn->mask_v00u & 1))
 		return 0;
@@ -401,16 +416,8 @@ int unai_poly_ft(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
 	c->umask = (inn->mask_v00u & 0xff) >> 1;
 	c->vmask = inn->mask_v00u >> 13;
 	if (c->kind == UNAI_FT_LIT) {
-		/* the table check before the records take the table; the
-		   assembly's unai_poly_ft_lit() call then finds it done */
-		if (!unai_poly_checked) {
-			lit_use(inn->cba, inn->bgr0888);
-			if (lit_cur->dither != dither)
-				lit_rows(dither);
-			unai_poly_checked = 1;
-		}
-		c->rows = &lit_cur->rows[0][0][0];
-		c->lit = lit_cur;
+		c->rows = &lit.rows[0][0][0];
+		c->lit = &lit;
 	} else {
 		struct lit_table *t = c->kind == UNAI_FT_RAW ? &lit_raw : &unai_poly_lit_blend0;
 
@@ -421,7 +428,23 @@ int unai_poly_ft(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
 		c->lit = t;
 	}
 	c->inn = inn;
-	return unai_poly_ft_rv(c);
+	if (!il)
+		return unai_poly_ft_rv(c);
+	c->drew = 0;
+	int r = unai_poly_ft_rv_il(c);
+	return r && c->drew ? 2 : r;
+}
+
+int unai_poly_ft(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
+	const int16_t (*dither)[4])
+{
+	return poly_ft(c, inn, dither, 0);
+}
+
+int unai_poly_ft_il(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
+	const int16_t (*dither)[4])
+{
+	return poly_ft(c, inn, dither, 1);
 }
 #endif
 
@@ -822,11 +845,14 @@ int unai_poly_4bpp_gd(uint16_t *dst, uint32_t count, const struct unai_poly_inn 
 #ifdef PCSX_UNAI_ROWS_ASM
 _Static_assert(sizeof(void *) != 4 || (offsetof(struct unai_poly_gt_cmd, inn) == 40 &&
 	offsetof(struct unai_poly_gt_cmd, dw) == 44 && offsetof(struct unai_poly_gt_cmd, pie) == 60 &&
-	offsetof(struct unai_poly_gt_cmd, tex_end) == 72 && offsetof(struct unai_poly_inn, u) == 8 &&
+	offsetof(struct unai_poly_gt_cmd, tex_end) == 72 && offsetof(struct unai_poly_gt_cmd, phase) == 76 &&
+	offsetof(struct unai_poly_gt_cmd, drew) == 80 &&
+	offsetof(struct unai_poly_inn, u) == 8 &&
 	offsetof(struct unai_poly_inn, gcol) == 40 && offsetof(struct unai_poly_inn, ginc) == 48),
 	"unai_poly_gt_cmd offsets");
 
-void unai_poly_gt(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4])
+static inline __attribute__((always_inline)) void poly_gt(struct unai_poly_gt_cmd *c,
+	const uint32_t dither_words[4], const int il)
 {
 	struct unai_poly_inn *inn = c->inn;
 
@@ -836,6 +862,8 @@ void unai_poly_gt(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4])
 	c->vmask = inn->mask_v00u >> 13;
 	c->tex_end = UNAI_TEXEL_ROW(c->vmask) + c->umask;
 	c->pie = 0;
+	if (il)
+		c->drew = 0;
 #ifdef PCSX_UNAI_PIE
 	if (__builtin_expect(!pie_checked, 0))
 		unai_poly_check();
@@ -852,7 +880,20 @@ void unai_poly_gt(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4])
 		c->pie = st;
 	}
 #endif
-	unai_poly_gt_rv(c);
+	if (il)
+		unai_poly_gt_rv_il(c);
+	else
+		unai_poly_gt_rv(c);
+}
+
+void unai_poly_gt(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4])
+{
+	poly_gt(c, dither_words, 0);
+}
+
+void unai_poly_gt_il(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4])
+{
+	poly_gt(c, dither_words, 1);
 }
 #endif
 

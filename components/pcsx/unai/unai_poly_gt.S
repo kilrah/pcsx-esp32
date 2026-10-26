@@ -3,7 +3,10 @@
  */
 
 /* Setup and rows of Gouraud textured 4 bpp polygons (RV32 with Zba and
-   Zbb), as gpuDrawPolyGT() with the dithered Gouraud span of unai_poly.c. */
+   Zbb), as gpuDrawPolyGT() with the dithered Gouraud span of unai_poly.c.
+   With UNAI_ROWS_IL (unai_poly_gt_il.S) the same code builds the bob and
+   weave form: unai_poly_gt_rv_il, the first row by phase and G_DREW set by
+   rows with pixels. */
 
 /* void unai_poly_gt_rv(const struct unai_poly_gt_cmd *c)
    Sets up the triangles as polyUseTriangle() picks and orders them, the
@@ -33,6 +36,11 @@
 #define G_UMASK		64
 #define G_VMASK		68
 #define G_TEXEND	72
+#ifdef UNAI_ROWS_IL
+#define unai_poly_gt_rv		unai_poly_gt_rv_il
+#define G_PHASE		76
+#define G_DREW		80	/* nonzero after a row with pixels */
+#endif
 
 /* Byte offsets in struct unai_poly_inn */
 #define INN_TBA		0
@@ -316,7 +324,13 @@
 	blez	t2, 9f
 	lw	s8, G_SKIP(s0)
 	beqz	s8, 4f
+#ifdef UNAI_ROWS_IL
+	lw	t0, G_PHASE(s0)
+	xor	t0, t0, t1
+	andi	t0, t0, 1
+#else
 	andi	t0, t1, 1
+#endif
 	beqz	t0, 4f
 	addi	t2, t2, -1
 	beqz	t2, 9f
@@ -720,6 +734,9 @@ unai_poly_gt_rv:
 	sw	a5, INN_GCOL + 4(t0)
 2:	sub	t4, t3, t2
 	blez	t4, .Lgt_step
+#ifdef UNAI_ROWS_IL
+	sw	t4, G_DREW(s11)
+#endif
 	/* span: dst a0, end a1, u a2, v * 2 a3, dither bytes a6 from pixel x */
 	sh1add	a0, t2, s9
 	sh1add	a1, t4, a0
