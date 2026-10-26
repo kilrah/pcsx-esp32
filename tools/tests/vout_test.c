@@ -19,7 +19,7 @@ struct rearmed_cbs pl_rearmed_cbs;
 static uint32_t frame_count, output_clock, next_index;
 static uint16_t buffers[2][640 * 512];
 static uint16_t vram[1024 * 512 + 1024];
-static struct { int index; unsigned width, height; size_t pitch; uint32_t frame; } submitted;
+static struct { int index; unsigned width, height; size_t pitch; uint32_t frame, field; } submitted;
 static uint32_t convert_age;
 static uint32_t wait_us, vram_windows, vram_on, vram_changes, off_waits, off_wait_total;
 static uint32_t prefetch_calls;
@@ -78,13 +78,14 @@ int pcsx_board_frame_acquire(unsigned width, unsigned height, void **pixels, siz
 }
 
 void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
-        uint32_t frame)
+        uint32_t frame, unsigned field)
 {
     submitted.index = index;
     submitted.width = width;
     submitted.height = height;
     submitted.pitch = pitch;
     submitted.frame = frame;
+    submitted.field = field;
 }
 
 void pcsx_profile_output(enum pcsx_profile_output event, uint32_t value)
@@ -131,9 +132,8 @@ static void set_mode(int w, int h, int raw_w, int raw_h, int bpp) {}
 
 struct psx_gpu gpu;
 
-struct psx_gpu;
 int gpu_ilace_i480(const struct psx_gpu *g) { return 0; }
-int gpu_ilace_mode(const struct psx_gpu *g) { return 0; }
+int gpu_ilace_mode(const struct psx_gpu *g) { return GPU_ILACE_AUTO; }
 
 #include "vout_pl.c"
 
@@ -165,11 +165,229 @@ static int dims_changed;
 static void flip_frame(int index, const void *source, int offset, int bgr24,
         int x, int y, int w, int h, int out_w, int out_h)
 {
-    struct pl_vout_frame frame = {.vram = source, .vram_offset = offset, .bgr24 = bgr24,
-        .x = x, .y = y, .w = w, .h = h, .dims_changed = dims_changed,
-        .out_w = out_w, .out_h = out_h, .mode_w = w, .frame = frame_count};
+    struct pl_vout_frame frame = {
+        .vram = source, .vram_offset = offset, .bgr24 = bgr24, .x = x, .y = y, .w = w,
+        .h = h, .dims_changed = dims_changed, .out_w = out_w, .out_h = out_h, .mode_w = w,
+        .frame = frame_count,
+    };
     next_index = index;
     pl_rearmed_cbs.pl_vout_flip_async(&frame);
+}
+
+/* A 480-line (interlaced) frame of a mode_w-wide mode: crop start VRAM
+   (x, y0), destination (dx, y), w x h shown */
+struct ilace_case
+{
+    int y0, x, y, h, out_w, out_h;
+    bool downscale, bgr24;
+    enum pcsx_interlace mode;
+    int field, dx, w, mode_w;
+};
+
+static void flip_ilace(int index, const struct ilace_case *c)
+{
+    struct pl_vout_frame frame = {
+        .vram = vram, .vram_offset = c->y0 * 2048 + c->x * (c->bgr24 ? 3 : 2), .bgr24 = c->bgr24,
+        .x = c->dx, .y = c->y, .w = c->w, .h = c->h, .out_w = c->out_w, .out_h = c->out_h,
+        .mode_w = c->mode_w, .downscale = c->downscale, .frame = frame_count, .ilace = 1,
+        .ilace_mode = c->mode, .field = c->field,
+    };
+    next_index = index;
+    pl_rearmed_cbs.pl_vout_flip_async(&frame);
+}
+
+/* VRAM row y (wrapping at 512) from byte x on, wrapping at the right edge */
+static void vram_row(uint8_t *line, int y, int x_bytes, int bytes)
+{
+    const uint8_t *start = (const uint8_t *)vram + (y & 511) * 2048;
+    for (int i = 0; i < bytes; i++)
+        line[i] = start[(x_bytes + i) % 2048];
+}
+
+/* Display row k of a case as an output row: the crop row at dx of a
+   mode-width line, shrunk with it to 320 on a 240-line panel; columns
+   outside the crop black. */
+static void want_row(uint16_t *out, const struct ilace_case *c, int k, int out_w)
+{
+    static uint8_t line[2048], mode[640 * 3];
+    int bytes = c->bgr24 ? 3 : 2;
+
+    memset(out, 0, out_w * 2);
+    vram_row(line, c->y0 + k, c->x * bytes, c->w * bytes);
+    if (c->downscale)
+    {
+        void (*blit)(void *, const void *, int) = c->mode_w == 640
+                ? (c->bgr24 ? bgr888_to_rgb565_640_to_320 : bgr555_to_rgb565_640_to_320)
+                : (c->bgr24 ? bgr888_to_rgb565_512_to_320 : bgr555_to_rgb565_512_to_320);
+        int w = c->w < c->mode_w - c->dx ? c->w : c->mode_w - c->dx;
+        memset(mode, 0, sizeof(mode));
+        memcpy(mode + c->dx * bytes, line, w * bytes);
+        blit(out, mode, out_w);
+        return;
+    }
+    int w = c->w < out_w - c->dx ? c->w : out_w - c->dx;
+    (c->bgr24 ? bgr888_to_rgb565 : bgr555_to_rgb565)(out + c->dx, line, w);
+}
+
+/* The output of one case from first principles: crop row k is VRAM row
+   y0 + k and display row y + k; output row r shows display rows 2r and
+   2r + 1 (Progressive: their average; one field: the one of its parity).
+   Other rows black, nothing past the output, the board phase. fresh: the
+   buffer gets a new layout first; else it keeps the last case's. */
+static unsigned ilace_cases;
+/* Shrunk full-width cases by [640-wide][24-bit] */
+static unsigned ilace_full[2][2];
+
+static void check_ilace(const struct ilace_case *c, bool fresh)
+{
+    static uint16_t want[640], a[640], b[640];
+    int out_w = c->downscale ? 320 : c->out_w, out_h = c->out_h / 2;
+    int index = 1;
+
+    if (fresh)
+    {
+        for (unsigned i = 0; i < 640 * 512; i++)
+            buffers[index][i] = 0xa5a5;
+        memset(&drawn[index], 0xff, sizeof(drawn[index]));
+    }
+    memset(ilace_modes, 0x5a, sizeof(ilace_modes));
+    flip_ilace(index, c);
+    ilace_cases++;
+    assert(submitted.width == (unsigned)out_w && submitted.height == (unsigned)out_h);
+    for (unsigned i = out_w * out_h; i < 640 * 512; i++)
+        assert(buffers[index][i] == 0xa5a5);
+    int f = c->mode == PCSX_INTERLACE_BOB ? c->field : 0;
+    unsigned phase = (c->y + ((f ^ c->y0) & 1)) & 1;
+    assert(submitted.field == (c->mode == PCSX_INTERLACE_BOB ? phase : 0));
+    bool written = false;
+    for (int r = 0; r < out_h; r++)
+    {
+        int ka = 2 * r - c->y, kb = ka + 1;
+        bool va = ka >= 0 && ka < c->h, vb = kb >= 0 && kb < c->h;
+        memset(want, 0, sizeof(want));
+        if (c->mode == PCSX_INTERLACE_PROGRESSIVE && (va || vb))
+        {
+            written = true;
+            want_row(want, c, va ? ka : kb, out_w);
+            if (va && vb)
+            {
+                memcpy(a, want, sizeof(a));
+                want_row(b, c, kb, out_w);
+                for (int x = 0; x < out_w; x++)
+                    want[x] = (a[x] & b[x]) + (((a[x] ^ b[x]) & 0xf7de) >> 1);
+            }
+        }
+        else if (c->mode != PCSX_INTERLACE_PROGRESSIVE)
+        {
+            /* the crop row of this output row with the field's parity */
+            int k = va && ((c->y0 + ka) & 1) == f ? ka : vb && ((c->y0 + kb) & 1) == f ? kb : -1;
+            if (k >= 0)
+            {
+                /* row ID: display row y + k is output row r at the phase */
+                assert(c->y + k == 2 * r + (int)phase);
+                want_row(want, c, k, out_w);
+                written = true;
+            }
+        }
+        if (memcmp(&buffers[index][r * out_w], want, out_w * 2))
+        {
+            printf("case y0=%d x=%d dx=%d y=%d w=%d h=%d mode_w=%d d=%d bgr24=%d mode=%d "
+                    "field=%d fresh=%d row %d\n", c->y0, c->x, c->dx, c->y, c->w, c->h,
+                    c->mode_w, c->downscale, c->bgr24, c->mode, c->field, fresh, r);
+            assert(0);
+        }
+    }
+    /* Shrunk crops use the mode-width lines; full-width rows do not. */
+    bool kept = true;
+    for (unsigned i = 0; i < sizeof(ilace_modes); i++)
+        kept &= ((const uint8_t *)ilace_modes)[i] == 0x5a;
+    bool full = c->dx == 0 && c->w >= c->mode_w;
+    assert(kept == (!c->downscale || full || !written));
+    if (c->downscale && full && written)
+        ilace_full[c->mode_w == 640][c->bgr24]++;
+}
+
+/* Every mode of 480-line frames: heights, crop rows, starts near 0 and 511,
+   both fields, 15 and 24 bits, a start near the right edge of VRAM, both
+   panel sizes; destination x and width crops of 640- and 512-wide modes;
+   the same buffer again with the other field or mode. */
+static void check_interlace(void)
+{
+    static const int heights[] = {300, 358, 360, 448, 480, 512};
+    static const int starts[] = {0, 1, 300, 301, 510, 511};
+    static const int ys[] = {0, 1, 16, 32};
+    static const struct { int dx, w, mode_w; } spans[] = {
+        {0, 640, 640}, {8, 624, 640}, {5, 600, 640}, {8, 496, 512}, {0, 512, 512},
+        {0, 496, 512},
+    };
+    enum pcsx_interlace modes[] = {PCSX_INTERLACE_DISCARD, PCSX_INTERLACE_BOB,
+        PCSX_INTERLACE_PROGRESSIVE};
+
+    for (int d = 0; d < 2; d++)
+        for (int m = 0; m < 3; m++)
+        {
+            /* A 480-line panel shows Progressive at full height. */
+            if (!d && modes[m] == PCSX_INTERLACE_PROGRESSIVE)
+                continue;
+            for (unsigned hi = 0; hi < 6; hi++)
+                for (unsigned si = 0; si < 6; si++)
+                    for (unsigned yi = 0; yi < 4; yi++)
+                        for (int field = 0; field < 2; field++)
+                        {
+                            unsigned sp = (hi + si + yi) % 6;
+                            struct ilace_case c = {starts[si], 0, ys[yi], heights[hi], 640,
+                                480, d, (hi + si) & 1, modes[m], field, spans[sp].dx,
+                                spans[sp].w, spans[sp].mode_w};
+                            /* The core gives even x; odd x only tests the shrink phase. */
+                            if (!d)
+                            {
+                                c.mode_w = 640;
+                                c.dx &= ~1;
+                            }
+                            if (c.y + c.h > 512)
+                                c.h = 512 - c.y;
+                            if (si == 2 && yi == 1)
+                                c.x = 600;
+                            check_ilace(&c, true);
+                        }
+        }
+    /* The same buffer again: the other field, then other modes, with odd
+       destination rows and heights (written rows change). */
+    for (int d = 0; d < 2; d++)
+        for (int y = 0; y < 2; y++)
+        {
+            static const struct { enum pcsx_interlace mode; int field; } seq[] = {
+                {PCSX_INTERLACE_BOB, 0}, {PCSX_INTERLACE_BOB, 1}, {PCSX_INTERLACE_BOB, 0},
+                {PCSX_INTERLACE_PROGRESSIVE, 0}, {PCSX_INTERLACE_DISCARD, 0},
+                {PCSX_INTERLACE_PROGRESSIVE, 0}, {PCSX_INTERLACE_BOB, 1},
+            };
+            for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++)
+            {
+                if (!d && seq[i].mode == PCSX_INTERLACE_PROGRESSIVE)
+                    continue;
+                struct ilace_case c = {0, 0, y, 301, 640, 480, d, false, seq[i].mode,
+                    seq[i].field, 0, 640, 640};
+                check_ilace(&c, i == 0);
+            }
+        }
+    printf("interlace cases %u\n", ilace_cases);
+    /* The full-width shrink of both widths and depths */
+    for (int i = 0; i < 4; i++)
+        assert(ilace_full[i >> 1][i & 1]);
+    printf("full-width shrink cases 512/15 %u 512/24 %u 640/15 %u 640/24 %u\n",
+            ilace_full[0][0], ilace_full[0][1], ilace_full[1][0], ilace_full[1][1]);
+
+    /* 480-line panel, Progressive and Weave: all rows as before */
+    for (int mode = PCSX_INTERLACE_PROGRESSIVE; mode <= PCSX_INTERLACE_WEAVE;
+            mode += PCSX_INTERLACE_WEAVE)
+    {
+        struct ilace_case c = {0, 0, 0, 480, 640, 480, false, false, mode, 1, 0, 640, 640};
+        flip_ilace(0, &c);
+        assert(submitted.height == 480 && !submitted.field);
+    }
+    /* Not interlaced: the field is never passed. */
+    flip_frame(0, vram, 64, 0, 8, 4, 304, 224, 320, 240);
+    assert(!submitted.field);
 }
 
 /* frames per window of pcsx_gpu_limit.c */
@@ -376,6 +594,7 @@ int main(void)
     run_frames(WINDOW + 1, 0, 3000);
     assert(!prefetch_on);
 
+    check_interlace();
     puts("vout OK");
     return 0;
 }

@@ -43,3 +43,8 @@ int64_t pcsx_pacing_next(struct pcsx_pacing *pacing, int64_t now_us, float balan
     }
     return wait > 0 ? (int64_t)wait : 0;
 }
+
+double pcsx_pacing_late(const struct pcsx_pacing *pacing, int64_t now_us)
+{
+    return now_us - pacing->next_us;
+}

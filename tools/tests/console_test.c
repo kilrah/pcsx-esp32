@@ -243,6 +243,17 @@ bool p4_audio_volume(int steps, int *db)
     *db = volume_db;
     return true;
 }
+/* Mute, as the audio driver keeps it */
+static bool mute_state;
+bool p4_audio_mute(int on, bool *state)
+{
+    if (!speaker)
+        return false;
+    if (on >= 0)
+        mute_state = on;
+    *state = mute_state;
+    return true;
+}
 static bool audio_on = true;
 static int audio_mode = 2;
 static const char *const audio_modes[] = {"off", "rate", "wsola"};
@@ -424,6 +435,11 @@ static void test_serial(void)
     unsigned calls = volume_calls;
     receive_text("volume+\nvolumes\nvolume  +\n");
     assert(volume_calls == calls && !logs[0]);
+    /* Mute from the console; the volume stays */
+    receive_text("mute\nmute on\nmute\nmute off\n");
+    assert(!strcmp(logs, "I Mute: off\nI Mute: on\nI Mute: on\nI Mute: off\n") && !mute_state);
+    receive_text("mute  on\nmuteon\nmute yes\n");
+    assert(!logs[0] && !mute_state && volume_calls == calls);
     receive(30, 0, PCSX_SERIAL_COMMAND_VOLUME_UP);
     assert(!strcmp(logs, "I Volume: -6 dB\nI SERIAL seq=30 command=volume_up slot=0 result=done\n"));
     receive(31, 0, PCSX_SERIAL_COMMAND_VOLUME_DOWN);
@@ -435,6 +451,8 @@ static void test_serial(void)
             "I SERIAL seq=32 command=volume_up slot=0 result=unsupported\n"));
     receive_text("volume\n");
     assert(!strcmp(logs, "W Volume: no speaker\n"));
+    receive_text("mute on\n");
+    assert(!strcmp(logs, "W Mute: no speaker\n") && !mute_state);
     receive_text("audio\n");
     assert(!strcmp(logs, "W Audio: no speaker\n"));
     /* Status adds the volume, or that there is no speaker. */

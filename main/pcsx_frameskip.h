@@ -32,5 +32,14 @@ bool pcsx_frameskip_update(const struct pcsx_frameskip *state, int frames, uint3
 /* Queue level for Auto: reduced by 5% of its original value for each 1%
    of stretch, then clamped to 0..100. Stretch below 1 does not raise it. */
 unsigned pcsx_frameskip_occupancy(float fill, float stretch);
+/* Queue level for Auto without sound, from how late the frame starts:
+   100 on time, falling to 0 at one frame period late. */
+unsigned pcsx_frameskip_late_occupancy(double late_us, double period_us);
+
+/* True when a GPU status write ended a frame frameskip skipped: the core
+   decided at a display start in a later frame, at most 5 frames after the
+   last one, with frameskip set and active. last and now are the core's
+   last flip frame before and after the write. */
+bool pcsx_frameskip_skip_ended(int set, bool active, uint32_t last, uint32_t now);
 
 #endif

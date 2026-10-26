@@ -297,7 +297,7 @@ int pcsx_board_frame_acquire(unsigned width, unsigned height, void **pixels, siz
 }
 
 void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
-        uint32_t frame)
+        uint32_t frame, unsigned field)
 {
 }
 
@@ -312,6 +312,11 @@ void pcsx_board_prefetch(const void *ram, size_t ram_size, const void *vram, siz
 
 /* No speaker: sound is dropped. */
 bool pcsx_board_audio(void)
+{
+    return false;
+}
+
+bool pcsx_board_audio_on(void)
 {
     return false;
 }
@@ -365,6 +370,11 @@ int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
 bool pcsx_board_stalls(void)
 {
     return true;
+}
+
+enum pcsx_interlace pcsx_board_interlace(void)
+{
+    return PCSX_INTERLACE_PROGRESSIVE;
 }
 
 bool pcsx_board_prefetch_vram(bool on)

@@ -144,6 +144,17 @@ static bool volume(int steps)
     return true;
 }
 
+/* "mute": the state; "mute on|off" mutes or unmutes the DAC. */
+static void mute_command(int on)
+{
+    bool state;
+
+    if (!p4_audio_mute(on, &state))
+        ESP_LOGW(TAG, "Mute: no speaker");
+    else
+        ESP_LOGI(TAG, "Mute: %s", state ? "on" : "off");
+}
+
 /* "audio": the state; "audio on|off"; "audio stretch wsola|rate|off" */
 static void audio_command(const char *args)
 {
@@ -238,6 +249,9 @@ static void command_line(const char *line)
     else if (strcmp(line, "volume") == 0 || strcmp(line, "volume +") == 0
             || strcmp(line, "volume -") == 0)
         volume(!line[6] ? 0 : line[7] == '+' ? 1 : -1);
+    else if (strcmp(line, "mute") == 0 || strcmp(line, "mute on") == 0
+            || strcmp(line, "mute off") == 0)
+        mute_command(!line[4] ? -1 : line[6] == 'n');
     else if (strcmp(line, "game") == 0 || strncmp(line, "game ", 5) == 0)
     {
         if (card_ready())

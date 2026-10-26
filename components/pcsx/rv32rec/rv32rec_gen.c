@@ -96,6 +96,8 @@ struct slow {
 	/* Branch to the memory access path in the block tail, or NULL */
 	u8 *lut;
 	u8 lut_k;
+	/* A T1 guard that tests the scratchpad first: KSEG0 RAM in the tail */
+	u8 sp_first;
 	/* A load's register for its value on every path, or 0 for a0 */
 	u8 ld;
 	u8 *cont;
@@ -1320,6 +1322,8 @@ unsigned rv32rec_t1_saved;
 /* F3: branch-word guards emitted, T1 pointers kept at joins, joins with
    wanted pointers that keep none */
 unsigned rv32rec_t1_pre, rv32rec_t1_join_kept, rv32rec_t1_join_lost;
+/* Accesses and guards that test the scratchpad first */
+unsigned rv32rec_spad_first;
 #endif
 static int cache_find(const struct gen *g, int r);
 static int t1_load(struct gen *g, u32 code, unsigned n, int k);
@@ -1345,6 +1349,13 @@ static unsigned plan_n;
 static u8 t1_planned;
 /* F3: base + 1 of the guard at branch word i, for its delay slot */
 static u8 t1_pre[RV32REC_BLOCK_INSNS];
+/* The value word i's base register is expected to hold (sp_ok[i]): the
+   block's entry values (env->gpr at translation) carried in word order
+   through ADDIU, ORI and LUI. A hint for the order of address tests. */
+static u32 sp_val[RV32REC_BLOCK_INSNS];
+static u8 sp_ok[RV32REC_BLOCK_INSNS];
+static int spad_hint_at(const struct gen *g, unsigned i, s32 d);
+static int spad_hint(const struct gen *g, u32 code);
 /* F3: t1_scan() places such guards and keeps facts at joins */
 static u8 t1_f3;
 /* F3 at join i: bases whose covered accesses come after it; forward
@@ -1493,9 +1504,13 @@ static int cache_slot(struct gen *g, int r)
 	int k = cache_find(g, r);
 
 	if (k < 0) {
+		unsigned n = 0;
+
+		/* A T1 pointer goes last: its covered accesses would take the
+		   normal path. */
 		do
 			k = g->victim++ % POOL;
-		while (g->pinned >> k & 1);
+		while (g->pinned >> k & 1 || (g->hp_mask >> k & 1 && n++ < POOL));
 		if (g->dirty >> k & 1) {
 			wb_store(g, 1u << k);
 			g->dirty &= ~(1u << k);
@@ -2165,6 +2180,7 @@ static struct slow *slow_add(struct gen *g, int call, uintptr_t fn, unsigned n)
 	sl->fn = fn;
 	sl->call = call;
 	sl->exit = 0;
+	sl->sp_first = 0;
 	sl->spad = 0;
 	sl->value = A2;
 	sl->addr_known = 0;
@@ -2330,6 +2346,28 @@ static void emit_load_as(struct gen *g, u32 code, unsigned n, int k)
 		sl->cont = g->p;
 		return;
 	}
+	if (!tail_far && spad_hint(g, code)) {
+		/* The scratchpad expected: tested first; other addresses on
+		   the tail's scratchpad and LUT path */
+		s32 hw_lo = (s32)((u32)g->env->hw << 20) >> 20;
+
+		emit(g, SRLI(T0, A1, 10));
+		emit(g, LUI(T1, 0x1f800000 >> 10));
+		sl->lut = g->p;
+		sl->lut_k = k;
+		emit(g, BNE(T0, T1, 0));
+#ifdef RV32REC_T1_TEST
+		rv32rec_spad_first++;
+#endif
+		site_regs(g, &sl->st);
+		sl->regs = 1;
+		emit(g, ANDI(T0, A1, 0x3ff));
+		emit(g, LUI(T1, (u32)g->env->hw - (u32)hw_lo));
+		emit(g, ADD(T0, T0, T1));
+		load_at(g, k, hw_lo);
+		sl->cont = g->p;
+		return;
+	}
 	/* The first 2 MiB of KSEG0 are read without the LUT. */
 	emit_win(g);
 	if (tail_far) {
@@ -2369,6 +2407,20 @@ static int t1_at(const struct gen *g, unsigned *i)
 		&& (!g->at.bd || t1_role[*i] == 2);
 }
 
+/* The address of word i is expected in the KUSEG scratchpad
+   (1f800000-1f8003ff) with base displacement d. */
+static int spad_hint_at(const struct gen *g, unsigned i, s32 d)
+{
+	return g->at.pc >= g->bpc && i < plan_n && plan_pc == g->bpc && sp_ok[i]
+		&& (sp_val[i] + (u32)d) >> 10 == 0x1f800000 >> 10;
+}
+
+/* As spad_hint_at() for the access being translated */
+static int spad_hint(const struct gen *g, u32 code)
+{
+	return (code >> 21 & 31) && spad_hint_at(g, (g->at.pc - g->bpc) / 4, (s16)code);
+}
+
 /* The T1 guard of base r at word i: hp in slot *hh. A fact with stores
    also tests the pair tag of v + lo's page here (that page and the next;
    v + hi - 1 is on one of them), so its stores
@@ -2380,6 +2432,7 @@ static int t1_guard(struct gen *g, unsigned i, u32 r, unsigned n, unsigned low,
 {
 	int h = cache_find(g, HP_TAG(r)), v, cnt = 0, site = 0;
 	u32 span, ram_pt = (u32)g->env->page_pair - ((u32)g->env->ram >> 12);
+	u8 *sp_jump = NULL;
 	struct slow *sl;
 
 	for (unsigned k = 0; k < POOL; k++)
@@ -2414,10 +2467,31 @@ static int t1_guard(struct gen *g, unsigned i, u32 r, unsigned n, unsigned low,
 	   when v + lo < 0x80200001 - span as signed numbers; the scratchpad
 	   and KUSEG RAM in the tail (t0 = v + lo) */
 	emit(g, ADDI(T0, v, t1_lo[i]));
-	li(g, T1, 0x80200001u - span);
-	slow_branch(g, sl, &site, BGE(T0, T1, 0));
-	li(g, T2, (u32)g->env->ram - 0x80000000u);
-	emit(g, ADD(pool[h], v, T2));
+	if (!tail_far && span <= 0x400 && spad_hint_at(g, i, t1_lo[i])) {
+		/* The scratchpad expected (KUSEG): hp = psxH + (v + lo) %
+		   0x400 - lo, no page tags; other addresses in the tail */
+		emit(g, SRLI(T1, T0, 10));
+		emit(g, LUI(T2, 0x1f800000 >> 10));
+		slow_branch(g, sl, &site, BNE(T1, T2, 0));
+		emit(g, ANDI(T2, T0, 0x3ff));
+		li(g, T1, 0x400 - span);
+		slow_branch(g, sl, &site, BLTU(T1, T2, 0));
+		li(g, T1, (u32)g->env->hw - (u32)(s32)t1_lo[i]);
+		emit(g, ADD(pool[h], T2, T1));
+		sl->sp_first = 1;
+#ifdef RV32REC_T1_TEST
+		rv32rec_spad_first++;
+#endif
+		if (t1_st[i]) {
+			sp_jump = g->p;
+			emit(g, JAL(X0, 0));
+		}
+	} else {
+		li(g, T1, 0x80200001u - span);
+		slow_branch(g, sl, &site, BGE(T0, T1, 0));
+		li(g, T2, (u32)g->env->ram - 0x80000000u);
+		emit(g, ADD(pool[h], v, T2));
+	}
 	sl->cont = g->p;
 	if (t1_st[i]) {
 		/* RAM: lo and hi - 1 fit 12 bits (t1_plan()), so the last
@@ -2430,6 +2504,8 @@ static int t1_guard(struct gen *g, unsigned i, u32 r, unsigned n, unsigned low,
 		slow_branch(g, sl, &site, BNE(T0, X0, 0));
 	}
 	sl->t1_cont = g->p;
+	if (sp_jump)
+		patch(sp_jump, g->p);
 	/* The base is tested; covered offsets are aligned (t1_plan()). */
 	if (t1_wmax[i] > 1 && low < (t1_wmax[i] > 2 ? 2u : 1u)) {
 		emit(g, ANDI(T2, v, t1_wmax[i] - 1));
@@ -3477,6 +3553,29 @@ static void emit_store(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 	site_regs(g, &sl->st);
 	sl->regs = 1;
 	sl->value = v;
+	if (!tail_far && spad_hint(g, code)) {
+		/* The scratchpad expected: tested first, low bits masked as
+		   psxmem.c does; other addresses on the tail's scratchpad and
+		   slow path */
+		s32 hw_lo = (s32)((u32)g->env->hw << 20) >> 20;
+
+		emit(g, SRLI(T0, A1, 10));
+		emit(g, LUI(T1, 0x1f800000 >> 10));
+		sl->lut = g->p;
+		sl->lut_k = k;
+		emit(g, BNE(T0, T1, 0));
+#ifdef RV32REC_T1_TEST
+		rv32rec_spad_first++;
+#endif
+		emit(g, ANDI(T0, A1, 0x400 - size));
+		emit(g, LUI(T1, (u32)g->env->hw - (u32)hw_lo));
+		emit(g, ADD(T0, T0, T1));
+		store_at(g, k, v, T0, hw_lo);
+		if (slot)
+			emit(g, ADDI(A0, X0, 0));
+		sl->cont = g->p;
+		return;
+	}
 	/* The first 2 MiB of KSEG0 */
 	emit_win(g);
 	if (tail_far)
@@ -5598,6 +5697,31 @@ static void t1_scan(const struct rv32rec_env *env, const struct block *b, int ke
 			t1_role[i] = 0;
 }
 
+/* Fills sp_val and sp_ok for the planned words. */
+static void sp_predict(const struct rv32rec_env *env, const struct block *b)
+{
+	const u32 *gpr = (const u32 *)env->gpr;
+	u32 val[32], ok = gpr ? ~1u : 0;
+
+	for (unsigned r = 0; r < 32; r++)
+		val[r] = r && gpr ? gpr[r] : 0;
+	for (unsigned i = 0; i < plan_n; i++) {
+		u32 code = b->src[i], op = code >> 26, rs = code >> 21 & 31, rt = code >> 16 & 31;
+		u32 w = (u32)plan_op_at(b->src, i)->writes;
+
+		sp_ok[i] = rs && (ok >> rs & 1);
+		sp_val[i] = val[rs];
+		if (rt && w == 1u << rt && (op == 9 || op == 13) && (!rs || (ok >> rs & 1))) {
+			val[rt] = op == 9 ? val[rs] + (u32)(s32)(s16)code : val[rs] | (code & 0xffff);
+			ok |= 1u << rt;
+		} else if (rt && w == 1u << rt && op == 15) {
+			val[rt] = code << 16;
+			ok |= 1u << rt;
+		} else
+			ok &= ~w;
+	}
+}
+
 static void t1_plan(const struct rv32rec_env *env, const struct block *b)
 {
 	static u8 f3_role[RV32REC_BLOCK_INSNS], f3_pre[RV32REC_BLOCK_INSNS];
@@ -6173,6 +6297,7 @@ static size_t translate(void *out, size_t room,
 				b.is_target[to] = 1;
 		plan_build(env, &b);
 	t1_plan(env, &b);
+	sp_predict(env, &b);
 	}
 	for (i = 0; RV32REC_F3 && jk_any && i < count; i++)
 		if (branch_target(src[i], pc + 4 * i, &target)
@@ -6626,6 +6751,16 @@ done:
 			li(&g, T2, (u32)env->ram);
 			emit(&g, ADD(sl->t1_hp, sl->t1_v, T2));
 			emit_back(&g, sl->cont);
+			if (sl->sp_first) {
+				/* KSEG0 RAM, as the other guards' inline form */
+				patch(fs[1], g.p);
+				li(&g, T1, 0x80200001u - sl->t1_span);
+				fs[1] = g.p;
+				emit(&g, BGE(T0, T1, 0));
+				li(&g, T2, (u32)env->ram - 0x80000000u);
+				emit(&g, ADD(sl->t1_hp, sl->t1_v, T2));
+				emit_back(&g, sl->cont);
+			}
 guard_exit:
 			/* Before the access, as a stub without a path: the
 			   dispatcher runs it and builds the block without this

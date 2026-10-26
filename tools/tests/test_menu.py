@@ -127,8 +127,9 @@ class MenuTest(unittest.TestCase):
 
     def test_frontend_frameskip(self):
         """The frontend answers the frameskip options from the board, reports
-        changes, and gives the core the speaker queue before each frame only
-        with a speaker (frameskip_test checks the answers)."""
+        changes, and gives the core a queue level before each frame: the
+        speaker queue while sound plays, else frame lateness (frameskip_test
+        checks the answers)."""
         frontend = (REPO / "main/pcsx_frontend.c").read_text()
         get = frontend[frontend.index("case RETRO_ENVIRONMENT_GET_VARIABLE:"):]
         self.assertLess(get.index("pcsx_frameskip_option(&frameskip, variable->key"),
@@ -138,14 +139,30 @@ class MenuTest(unittest.TestCase):
         self.assertIn("pcsx_frameskip_update(&frameskip, frames, changes, pcsx_profile_quiet())",
                       update)
         # The stall choice: read as pcsx_rearmed_nostalls, and a change is an update.
-        self.assertIn("|| pcsx_board_stalls() != stalls;", update)
+        self.assertIn("|| pcsx_board_stalls() != stalls || pcsx_board_interlace() != interlace;",
+                      update)
+        # The 480-line mode: answered from the board, a change is an update.
+        ilace = get[get.index('"pcsx_rearmed_ilace_mode"'):]
+        ilace = ilace[:ilace.index("return true;")]
+        self.assertIn("interlace = pcsx_board_interlace();", ilace)
+        self.assertIn("variable->value = modes[interlace];", ilace)
         nostalls = get[get.index('"pcsx_rearmed_nostalls"'):]
         nostalls = nostalls[:nostalls.index("return true;")]
         self.assertIn("stalls = pcsx_board_stalls();", nostalls)
         self.assertIn('variable->value = stalls ? "disabled" : "enabled";', nostalls)
         self.assertLess(get.index('"pcsx_rearmed_nostalls"'), get.index("option->default_value"))
+        # Skipped frames: counted only at the core's display start decision
+        # (GPU status writes, linked with --wrap), not from pictures shown.
+        wrap = frontend[frontend.index("void __wrap_GPUwriteStatus(uint32_t data)"):]
+        wrap = wrap[:wrap.index("\n}\n")]
+        self.assertLess(wrap.index("bool active = gpu.frameskip.active;"),
+                        wrap.index("__real_GPUwriteStatus(data);"))
+        self.assertIn("pcsx_frameskip_skip_ended(gpu.frameskip.set, active, last,", wrap)
+        self.assertEqual(frontend.count("pcsx_profile_skipped_add("), 1)
+        self.assertIn('"-Wl,--wrap=GPUwriteStatus"', (REPO / "main/CMakeLists.txt").read_text())
         status = frontend[frontend.index("case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:"):]
-        self.assertIn("callback && pcsx_board_audio() ? callback->callback : NULL",
+        # Auto runs with or without sound: the callback is always taken.
+        self.assertIn("audio_status = callback ? callback->callback : NULL;\n        return true;",
                       status[:status.index("}")])
         loop = frontend[frontend.index("while (output_result == ESP_OK)"):]
         self.assertLess(loop.index("audio_status(true, occupancy, occupancy < threshold);"),
@@ -155,8 +172,13 @@ class MenuTest(unittest.TestCase):
         self.assertEqual(frontend.count("pcsx_board_audio_stretch()"), 1)
         report = loop[loop.index("if (audio_status)"):]
         report = report[:report.index("audio_status(true, occupancy")]
-        self.assertIn("pcsx_frameskip_occupancy(pcsx_board_audio_fill(),\n"
-                      "                            pcsx_board_audio_stretch());", report)
+        # The speaker queue while sound plays, else frame lateness
+        self.assertIn("if (pcsx_board_audio_on())\n"
+                      "                        occupancy = pcsx_frameskip_occupancy(pcsx_board_audio_fill(),\n"
+                      "                                pcsx_board_audio_stretch());", report)
+        self.assertIn("occupancy = pcsx_frameskip_late_occupancy(\n"
+                      "                                pcsx_pacing_late(&pacing, esp_timer_get_time()),\n"
+                      "                                pacing.period_us);", report)
         core = (REPO / "components/pcsx/core/frontend/libretro.c").read_text()
         register = core[core.index("static void retro_set_audio_buff_status_cb(void)"):]
         register = register[:register.index("buf_status_cb.callback")]

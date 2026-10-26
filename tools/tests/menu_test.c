@@ -93,13 +93,15 @@ void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
 }
 
 /* The settings file: frameskip, frameskip_threshold and stalls */
-static char setting_frameskip[16], setting_threshold[16], setting_stalls[16];
+static char setting_frameskip[16], setting_threshold[16], setting_stalls[16],
+        setting_interlace[16];
 static unsigned setting_writes;
 bool p4_setting_get(const char *key, char *value, size_t size)
 {
     const char *text = !strcmp(key, "frameskip") ? setting_frameskip
             : !strcmp(key, "frameskip_threshold") ? setting_threshold
-            : !strcmp(key, "stalls") ? setting_stalls : "";
+            : !strcmp(key, "stalls") ? setting_stalls
+            : !strcmp(key, "interlace") ? setting_interlace : "";
     if (!text[0] || strlen(text) >= size)
         return false;
     strcpy(value, text);
@@ -110,7 +112,8 @@ bool p4_setting_set(const char *key, const char *value)
 {
     char *text = !strcmp(key, "frameskip") ? setting_frameskip
             : !strcmp(key, "frameskip_threshold") ? setting_threshold
-            : !strcmp(key, "stalls") ? setting_stalls : NULL;
+            : !strcmp(key, "stalls") ? setting_stalls
+            : !strcmp(key, "interlace") ? setting_interlace : NULL;
     assert(text && strlen(value) < sizeof(setting_frameskip));
     strcpy(text, value);
     setting_writes++;
@@ -143,6 +146,21 @@ void heap_caps_free(void *p)
     free(p);
 }
 
+/* The 480-line modes of the board and its panel rows: a 240-line panel at
+   first */
+static unsigned interlace_modes = 1u << PCSX_INTERLACE_DISCARD | 1u << PCSX_INTERLACE_BOB;
+static unsigned panel_rows = 240;
+
+unsigned p4_board_interlace_modes(void)
+{
+    return interlace_modes;
+}
+
+void pcsx_board_panel_info(struct pcsx_panel *panel)
+{
+    *panel = (struct pcsx_panel){.width = panel_rows * 4 / 3, .height = panel_rows};
+}
+
 /* The speaker, and whether it plays ("audio on") */
 static bool speaker_on = true, speaker_plays = true;
 static int volume = -6;
@@ -152,6 +170,21 @@ bool p4_audio_state(bool *on, const char **stretch)
         return false;
     *on = speaker_plays;
     *stretch = "wsola";
+    return true;
+}
+/* Mute, as the audio driver keeps it */
+static bool mute_on;
+static unsigned mute_sets;
+bool p4_audio_mute(int on, bool *state)
+{
+    if (!speaker_on)
+        return false;
+    if (on >= 0)
+    {
+        mute_on = on;
+        mute_sets++;
+    }
+    *state = mute_on;
     return true;
 }
 bool p4_audio_volume(int steps, int *db)
@@ -486,7 +519,7 @@ static void test_settings(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(menu.page == PAGE_SETTINGS && menu.rows == 3 && item() == ITEM_FRAMESKIP);
+    assert(menu.page == PAGE_SETTINGS && menu.rows == 5 && item() == ITEM_FRAMESKIP);
     assert(text_at(MENU_TEXT_X, MENU_TITLE_Y + 16, "Settings", P4_UI_COLOR_DIM));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y, "< Off >", P4_UI_COLOR_TEXT));
     press(PCSX_SERIAL_DOWN);
@@ -529,11 +562,11 @@ static void test_frameskip(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(item() == ITEM_FRAMESKIP && menu.rows == 3);
+    assert(item() == ITEM_FRAMESKIP && menu.rows == 5);
     /* Right: Auto, which brings Threshold; Right again: 1 */
     press(PCSX_SERIAL_RIGHT);
     assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes != before);
-    assert(menu.rows == 4 && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
+    assert(menu.rows == 6 && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
     assert(text_at(MENU_WIDE_RIGHT - 8 * 7, MENU_LIST_Y, "< Auto >", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y + 16, "< 50% >", P4_UI_COLOR_TEXT));
     /* Threshold in 10% steps, 10% to 90%; each step is a change for the core. */
@@ -551,7 +584,7 @@ static void test_frameskip(void)
     press(PCSX_SERIAL_RIGHT);
     press(PCSX_SERIAL_UP);
     press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 3);
+    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 5);
     assert(text_at(MENU_WIDE_RIGHT - 5 * 7, MENU_LIST_Y, "< 1 >", P4_UI_COLOR_TEXT));
     /* Up to 9, then Off; Left from Off wraps to 9 */
     for (int i = 0; i < 8; i++)
@@ -561,24 +594,21 @@ static void test_frameskip(void)
     assert(frameskip(&threshold, NULL) == 0);
     press(PCSX_SERIAL_LEFT);
     assert(frameskip(&threshold, NULL) == 9);
-    /* Without a speaker there is no Auto: Off is followed by 1. */
+    /* Auto also without a speaker: Off is followed by Auto. */
     press(PCSX_SERIAL_RIGHT);
     speaker_on = false;
     press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == 1);
-    speaker_on = true;
-    press(PCSX_SERIAL_LEFT);
     assert(frameskip(&threshold, NULL) == PCSX_BOARD_FRAMESKIP_AUTO);
-    /* Auto reads as off without the speaker, and while it is turned off;
-       either way the core is told of a change. */
+    speaker_on = true;
+    /* Auto stays Auto with the speaker gone or turned off, with no change
+       for the core: the frontend reads frame lateness then. */
     assert(frameskip(&threshold, &before) == PCSX_BOARD_FRAMESKIP_AUTO);
     speaker_on = false;
-    assert(frameskip(&threshold, &changes) == 0 && changes != before);
+    assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes == before);
     speaker_on = true;
     speaker_plays = false;
-    assert(frameskip(&threshold, &changes) == 0 && changes != before);
-    speaker_plays = true;
     assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes == before);
+    speaker_plays = true;
     press(PCSX_SERIAL_B);
     p4_menu_close();
 
@@ -619,6 +649,46 @@ static void test_frameskip(void)
     assert(!setting_writes);
 }
 
+/* Mute: below Volume, shown with a speaker; A, Left and Right toggle it and
+   leave the volume as it is. */
+static void test_mute(void)
+{
+    int before = volume;
+
+    mute_on = false;
+    mute_sets = 0;
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    go_to(ITEM_MUTE);
+    assert(menu.items[1] == ITEM_VOLUME && menu.items[2] == ITEM_MUTE && item() == ITEM_MUTE);
+    int y = MENU_LIST_Y + 2 * 16;
+    assert(text_at(MENU_TEXT_X, y, "Mute", P4_UI_COLOR_TEXT));
+    assert(text_at(MENU_WIDE_RIGHT - 7 * 7, y, "< Off >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_A);
+    assert(mute_on && mute_sets == 1 && menu.open && item() == ITEM_MUTE);
+    assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< On >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    assert(!mute_on);
+    press(PCSX_SERIAL_LEFT);
+    assert(mute_on && mute_sets == 3 && volume == before);
+    p4_menu_status();
+    assert(!strcmp(last_log, "Menu open, page=Settings item=Mute slot=2"));
+    press(PCSX_SERIAL_B);
+    p4_menu_close();
+    /* Without a speaker there is no Mute. */
+    speaker_on = false;
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    for (int i = 0; i < menu.rows; i++)
+        assert(menu.items[i] != ITEM_MUTE && menu.items[i] != ITEM_VOLUME);
+    press(PCSX_SERIAL_B);
+    p4_menu_close();
+    speaker_on = true;
+    mute_on = false;
+}
+
 static void test_stalls(void)
 {
     /* On at first; nothing to save */
@@ -633,8 +703,9 @@ static void test_stalls(void)
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
     press(PCSX_SERIAL_UP);
-    assert(item() == ITEM_STALLS && menu.items[menu.rows - 1] == ITEM_STALLS);
-    int y = MENU_LIST_Y + (menu.rows - 1) * 16;
+    press(PCSX_SERIAL_UP);
+    assert(item() == ITEM_STALLS && menu.items[menu.rows - 2] == ITEM_STALLS);
+    int y = MENU_LIST_Y + (menu.rows - 2) * 16;
     assert(text_at(MENU_TEXT_X, y, "CPU Stalls", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< On >", P4_UI_COLOR_TEXT));
     /* Left and Right both toggle. */
@@ -679,6 +750,94 @@ static void test_stalls(void)
     assert(!setting_writes);
     setting_stalls[0] = '\0';
     p4_menu_init();
+}
+
+/* Interlace: the board's modes in turn from its default, saved by key;
+   a saved mode the board does not show gives the default. */
+static void test_interlace(void)
+{
+    setting_writes = 0;
+    setting_interlace[0] = '\0';
+    p4_menu_init();
+    assert(pcsx_board_interlace() == PCSX_INTERLACE_DISCARD);
+    p4_menu_upkeep();
+    assert(!setting_writes);
+
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    press(PCSX_SERIAL_UP);
+    assert(item() == ITEM_INTERLACE && menu.items[menu.rows - 1] == ITEM_INTERLACE);
+    int y = MENU_LIST_Y + (menu.rows - 1) * 16;
+    assert(text_at(MENU_TEXT_X, y, "Interlace", P4_UI_COLOR_TEXT));
+    assert(text_at(MENU_WIDE_RIGHT - 11 * 7, y, "< Discard >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_board_interlace() == PCSX_INTERLACE_BOB);
+    assert(text_at(MENU_WIDE_RIGHT - 7 * 7, y, "< Bob >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_board_interlace() == PCSX_INTERLACE_DISCARD);
+    press(PCSX_SERIAL_LEFT);
+    assert(pcsx_board_interlace() == PCSX_INTERLACE_BOB);
+    press(PCSX_SERIAL_B);
+    p4_menu_close();
+    p4_menu_upkeep();
+    assert(setting_writes == 1 && !strcmp(setting_interlace, "bob"));
+    p4_menu_upkeep();
+    assert(setting_writes == 1);
+
+    /* All four on a 480-line panel, in order both ways */
+    interlace_modes = (1u << PCSX_INTERLACE_MODES) - 1;
+    panel_rows = 480;
+    static const char *const keys[] = {"progressive", "discard", "bob", "weave"};
+    for (int i = 0; i < PCSX_INTERLACE_MODES; i++)
+    {
+        snprintf(setting_interlace, sizeof(setting_interlace), "%s", keys[i]);
+        p4_menu_init();
+        assert(pcsx_board_interlace() == (enum pcsx_interlace)i);
+    }
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    press(PCSX_SERIAL_UP);
+    press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_board_interlace() == PCSX_INTERLACE_PROGRESSIVE);
+    press(PCSX_SERIAL_LEFT);
+    press(PCSX_SERIAL_LEFT);
+    assert(pcsx_board_interlace() == PCSX_INTERLACE_BOB);
+    press(PCSX_SERIAL_B);
+    p4_menu_close();
+
+    /* Unknown or not shown here: the default */
+    snprintf(setting_interlace, sizeof(setting_interlace), "Bob");
+    p4_menu_init();
+    assert(pcsx_board_interlace() == PCSX_INTERLACE_BOB);
+    interlace_modes = 1u << PCSX_INTERLACE_DISCARD | 1u << PCSX_INTERLACE_BOB;
+    panel_rows = 240;
+    snprintf(setting_interlace, sizeof(setting_interlace), "weave");
+    p4_menu_init();
+    assert(pcsx_board_interlace() == PCSX_INTERLACE_DISCARD);
+
+    /* Without a saved mode: Discard below 480 panel rows, Bob from 480 */
+    static const struct { unsigned rows; enum pcsx_interlace mode; } rules[] = {
+        {240, PCSX_INTERLACE_DISCARD}, {272, PCSX_INTERLACE_DISCARD},
+        {320, PCSX_INTERLACE_DISCARD}, {479, PCSX_INTERLACE_DISCARD},
+        {480, PCSX_INTERLACE_BOB}, {600, PCSX_INTERLACE_BOB}, {800, PCSX_INTERLACE_BOB},
+        {1080, PCSX_INTERLACE_BOB},
+    };
+    interlace_modes = (1u << PCSX_INTERLACE_MODES) - 1;
+    setting_interlace[0] = '\0';
+    for (unsigned i = 0; i < sizeof(rules) / sizeof(rules[0]); i++)
+    {
+        panel_rows = rules[i].rows;
+        assert(pcsx_interlace_default(rules[i].rows) == rules[i].mode);
+        p4_menu_init();
+        assert(pcsx_board_interlace() == rules[i].mode);
+    }
+    interlace_modes = 1u << PCSX_INTERLACE_DISCARD | 1u << PCSX_INTERLACE_BOB;
+    panel_rows = 240;
+    setting_interlace[0] = '\0';
+    p4_menu_init();
+    setting_writes = 0;
 }
 
 static void test_game_list(void)
@@ -878,7 +1037,9 @@ int main(void)
     test_slot_save_load_reset();
     test_settings();
     test_frameskip();
+    test_mute();
     test_stalls();
+    test_interlace();
     test_game_list();
     test_select_start();
     test_capture_and_memory();

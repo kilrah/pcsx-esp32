@@ -26,9 +26,10 @@ esp_err_t p4_nano_lcd_present(const void *pixels, unsigned width, unsigned heigh
 /* Converted frames from CPU1: acquire returns a source buffer index, or -1
    without output. A frame waiting for the PPA can be dropped for a new one. */
 int p4_nano_lcd_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch);
-/* Queues an acquired buffer for scaling; frame is the request frame. */
+/* Queues an acquired buffer for scaling; frame is the request frame, field
+   as in pcsx_board_frame_submit(). */
 void p4_nano_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
-        uint32_t frame);
+        uint32_t frame, unsigned field);
 /* The task that sends panel buffers. */
 void *p4_nano_lcd_task(void);
 

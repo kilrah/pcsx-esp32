@@ -25,6 +25,9 @@ static int dma6_test;
 static int sw_irq_test, any_exc_test;
 /* The callback entry is built (env.cb) */
 static int cb_entry_on = 1;
+/* Nonzero: blocks are translated with the guest registers as a hint
+   for scratchpad-first accesses (env.gpr) */
+static int spad_first_on;
 /* rec_cb's address (RV32REC_TEST_CB_ADDR: in [CB_ADDR, CB_ADDR + 0x1000)) */
 static u32 cb_addr = 0x58004000;
 static u32 initial_sr;
@@ -1456,6 +1459,7 @@ static void jit_setup(void)
     /* The shared stall routines store the budget there. */
     rec.env.budget = BUDGET_ADDR;
     rec.env.cb = cb_entry_on ? cb_addr : 0;
+    rec.env.gpr = spad_first_on ? (uintptr_t)psxRegs.GPR.r : 0;
     assert(code_setup(code_buf, CODE_ADDR, sizeof(code_buf)));
     rec.env.blocks = BLOCKS_ADDR;
     rec.env.page_code = PAGES_ADDR;
@@ -15429,8 +15433,8 @@ static void check_t1_f3_link(void)
 
 /* F3 boundaries. The join loop of t1_f3_run(): a guard at the first
    bgez for its slot store, a0's pointer kept at both joins (J1, J2).
-   evict: on the way on from the first branch, ten other registers take
-   every pool slot, so that arrival at J1 holds no pointer. load: the
+   evict: on the way on from the first branch, ten other registers pass
+   through the pool; the pointer is evicted last, so it stays. load: the
    first branch goes to J2 (a recorded arrival with the pointer); the
    second branch's slot is a load, its arrival at J2 is not recorded, and
    J2 reads the loaded register in its load delay. Gives the pointers
@@ -15483,8 +15487,44 @@ static void t1_f3_bound(int form, const u32 *bases, u32 n, unsigned *kept, unsig
     *lost = rv32rec_t1_join_lost - lost0;
 }
 
-/* Pool eviction at a forward join, and a load-slot arrival: no pointer
-   goes on there; both ways run against the interpreter. */
+/* Scratchpad first: a called block is translated while its a0 is in the
+   scratchpad, so its guard (a0), plain load (a1) and plain store (a2)
+   test the scratchpad first; later calls pass KSEG0 RAM, KUSEG RAM, the
+   KSEG0 scratchpad and a span past the scratchpad's end through the same
+   code. check_spad() runs with the hint as well. */
+static void check_t1_spad_first(void)
+{
+    static const u32 bases[] = { 0x1f800100, 0x80031000, 0x00031100, 0x9f800200,
+        0x1f8003a0, 0x80031040, 0x1f8003f8, 0x1f800200, 0x80031080 };
+    const u32 n = sizeof(bases) / sizeof(bases[0]);
+    const u32 sub = 0x80010000 + 4 * 11;
+    const u32 src[] = {
+        t1_i(T1_LUI, 0, 16, 0x8003), t1_i(T1_ADDIU, 0, 17, n),
+        /* loop: */
+        t1_i(T1_LW, 16, 4, 0), t1_i(T1_ADDIU, 16, 16, 4), 3u << 26 | (sub >> 2 & 0x3ffffff), 0,
+        t1_i(T1_ADDIU, 17, 17, -1), t1_i(0x05, 17, 0, 2 - 8), 0,
+        0x1000ffff, 0,
+        /* sub: */
+        t1_i(T1_LW, 4, 8, 4), t1_i(T1_LW, 4, 9, 8), t1_i(T1_SW, 4, 9, 12), t1_i(T1_LBU, 4, 10, 6),
+        t1_i(T1_ADDIU, 4, 5, 0x20), t1_i(T1_LW, 5, 11, 0), t1_i(T1_ADDIU, 4, 6, 0x40),
+        t1_i(T1_SW, 6, 8, 0), t1_addu(2, 2, 8), t1_addu(2, 2, 10), t1_addu(2, 2, 11),
+        31 << 21 | 8, 0,
+    };
+    unsigned first = rv32rec_spad_first;
+
+    spad_first_on = 1;
+    t1_table = bases;
+    t1_table_n = n;
+    t1_run(src, sizeof(src) / 4, 3000);
+    assert(psxRegs.GPR.r[17] == 0);
+    assert(rv32rec_t1_force || rv32rec_spad_first - first >= 3);
+    t1_table_n = 0;
+    check_spad();
+    spad_first_on = 0;
+}
+
+/* Pool pressure before a forward join keeps the pointer; a load-slot
+   arrival keeps none; both ways run against the interpreter. */
 static void check_t1_f3_join(void)
 {
     static const u32 good[] = { 0x80031000, 0x80031100, 0x80031200, 0x80031300 };
@@ -15497,11 +15537,11 @@ static void check_t1_f3_join(void)
 
         for (int form = F3B_PLAIN; form <= F3B_LOAD; form++)
             t1_f3_bound(form, good, 4, &kept[form], &lost[form]);
-        /* Plain: both joins keep a0's pointer; evicted: neither (J2
-           has no pointer left to keep); load slot: not J2 */
+        /* Plain and under pool pressure: both joins keep a0's pointer;
+           load slot: not J2 */
         if (!rv32rec_t1_force) {
             assert(kept[F3B_PLAIN] && !lost[F3B_PLAIN]);
-            assert(!kept[F3B_EVICT] && lost[F3B_EVICT]);
+            assert(kept[F3B_EVICT] == kept[F3B_PLAIN] && !lost[F3B_EVICT]);
             assert(!kept[F3B_LOAD] && lost[F3B_LOAD]);
         }
         t1_f3_bound(F3B_EVICT, bad, 5, &kept[0], &lost[0]);
@@ -16613,6 +16653,8 @@ int main(int argc, char **argv)
         check_t1_f3_pending();
     } else if (!strcmp(argv[1], "t1_f3_join")) {
         check_t1_f3_join();
+    } else if (!strcmp(argv[1], "t1_spad_first")) {
+        check_t1_spad_first();
     } else if (!strcmp(argv[1], "t1_f3_cut")) {
         check_t1_f3_cut();
     } else if (!strcmp(argv[1], "t1_f3_gte")) {

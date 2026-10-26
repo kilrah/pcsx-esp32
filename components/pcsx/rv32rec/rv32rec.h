@@ -107,6 +107,9 @@ struct rv32rec_env {
 	uintptr_t pend;
 	uintptr_t blocks;	/* uint32_t[], RAM word -> block body */
 	uintptr_t hw;		/* psxH: I_STAT and I_MASK */
+	/* Guest GPRs as a block is entered, read at translation to place
+	   scratchpad accesses (a hint only), or 0 */
+	uintptr_t gpr;
 	/* rcnts[]: constant timer count and mode reads, or 0 (the helper) */
 	uintptr_t rcnts;
 	/* The resident SYSCALL routine, or 0: see rv32rec_resident() */
@@ -248,6 +251,8 @@ extern unsigned rv32rec_t1_watch_covered;
 /* F3: branch-word guards emitted, T1 pointers kept at joins, joins with
    wanted pointers that keep none */
 extern unsigned rv32rec_t1_pre, rv32rec_t1_join_kept, rv32rec_t1_join_lost;
+/* Accesses and guards that test the scratchpad first */
+extern unsigned rv32rec_spad_first;
 /* Code room of a translation, at most this when set */
 extern size_t rv32rec_room_cap;
 #endif

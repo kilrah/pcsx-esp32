@@ -41,6 +41,9 @@ static unsigned last_width, last_height;
 #if CONFIG_PCSX_GPU_THREAD_VOUT && CONFIG_PCSX_VIDEO_RGB565 && CONFIG_PCSX_VIDEO_OUTPUT
 /* Area last drawn into each buffer; borders stay black until it changes. */
 static struct layout drawn[LAYOUTS];
+/* Output rows the last 480-line frame shown with half the lines wrote in
+   each buffer: first and count; the others stay black. */
+static struct { int first, count; } drawn_rows[LAYOUTS];
 static struct pcsx_gpu_limit gpu_limit;
 /* limit_reset: set by the frontend task, taken by the GPU thread */
 static bool vram_prefetch, limit_reset;
@@ -146,7 +149,15 @@ static void check_gpu_limit(uint32_t frame)
         pcsx_profile_output(PCSX_PROFILE_OUT_VRAM_OFF_WAIT, gpu_limit.last_wait);
 }
 
-/* Output size of the libretro frontend with scale_hires (narrow panels). */
+/* Discard and Bob show one field of a 480-line frame. */
+static bool one_field(const struct pl_vout_frame *frame)
+{
+    return frame->ilace && (frame->ilace_mode == PCSX_INTERLACE_DISCARD
+            || frame->ilace_mode == PCSX_INTERLACE_BOB);
+}
+
+/* Output size of the libretro frontend with scale_hires (narrow panels);
+   one field gives half the lines. */
 static void output_size(const struct pl_vout_frame *frame, int *width, int *height)
 {
     *width = frame->out_w;
@@ -158,6 +169,8 @@ static void output_size(const struct pl_vout_frame *frame, int *width, int *heig
         if (*height > 256)
             *height /= 2;
     }
+    else if (one_field(frame) && *height > 256)
+        *height /= 2;
 }
 
 /* Source bytes of one line from offset. Past the end of its row the line goes
@@ -178,12 +191,21 @@ static const uint8_t *vram_line(const uint8_t *vram, int offset, int bytes)
     return line;
 }
 
+/* The blit of one line: 15 or 24 bits, 512 and 640 wide modes shrunk to 320. */
+static void (*pick_blit(const struct pl_vout_frame *frame, int out_w))(void *, const void *, int)
+{
+    if (out_w == 320 && frame->mode_w >= 640 - 4)
+        return frame->bgr24 ? bgr888_to_rgb565_640_to_320 : bgr555_to_rgb565_640_to_320;
+    if (out_w == 320 && frame->mode_w >= 512 - 4)
+        return frame->bgr24 ? bgr888_to_rgb565_512_to_320 : bgr555_to_rgb565_512_to_320;
+    return frame->bgr24 ? bgr888_to_rgb565 : bgr555_to_rgb565;
+}
+
 /* Mirrors the RGB565 path of the libretro frontend. */
 static void convert(uint8_t *dest, size_t pitch, const struct pl_vout_frame *frame,
         int out_w, int out_h)
 {
-    void (*blit)(void *dst, const void *src, int pixels) =
-            frame->bgr24 ? bgr888_to_rgb565 : bgr555_to_rgb565;
+    void (*blit)(void *dst, const void *src, int pixels) = pick_blit(frame, out_w);
     const uint8_t *vram = frame->vram;
     int bytes = frame->bgr24 ? 3 : 2;
     /* rows PCSX_VRAM_ROW halfwords apart; offsets wrap at 512 rows */
@@ -191,10 +213,6 @@ static void convert(uint8_t *dest, size_t pitch, const struct pl_vout_frame *fra
     int offset = frame->vram_offset, stride = row, h = frame->h;
     int w = frame->w < out_w ? frame->w : out_w;
 
-    if (out_w == 320 && frame->mode_w >= 640 - 4)
-        blit = frame->bgr24 ? bgr888_to_rgb565_640_to_320 : bgr555_to_rgb565_640_to_320;
-    else if (out_w == 320 && frame->mode_w >= 512 - 4)
-        blit = frame->bgr24 ? bgr888_to_rgb565_512_to_320 : bgr555_to_rgb565_512_to_320;
     /* Interlaced or downscaled frames read every other line. */
     if (h >= out_h * 3 / 2)
     {
@@ -233,10 +251,157 @@ static void convert(uint8_t *dest, size_t pitch, const struct pl_vout_frame *fra
     }
 }
 
+/* VRAM row y (any value, wrapping at 512) from x_bytes on, bytes long; x wraps at the right
+   edge of VRAM. */
+static const uint8_t *ilace_line(const uint8_t *vram, int y, int x_bytes, int bytes, int slot)
+{
+    static EXT_RAM_BSS_ATTR uint8_t lines[2][3 * 1024];
+    const uint8_t *start = vram + (y & 511) * PCSX_VRAM_ROW * 2;
+    int first = 2048 - x_bytes;
+
+    if (bytes <= first)
+        return start + x_bytes;
+    if (bytes > (int)sizeof(lines[0]))
+        bytes = sizeof(lines[0]);
+    memcpy(lines[slot], start + x_bytes, first);
+    memcpy(lines[slot] + first, start, bytes - first);
+    return lines[slot];
+}
+
+/* Output rows a 480-line frame shown with half the lines writes: rows
+   [*first, *first + *count) */
+static void ilace_rows(const struct pl_vout_frame *frame, int out_h, int *first, int *count)
+{
+    int field = frame->ilace_mode == PCSX_INTERLACE_BOB ? frame->field : 0;
+    int y0 = frame->vram_offset / (PCSX_VRAM_ROW * 2);
+    int k0 = frame->ilace_mode == PCSX_INTERLACE_PROGRESSIVE ? 0 : (field ^ y0) & 1;
+    /* The last crop row of the field (every row for Progressive) */
+    int k1 = frame->h - 1;
+
+    if (frame->ilace_mode != PCSX_INTERLACE_PROGRESSIVE)
+        k1 -= (k1 - k0) & 1;
+    int last = (frame->y + k1) / 2;
+    *first = (frame->y + k0) / 2;
+    if (last >= out_h)
+        last = out_h - 1;
+    *count = k0 < frame->h && last >= *first ? last - *first + 1 : 0;
+}
+
+/* Mode-width lines for cropped rows that are shrunk */
+static EXT_RAM_BSS_ATTR uint8_t ilace_modes[2][640 * 3];
+
+/* One display row: crop row k from VRAM, placed at the frame's x of a
+   mode-width line and shrunk to the output with it (512 and 640 to 320), or
+   at its x of the output. Columns outside the crop are black. */
+static void ilace_put(uint16_t *out, const struct pl_vout_frame *frame, int k, int out_w,
+        int slot)
+{
+    void (*blit)(void *dst, const void *src, int pixels) = pick_blit(frame, out_w);
+    const int row = PCSX_VRAM_ROW * 2;
+    int bytes = frame->bgr24 ? 3 : 2;
+    int y0 = frame->vram_offset / row, x_bytes = frame->vram_offset % row;
+    int mode_w = blit == bgr555_to_rgb565 || blit == bgr888_to_rgb565 ? 0
+            : frame->mode_w >= 640 - 4 ? 640 : 512;
+    int limit = mode_w ? mode_w : out_w;
+    int x = frame->x < limit ? frame->x : limit, w = frame->w < limit - x ? frame->w : limit - x;
+    const uint8_t *src = ilace_line(frame->vram, y0 + k, x_bytes, w * bytes, slot);
+
+    if (!mode_w)
+    {
+        blit(out + x, src, w);
+        return;
+    }
+    /* A full-width row is shrunk from VRAM (or its line copy) directly. */
+    if (x == 0 && w == mode_w)
+    {
+        blit(out, src, out_w);
+        return;
+    }
+    memset(ilace_modes[slot], 0, mode_w * bytes);
+    memcpy(ilace_modes[slot] + x * bytes, src, w * bytes);
+    blit(out, ilace_modes[slot], out_w);
+}
+
+/* 480-line frames shown with half the lines: one field (Discard: the even
+   VRAM rows; Bob: the rows of frame->field) or, for Progressive, each pair
+   of display rows averaged. Crop row k (VRAM row y0 + k) is display row
+   frame->y + k and goes to output row (frame->y + k) / 2; only the rows of
+   ilace_rows() are written. Returns the display parity of the rows shown
+   (one field only), for the board's placement. */
+static unsigned convert_ilace(uint8_t *dest, size_t pitch, const struct pl_vout_frame *frame,
+        int out_w, int out_h)
+{
+    static EXT_RAM_BSS_ATTR uint16_t first[640], second[640];
+    const int row = PCSX_VRAM_ROW * 2;
+    int y0 = frame->vram_offset / row, x_bytes = frame->vram_offset % row;
+    int r0, rows;
+
+    ilace_rows(frame, out_h, &r0, &rows);
+    if (frame->ilace_mode == PCSX_INTERLACE_PROGRESSIVE)
+    {
+        for (int r = r0; r < r0 + rows; r++)
+        {
+            /* Crop rows of display rows 2r and 2r + 1; one alone at an edge */
+            int a = 2 * r - frame->y, b = a + 1;
+            uint16_t *out = (uint16_t *)(dest + r * pitch);
+            if (a < 0 || b >= frame->h)
+            {
+                ilace_put(out, frame, a < 0 ? b : a, out_w, 0);
+                continue;
+            }
+            memset(first, 0, out_w * 2);
+            memset(second, 0, out_w * 2);
+            ilace_put(first, frame, a, out_w, 0);
+            ilace_put(second, frame, b, out_w, 1);
+            for (int x = 0; x < out_w; x++)
+                out[x] = (first[x] & second[x]) + (((first[x] ^ second[x]) & 0xf7de) >> 1);
+        }
+        pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT_HW, 0);
+        return 0;
+    }
+    int field = frame->ilace_mode == PCSX_INTERLACE_BOB ? frame->field : 0;
+    int k0 = (field ^ y0) & 1;
+    int x = frame->x < out_w ? frame->x : out_w;
+    int w = frame->w < out_w - x ? frame->w : out_w - x;
+    /* 15-bit rows that do not wrap at the right edge and need no shrink:
+       other hardware first */
+    bool hw = rows > 0 && pick_blit(frame, out_w) == bgr555_to_rgb565
+            && x_bytes + w * 2 <= 2048
+            && pcsx_board_convert_bgr555(dest + r0 * pitch + x * 2, pitch, frame->vram,
+                    ((y0 + k0) & 511) * row + x_bytes, 2 * row, w, rows);
+    pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT_HW, hw);
+    for (int i = 0; !hw && i < rows; i++)
+        ilace_put((uint16_t *)(dest + (r0 + i) * pitch), frame, k0 + 2 * i, out_w, 0);
+    return (frame->y + k0) & 1;
+}
+
+/* A Discard frame at the top left that convert() shows alike: *even starts
+   at its first even VRAM row and holds the rows of that field. */
+static bool discard_even(const struct pl_vout_frame *frame, int out_w, int out_h,
+        struct pl_vout_frame *even)
+{
+    const int row = PCSX_VRAM_ROW * 2;
+    void (*blit)(void *dst, const void *src, int pixels) = pick_blit(frame, out_w);
+    bool shrink = blit != bgr555_to_rgb565 && blit != bgr888_to_rgb565;
+    int mode_w = frame->mode_w >= 640 - 4 ? 640 : 512;
+    int k0 = (frame->vram_offset / row) & 1;
+
+    /* no crop offset, no wrap at the right edge, a shrink of whole mode lines */
+    if (frame->ilace_mode != PCSX_INTERLACE_DISCARD || frame->x || frame->y
+            || frame->vram_offset % row + frame->w * (frame->bgr24 ? 3 : 2) > 2048
+            || (shrink && frame->w < mode_w))
+        return false;
+    *even = *frame;
+    even->vram_offset = (frame->vram_offset + k0 * row) % PCSX_VRAM_BYTES;
+    even->h = (frame->h - k0 + 1) & ~1;
+    return even->h >= out_h * 3 / 2;
+}
+
 static void flip(const struct pl_vout_frame *frame)
 {
     int64_t start = esp_timer_get_time();
     int out_w, out_h;
+    unsigned phase = 0;
     void *pixels;
     size_t pitch;
 
@@ -255,14 +420,42 @@ static void flip(const struct pl_vout_frame *frame)
         int64_t clear = esp_timer_get_time();
         memset(pixels, 0, pitch * out_h);
         if (index < LAYOUTS)
+        {
             drawn[index] = layout;
+            drawn_rows[index].first = 0;
+            drawn_rows[index].count = 0;
+        }
         pcsx_profile_output(PCSX_PROFILE_OUT_CLEAR, esp_timer_get_time() - clear);
+    }
+    /* The other field or mode on the same layout: rows it does not write
+       are cleared. */
+    bool halved = frame->vram && frame->ilace && out_h < frame->out_h;
+    struct pl_vout_frame even;
+    bool discard = halved && discard_even(frame, out_w, out_h, &even);
+    if (halved && index < LAYOUTS)
+    {
+        int first = 0, count;
+        if (discard)
+            count = even.h / 2 < out_h ? even.h / 2 : out_h;
+        else
+            ilace_rows(frame, out_h, &first, &count);
+        if (first != drawn_rows[index].first || count != drawn_rows[index].count)
+            for (int r = drawn_rows[index].first; r < drawn_rows[index].first
+                    + drawn_rows[index].count; r++)
+                if (r < first || r >= first + count)
+                    memset((uint8_t *)pixels + r * pitch, 0, pitch);
+        drawn_rows[index].first = first;
+        drawn_rows[index].count = count;
     }
     if (frame->vram)
     {
         uint32_t others = other_time();
         int64_t blit = esp_timer_get_time();
-        convert(pixels, pitch, frame, out_w, out_h);
+        /* one convert() call, inlined as before */
+        if (halved && !discard)
+            phase = convert_ilace(pixels, pitch, frame, out_w, out_h);
+        else
+            convert(pixels, pitch, discard ? &even : frame, out_w, out_h);
         uint32_t elapsed = esp_timer_get_time() - blit;
         others = other_time() - others;
         pcsx_profile_output(PCSX_PROFILE_OUT_BLIT, elapsed);
@@ -282,7 +475,9 @@ static void flip(const struct pl_vout_frame *frame)
         __atomic_store_n(&last_width, out_w, __ATOMIC_RELAXED);
         __atomic_store_n(&last_height, out_h, __ATOMIC_RELAXED);
     }
-    pcsx_board_frame_submit(index, out_w, out_h, pitch, frame->frame);
+    /* Bob: odd display rows are placed one panel row lower. */
+    pcsx_board_frame_submit(index, out_w, out_h, pitch, frame->frame,
+            frame->ilace_mode == PCSX_INTERLACE_BOB ? phase : 0);
     __atomic_fetch_add(&converted, 1, __ATOMIC_RELAXED);
     pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT, esp_timer_get_time() - start);
 }

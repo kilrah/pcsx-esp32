@@ -2371,6 +2371,7 @@ static void env_setup(void)
 	/* Guest RAM may move between Shutdown() and Init(). */
 	rec.env.ram = (uintptr_t)psxRegs.ptrs.psxM;
 	rec.env.hw = (uintptr_t)psxRegs.ptrs.psxH;
+	rec.env.gpr = (uintptr_t)psxRegs.GPR.r;
 	rec.env.rcnts = (uintptr_t)rcnts;
 	rec.env.precise = Config.PreciseExceptions;
 	rec.env.hle = !!Config.HLE;

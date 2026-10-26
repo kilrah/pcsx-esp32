@@ -274,5 +274,8 @@ bool pcsx_control_wait(void (*quiesce)(void), esp_err_t (*state)(bool load, unsi
         xEventGroupClearBits(control, STOPPED);
         ESP_LOGI("pcsx", "Game resumed at frame %"PRIu32, pcsx_profile_frame_count());
     }
+    /* Status intervals with this time in them are left out. */
+    if (interrupted)
+        pcsx_profile_interrupted();
     return interrupted;
 }

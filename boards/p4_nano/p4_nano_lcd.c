@@ -832,8 +832,9 @@ static void output_main(void *arg)
 }
 #endif
 
+/* A 240-line panel shows each field on the same rows. */
 void p4_nano_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
-        uint32_t frame)
+        uint32_t frame, unsigned field)
 {
     portENTER_CRITICAL(&lock);
     source_info[index] = (struct source_info){width, height, pitch, frame};

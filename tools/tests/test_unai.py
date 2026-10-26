@@ -193,9 +193,10 @@ class UnaiTest(unittest.TestCase):
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         return subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
 
-    def run_renderer(self, root, test, stride, mutant=None, fast=True):
+    def run_renderer(self, root, test, stride, mutant=None, fast=True, extra=()):
         # The renderer and the port spans from copies, so that mutants can
-        # edit them; fast=False draws polygons with the core loops only
+        # edit them; fast=False draws polygons with the core loops only;
+        # extra: more defines for every object
         core = REPO / "components/pcsx/core"
         shutil.copytree(core / "plugins/gpu_unai", root / "plugins/gpu_unai")
         shutil.copytree(REPO / "components/pcsx/unai", root / "unai")
@@ -212,6 +213,7 @@ class UnaiTest(unittest.TestCase):
             defines.append("-DPCSX_UNAI_FAST_POLYS")
         if stride != 1024:
             defines.append("-DPCSX_VRAM_STRIDE=%d" % stride)
+        defines += list(extra)
         sanitize = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
         unai = root / "unai"
         objects, steps = [], [
@@ -275,6 +277,74 @@ class UnaiTest(unittest.TestCase):
         self.assertIn("unai rows hash", run.stdout)
         return run.stdout
 
+    def run_ilace(self, stride, mutant=None, fast=True, extra=()):
+        with tempfile.TemporaryDirectory() as directory:
+            run = self.run_renderer(Path(directory), "unai_ilace_test", stride, mutant, fast, extra)
+        return run
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_ilace_no_stores_on_skipped_rows(self):
+        # Bob and weave with the core loops: no store of the renderer's C++
+        # paths (polygons, tiles, sprites, lines, fills) on a skipped row
+        run = self.run_ilace(1024, fast=False, extra=("-DUNAI_STORE_HOOK",))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("ILACE ORACLE OK", run.stdout)
+        self.assertRegex(run.stdout, r"store hook: [1-9][0-9]* stores of filtered draws, 0 on skipped rows")
+        # lines that store a skipped pixel and put it back fail
+        mutant = ("plugins/gpu_unai/gpu_raster_line.h",
+                  "\t\tif ((ilace_line_row(pDst) ^ gpu_unai.inn.ilace_phase) & 1)\n\t\t\tpDst += incr / 2;\n",
+                  "\t\tif ((ilace_line_row(pDst) ^ gpu_unai.inn.ilace_phase) & 1) {\n\t\t\tle16_t old = *pDst;\n"
+                  "\t\t\tilace_line_driver(pDst, data, incr, 1);\n\t\t\t*pDst = old;\n\t\t\tpDst += incr / 2;\n\t\t}\n")
+        run = self.run_ilace(1024, mutant=mutant, fast=False, extra=("-DUNAI_STORE_HOOK",))
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertNotRegex(run.stdout, r"0 on skipped rows")
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_ilace_field_filter(self):
+        # Bob and weave: kept rows as progressive, skipped rows untouched,
+        # feedback sprites as a sequential reference, the reported field;
+        # the same VRAM with and without the fast paths, unpadded and padded.
+        hashes = []
+        for fast, stride in ((False, 1024), (True, 1024), (True, 1056)):
+            with self.subTest(fast=fast, stride=stride):
+                run = self.run_ilace(stride, fast=fast)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("ILACE ORACLE OK", run.stdout)
+                hashes.append([l for l in run.stdout.splitlines() if l.startswith("unai ilace hash")])
+        self.assertEqual(hashes[0], hashes[1])
+        self.assertEqual(hashes[0], hashes[2])
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_ilace_field_filter_mutants(self):
+        mutants = {
+            "sprite rows": ("plugins/gpu_unai/gpu_raster_sprite.h",
+                            "\t\tgpu_unai.inn.y0 = y0 + p;\n\t\tgpu_unai.inn.y1 = y1 + p;\n", ""),
+            "tile rows": ("plugins/gpu_unai/gpu_raster_sprite.h",
+                          "\t\t\tgpu_unai.inn.y0 = y0 + 1;\n\t\t\tgpu_unai.inn.y1 = y1 + 1;\n", ""),
+            "polygon rows": ("plugins/gpu_unai/gpu_raster_polygon.h", "\t\t\t\tif ((ya^lp)&li) continue;\n\t\t\t\tif ((ya&pi)==pif) continue;\n\n\t\t\t\txa = FixedCeilToInt(x3);  xb",
+                             "\t\t\t\tif (ya&li) continue;\n\t\t\t\tif ((ya&pi)==pif) continue;\n\n\t\t\t\txa = FixedCeilToInt(x3);  xb"),
+            "line rows": ("plugins/gpu_unai/gpu_raster_line.h",
+                          "\t\tif ((ilace_line_row(pDst) ^ gpu_unai.inn.ilace_phase) & 1) {", "\t\tif (0) {"),
+            "Gouraud line steps": ("plugins/gpu_unai/gpu_raster_line.h", "\t\t\tgc->r += gc->r_incr;\n", ""),
+            "flat line rows": ("plugins/gpu_unai/gpu_raster_line.h",
+                               "\t\tif ((ilace_line_row(pDst) ^ gpu_unai.inn.ilace_phase) & 1)\n\t\t\tpDst += incr / 2;\n\t\telse {",
+                               "\t\tif (0)\n\t\t\tpDst += incr / 2;\n\t\telse {"),
+            "fill rows": ("plugins/gpu_unai/gpu_raster_image.h", "\t\tconst int m = IL && gpu_unai.ilace.lines,", "\t\tconst int m = 0,"),
+            "phase": ("plugins/gpu_unai/gpulib_if.cpp", "p = (gpu_unai.ilace.src_y ^ gpu_unai.ilace.d ^ 1) & 1;",
+                      "p = (gpu_unai.ilace.src_y ^ gpu_unai.ilace.d) & 1;"),
+            "weave bit 10": ("plugins/gpu_unai/gpulib_if.cpp", "|| !(gpu_unai.GPU_GP1 & 0x400)", "|| 1"),
+            "field of a masked command": ("plugins/gpu_unai/gpu_unai.h",
+                                          "\t\tgpu_unai.ilace.last = gpu_unai.inn.ilace_phase;\n", "\t\t;\n"),
+            "field of an empty command": ("plugins/gpu_unai/gpu_raster_sprite.h",
+                                          "void gpuDrawT(PtrUnion packet, const PT gpuTileDriver, s32 *w_out, s32 *h_out)\n{\n",
+                                          "void gpuDrawT(PtrUnion packet, const PT gpuTileDriver, s32 *w_out, s32 *h_out)\n{\n"
+                                          "\tif (IL)\n\t\tilace_mark();\n"),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                run = self.run_ilace(1024, mutant=mutant)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+
     @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
     def test_port_rows_match_core_loops(self):
         # Textured polygons: the port rows and the interlace row steps draw
@@ -289,15 +359,15 @@ class UnaiTest(unittest.TestCase):
         mutants = {
             "u rounding": ("unai/unai_poly.c", "\t\tu += 512;\n", "\t\tu += 511;\n"),
             "no clip at xmin": ("unai/unai_poly.c", "\t\tif (xmin > xa) {", "\t\tif (0) {"),
-            "first kept row": ("unai/unai_poly.c", "\twhile (y & r->skip) {",
+            "first kept row": ("unai/unai_poly.c", "\twhile ((y ^ phase) & r->skip) {",
                                "\twhile (0) {"),
             "rows for interlace masks over 1": ("unai/unai_poly.c",
                 "\tif (r->skip > 1)\n\t\treturn 0;\n", ""),
             "row steps not scaled": ("unai/unai_poly.c", "\tdu3 *= step;\n", ""),
             "rows over their CLUT": ("plugins/gpu_unai/gpu_raster_polygon.h",
-                "(crow < ya || crow >= ya + loop1) &&", ""),
+                "} else if ((crow < ya || crow >= ya + loop1) &&", "} else if ("),
             "Gouraud odd first row": ("plugins/gpu_unai/gpu_raster_polygon.h",
-                "\t\t\t\tif (ya & 1) {", "\t\t\t\tif (0) {"),
+                "\t\t\t\tif ((ya ^ lp) & 1) {", "\t\t\t\tif (0) {"),
             "Gouraud steps not scaled": ("plugins/gpu_unai/gpu_raster_polygon.h",
                 "sg3 = dg3 * rstep", "sg3 = dg3"),
         }
@@ -326,6 +396,10 @@ class UnaiTest(unittest.TestCase):
                 "(pDst - gpu_unai.vram) & 1023"),
             "clear width to the memory row": ("plugins/gpu_unai/gpu_raster_image.h",
                 "if (w0 > 1024) w0 = 1024;", "if (w0 > FRAME_WIDTH) w0 = FRAME_WIDTH;"),
+            "odd field tile on its own row": ("plugins/gpu_unai/gpu_inner.h",
+                "y -= 2;", "y -= 1;"),
+            "odd field tile one stride over": ("plugins/gpu_unai/gpu_inner.h",
+                "x += FRAME_OFFSET(0, 2);", "x += FRAME_OFFSET(0, 1);"),
         }
         for name, mutant in mutants.items():
             with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:

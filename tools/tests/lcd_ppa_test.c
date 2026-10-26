@@ -459,10 +459,10 @@ static void frame_scales(void)
     output_task = (TaskHandle_t)1;
 
     int first = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
-    p4_nano_lcd_frame_submit(first, 320, 240, pitch, 1);
+    p4_nano_lcd_frame_submit(first, 320, 240, pitch, 1, 0);
     check(scales == 1, "idle PPA: the submit starts the scale");
     int second = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
-    p4_nano_lcd_frame_submit(second, 320, 240, pitch, 2);
+    p4_nano_lcd_frame_submit(second, 320, 240, pitch, 2, 0);
     check(scales == 1, "running scale: the next frame waits");
     end_scale();
     panel_sends();
@@ -482,7 +482,7 @@ static void scale_in_call(void)
     end_scale();
     panel_sends();
     mock_now = 300;
-    p4_nano_lcd_frame_submit(next_source, 320, 240, 640, 4);
+    p4_nano_lcd_frame_submit(next_source, 320, 240, 640, 4, 0);
     mock_now = 500;
 }
 
@@ -503,7 +503,7 @@ static void scale_handoff(void)
     mock_now = 100;
     submit_count = 0;
     in_call = scale_in_call;
-    p4_nano_lcd_frame_submit(first, 320, 240, pitch, 3);
+    p4_nano_lcd_frame_submit(first, 320, 240, pitch, 3, 0);
     check(scales == 4 && submit_count == 2, "the next frame scales during the call");
     check(submits[0] == 100 && submits[1] == 400,
             "submit time of a scale that ends before its call returns");
@@ -534,7 +534,7 @@ static void frames_in_call(void)
     for (int i = 0; i < P4_NANO_FRAMES; i++)
     {
         int index = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
-        p4_nano_lcd_frame_submit(index, 320, 240, pitch, 20 + i);
+        p4_nano_lcd_frame_submit(index, 320, 240, pitch, 20 + i, 0);
     }
     both_ready = frames.state[0] == P4_NANO_FRAME_READY
             && frames.state[1] == P4_NANO_FRAME_READY;
@@ -555,9 +555,9 @@ static void menu_mode_scales(void)
     task = (TaskHandle_t)2;
     int before = scales;
     int first = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
-    p4_nano_lcd_frame_submit(first, 320, 240, pitch, 7);
+    p4_nano_lcd_frame_submit(first, 320, 240, pitch, 7, 0);
     int second = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
-    p4_nano_lcd_frame_submit(second, 320, 240, pitch, 8);
+    p4_nano_lcd_frame_submit(second, 320, 240, pitch, 8, 0);
     check(scales == before + 1 && frames.state[second] == P4_NANO_FRAME_READY,
             "before the menu: a frame waits behind a scale");
     int wakes = output_wakes;
@@ -572,7 +572,7 @@ static void menu_mode_scales(void)
             && scale_idle->count == 1, "menu mode: a frontend frame is dropped");
     int index = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
     xSemaphoreTake(frame_freed, 0);
-    p4_nano_lcd_frame_submit(index, 320, 240, pitch, 9);
+    p4_nano_lcd_frame_submit(index, 320, 240, pitch, 9, 0);
     check(scales == before + 1 && scale_idle->count == 1
             && frames.state[index] == P4_NANO_FRAME_FREE && frame_freed->count == 1,
             "menu mode: a converted frame is dropped");
@@ -583,7 +583,7 @@ static void menu_mode_scales(void)
     check(!start_ready() && frames.state[0] == P4_NANO_FRAME_FREE
             && frames.state[1] == P4_NANO_FRAME_FREE, "menu mode: both waiting frames are dropped");
     index = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
-    p4_nano_lcd_frame_submit(index, 320, 240, pitch, 22);
+    p4_nano_lcd_frame_submit(index, 320, 240, pitch, 22, 0);
     check(scales == before + 2 && frames.state[index] == P4_NANO_FRAME_FREE,
             "menu mode: the producer gets a buffer without waiting");
     in_call = end_scale;
@@ -593,7 +593,7 @@ static void menu_mode_scales(void)
     check(!start_ready() && scales == before + 3, "after the menu: no frame is left");
     panel_sends();
     index = p4_nano_lcd_frame_acquire(320, 240, &pixels, &pitch);
-    p4_nano_lcd_frame_submit(index, 320, 240, pitch, 10);
+    p4_nano_lcd_frame_submit(index, 320, 240, pitch, 10, 0);
     check(scales == before + 4, "after the menu: a new frame scales");
     end_scale();
     printf("ok menu mode\n");

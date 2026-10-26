@@ -5,6 +5,7 @@
 /* Settings in /sdcard/settings.txt, one KEY=VALUE per line:
  *
  *   volume=<dB>    speaker volume, -60 to 0 in steps of 3
+ *   interlace=progressive|discard|bob|weave  480-line frames
  */
 
 #ifndef P4_SETTINGS_H

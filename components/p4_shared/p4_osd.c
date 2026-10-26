@@ -22,6 +22,9 @@
 static int osd_width = 320, osd_scale = 1;
 #define OSD_CHARS 24
 #define OSD_PERIOD_US 1000000
+/* With no emulated frame for this long the game is stopping or busy: the
+   text keeps its values. */
+#define OSD_LIVE_US 50000
 
 /* RGB565. Normal values are light gray; warnings and critical values stand
    out. */
@@ -60,8 +63,11 @@ static const char *TAG = "p4_osd";
 static temperature_sensor_handle_t sensor;
 static struct box boxes[BOXES];
 static int64_t start_us;
-static uint32_t start_sent, start_frames;
+static uint32_t start_sent, start_frames, start_skipped;
 static configRUN_TIME_COUNTER_TYPE idle[portNUM_PROCESSORS];
+/* The interval: from the end of a frame (frame time) and its wall start */
+static int64_t start_wall;
+static uint32_t start_interruptions;
 
 static void append(struct box *box, uint16_t color, const char *format, ...)
 {
@@ -147,22 +153,53 @@ void p4_osd_draw(uint16_t *top, uint16_t *bottom)
         draw_box(i == BOX_TOP_LEFT || i == BOX_TOP_RIGHT ? top : bottom, &boxes[i], i);
 }
 
+/* A new interval from the end of the last frame. */
+static void restart(int64_t now, int64_t last_us, uint32_t sent, uint32_t frames,
+        uint32_t skipped, uint32_t interruptions)
+{
+    start_us = last_us ? last_us : now;
+    start_wall = now;
+    start_sent = sent;
+    start_frames = frames;
+    start_skipped = skipped;
+    start_interruptions = interruptions;
+    for (int core = 0; core < portNUM_PROCESSORS && core < 2; core++)
+        idle[core] = ulTaskGetIdleRunTimeCounterForCore(core);
+}
+
 bool p4_osd_update(uint32_t sent)
 {
-    int64_t now = esp_timer_get_time();
-    uint32_t elapsed = now - start_us;
+    int64_t now = esp_timer_get_time(), last_us;
+    uint32_t interruptions;
+    uint32_t frames = pcsx_profile_progress(&last_us, &interruptions);
+    uint32_t skipped_now = pcsx_profile_skipped();
     unsigned cpu[2] = {0, 0};
     float celsius = 0;
+    bool first = !start_wall;
 
-    if (start_us && elapsed < OSD_PERIOD_US)
-        return false;
-
-    uint32_t frames = pcsx_profile_frame_count();
+    if (!first)
+    {
+        /* A stop or state request: the interval with it is left out. */
+        if (interruptions != start_interruptions)
+        {
+            restart(now, last_us, sent, frames, skipped_now, interruptions);
+            return false;
+        }
+        /* Stopping or busy: the text keeps its values. */
+        if (now - last_us > OSD_LIVE_US)
+            return false;
+        /* Rates over emulated time, to the end of the last frame */
+        if (last_us - start_us < OSD_PERIOD_US)
+            return false;
+    }
+    uint32_t elapsed = last_us - start_us, wall = now - start_wall;
     uint32_t rate = pcsx_profile_rate_millihz();
-    unsigned fps = 0, speed = 0;
-    if (start_us && elapsed)
+    unsigned fps = 0, speed = 0, skipped = 0;
+    if (!first && elapsed)
     {
         fps = (uint64_t)(sent - start_sent) * 10000000u / elapsed;
+        skipped = ((uint64_t)(skipped_now - start_skipped) * 1000000u
+                + elapsed / 2) / elapsed;
         if (rate)
             speed = (uint64_t)(frames - start_frames) * 100000000000ull / elapsed / rate;
     }
@@ -170,9 +207,8 @@ bool p4_osd_update(uint32_t sent)
     {
         configRUN_TIME_COUNTER_TYPE current = ulTaskGetIdleRunTimeCounterForCore(core);
         uint32_t idle_us = current - idle[core];
-        idle[core] = current;
-        if (start_us && elapsed && idle_us < elapsed)
-            cpu[core] = 100 - (uint64_t)idle_us * 100 / elapsed;
+        if (!first && wall && idle_us < wall)
+            cpu[core] = 100 - (uint64_t)idle_us * 100 / wall;
     }
     bool have_celsius = sensor && temperature_sensor_get_celsius(sensor, &celsius) == ESP_OK;
     size_t ram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024;
@@ -182,18 +218,18 @@ bool p4_osd_update(uint32_t sent)
     uint32_t code_used, code_flushes;
     uint32_t code_size = pcsx_profile_code_cache_usage(&code_used, &code_flushes);
 
-    start_us = now;
-    start_sent = sent;
-    start_frames = frames;
+    restart(now, last_us, sent, frames, skipped_now, interruptions);
     if (fps > 999)
         fps = 999;
+    if (skipped > 99)
+        skipped = 99;
     if (speed > 999)
         speed = 999;
     if (code_flushes > 99)
         code_flushes = 99;
 
     struct box next[BOXES] = {0};
-    /* CPU  99%   1% 40.8C         FPS  8.0 SPD  13%
+    /* CPU  99%   1% 40.8C    FPS  8.0 (52) SPD  13%
        RAM 196K MIN 177K  JIT 1.2/2M F 0  PS  4.6/32M */
     append(&next[BOX_TOP_LEFT], COLOR_LABEL, "CPU");
     append(&next[BOX_TOP_LEFT], level(cpu[0], 80, 95, true), " %3u%%", cpu[0]);
@@ -206,6 +242,8 @@ bool p4_osd_update(uint32_t sent)
     /* Games often draw at half the video rate, so FPS is not colored. */
     append(&next[BOX_TOP_RIGHT], COLOR_LABEL, "FPS");
     append(&next[BOX_TOP_RIGHT], COLOR_GOOD, " %2u.%u", fps / 10, fps % 10);
+    /* Frames per second frameskip did not draw, also 0 with it off */
+    append(&next[BOX_TOP_RIGHT], skipped ? COLOR_WARN : COLOR_GOOD, " (%u)", skipped);
     append(&next[BOX_TOP_RIGHT], COLOR_LABEL, " SPD");
     append(&next[BOX_TOP_RIGHT], level(speed, 97, 84, false), " %3u%%", speed);
     append(&next[BOX_BOTTOM_LEFT], COLOR_LABEL, "RAM");

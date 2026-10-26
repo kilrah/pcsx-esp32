@@ -5,6 +5,7 @@
 #include "p4_menu.h"
 #include "p4_board.h"
 #include "p4_settings.h"
+#include "p4_osd.h"
 #include "p4_ui.h"
 #include "pcsx_board.h"
 #include "pcsx_control.h"
@@ -21,6 +22,15 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
+
+/* The 480-line mode until a choice is saved, from the panel rows */
+static enum pcsx_interlace interlace_default(void)
+{
+    unsigned width, height;
+
+    pcsx_board_panel(&width, &height);
+    return pcsx_interlace_default(height);
+}
 
 #if CONFIG_PCSX_P4_MENU
 
@@ -72,7 +82,9 @@ enum item
     ITEM_FRAMESKIP,
     ITEM_THRESHOLD,
     ITEM_VOLUME,
+    ITEM_MUTE,
     ITEM_STALLS,
+    ITEM_INTERLACE,
     ITEMS
 };
 
@@ -87,13 +99,15 @@ static const char *TAG = "p4_nano";
 static const char *const page_names[] = {"Main", "Settings", "Game List"};
 static const char *const item_names[ITEMS] = {
     "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "Settings",
-    "Frameskip", "Threshold", "Volume", "CPU Stalls",
+    "Frameskip", "Threshold", "Volume", "Mute", "CPU Stalls", "Interlace",
 };
 static const enum page item_pages[ITEMS] = {
     [ITEM_FRAMESKIP] = PAGE_SETTINGS,
     [ITEM_THRESHOLD] = PAGE_SETTINGS,
     [ITEM_VOLUME] = PAGE_SETTINGS,
+    [ITEM_MUTE] = PAGE_SETTINGS,
     [ITEM_STALLS] = PAGE_SETTINGS,
+    [ITEM_INTERLACE] = PAGE_SETTINGS,
 };
 /* The frameskip, changed by the console task and read by the frontend task:
    0 off, PCSX_BOARD_FRAMESKIP_AUTO, or frames skipped after each drawn one */
@@ -108,6 +122,16 @@ static unsigned threshold_saved = THRESHOLD_DEFAULT;
 static atomic_bool stalls_on = true;
 /* As in the settings file; frontend task only */
 static bool stalls_saved = true;
+/* The 480-line mode, changed by the console task and read by any task */
+static atomic_int interlace_mode = -1;
+/* As in the settings file; frontend task only */
+static int interlace_saved = -1;
+static const char *const interlace_keys[PCSX_INTERLACE_MODES] = {
+    "progressive", "discard", "bob", "weave",
+};
+static const char *const interlace_names[PCSX_INTERLACE_MODES] = {
+    "Progressive", "Discard", "Bob", "Weave",
+};
 
 /* The console task owns all of it. */
 static struct
@@ -164,7 +188,7 @@ static bool item_shown(enum item item)
         return menu.game_count > 0;
     if (item == ITEM_THRESHOLD)
         return atomic_load(&frameskip_frames) == PCSX_BOARD_FRAMESKIP_AUTO;
-    if (item == ITEM_VOLUME)
+    if (item == ITEM_VOLUME || item == ITEM_MUTE)
         return speaker();
     return true;
 }
@@ -216,6 +240,7 @@ static int current_game(void)
 static bool item_value(enum item item, char *value, size_t size)
 {
     int frames = atomic_load(&frameskip_frames), db;
+    bool muted;
 
     if (item == ITEM_SLOT)
         snprintf(value, size, "< %u >", menu.slot);
@@ -229,8 +254,12 @@ static bool item_value(enum item item, char *value, size_t size)
         snprintf(value, size, "< %u%% >", atomic_load(&frameskip_threshold));
     else if (item == ITEM_VOLUME && p4_audio_volume(0, &db))
         snprintf(value, size, "< %d dB >", db);
+    else if (item == ITEM_MUTE && p4_audio_mute(-1, &muted))
+        snprintf(value, size, "< %s >", muted ? "On" : "Off");
     else if (item == ITEM_STALLS)
         snprintf(value, size, "< %s >", atomic_load(&stalls_on) ? "On" : "Off");
+    else if (item == ITEM_INTERLACE)
+        snprintf(value, size, "< %s >", interlace_names[pcsx_board_interlace()]);
     else if (item == ITEM_GAME_LIST || item == ITEM_SETTINGS)
         snprintf(value, size, ">");
     else
@@ -482,14 +511,13 @@ static void set_frameskip(int frames, unsigned threshold)
     atomic_fetch_add(&frameskip_changes, 1);
 }
 
-/* Off, then Auto (it reads the speaker queue), then 1 to 9 */
+/* Off, then Auto, then 1 to 9 */
 static void step_frameskip(int step)
 {
     int order[FRAMESKIP_MAX + 2], count = 0, index = 0;
 
     order[count++] = 0;
-    if (speaker())
-        order[count++] = PCSX_BOARD_FRAMESKIP_AUTO;
+    order[count++] = PCSX_BOARD_FRAMESKIP_AUTO;
     for (int n = 1; n <= FRAMESKIP_MAX; n++)
         order[count++] = n;
     for (int i = 0; i < count; i++)
@@ -507,6 +535,29 @@ static void step_threshold(int step)
     threshold = threshold < THRESHOLD_MIN ? THRESHOLD_MIN
             : threshold > THRESHOLD_MAX ? THRESHOLD_MAX : threshold;
     set_frameskip(atomic_load(&frameskip_frames), (unsigned)threshold);
+}
+
+static void toggle_mute(void)
+{
+    bool muted;
+
+    if (p4_audio_mute(-1, &muted))
+        p4_audio_mute(!muted, &muted);
+}
+
+/* The next or previous mode the board shows */
+static void step_interlace(int step)
+{
+    unsigned modes = p4_board_interlace_modes();
+    int mode = pcsx_board_interlace();
+
+    for (int i = 0; i < PCSX_INTERLACE_MODES; i++)
+    {
+        mode = (mode + step + PCSX_INTERLACE_MODES) % PCSX_INTERLACE_MODES;
+        if (modes >> mode & 1)
+            break;
+    }
+    atomic_store(&interlace_mode, mode);
 }
 
 /* Moves the cursor or changes the value under it. */
@@ -528,12 +579,16 @@ static void direction(uint16_t buttons)
     }
     else if (menu.items[menu.cursor] == ITEM_VOLUME)
         p4_audio_volume(right ? 1 : -1, &db);
+    else if (menu.items[menu.cursor] == ITEM_MUTE)
+        toggle_mute();
     else if (menu.items[menu.cursor] == ITEM_FRAMESKIP)
         step_frameskip(right ? 1 : -1);
     else if (menu.items[menu.cursor] == ITEM_THRESHOLD)
         step_threshold(right ? 1 : -1);
     else if (menu.items[menu.cursor] == ITEM_STALLS)
         atomic_store(&stalls_on, !atomic_load(&stalls_on));
+    else if (menu.items[menu.cursor] == ITEM_INTERLACE)
+        step_interlace(right ? 1 : -1);
     else if (menu.items[menu.cursor] == ITEM_SLOT || menu.items[menu.cursor] == ITEM_SAVE
             || menu.items[menu.cursor] == ITEM_LOAD)
     {
@@ -609,6 +664,10 @@ static void activate(void)
     case ITEM_SETTINGS:
         open_page(PAGE_SETTINGS);
         break;
+    case ITEM_MUTE:
+        toggle_mute();
+        redraw();
+        break;
     default:
         break;
     }
@@ -668,6 +727,12 @@ static bool open_menu(uint16_t buttons)
     /* The screen as it is, under the dimmed panel; black if not at hand */
     if (p4_lcd_menu_open(menu.saved) != ESP_OK)
         memset(menu.saved, 0, MENU_BYTES);
+#if CONFIG_PCSX_P4_OSD
+    /* Without its status bars: the live ones are drawn over the menu. */
+    size_t bar_bytes = (size_t)P4_OSD_ROWS * p4_ui_width() * 2;
+    memset(menu.saved, 0, bar_bytes);
+    memset((uint8_t *)menu.saved + MENU_BYTES - bar_bytes, 0, bar_bytes);
+#endif
     menu.open = true;
     menu.page = PAGE_MAIN;
     menu.depth = menu.cursor = menu.top = 0;
@@ -801,6 +866,14 @@ void p4_menu_init(void)
     set_frameskip(frames_saved, threshold_saved);
     stalls_saved = !p4_setting_get("stalls", text, sizeof(text)) || strcmp(text, "off");
     atomic_store(&stalls_on, stalls_saved);
+    /* A saved mode this board does not show gives the default. */
+    char key[12];
+    interlace_saved = interlace_default();
+    if (p4_setting_get("interlace", key, sizeof(key)))
+        for (int i = 0; i < PCSX_INTERLACE_MODES; i++)
+            if (!strcmp(key, interlace_keys[i]) && p4_board_interlace_modes() >> i & 1)
+                interlace_saved = i;
+    atomic_store(&interlace_mode, interlace_saved);
 }
 
 static void save(const char *key, const char *value)
@@ -817,10 +890,11 @@ void p4_menu_upkeep(void)
     int frames = atomic_load(&frameskip_frames);
     unsigned threshold = atomic_load(&frameskip_threshold);
     bool stalls = atomic_load(&stalls_on);
+    int interlace = atomic_load(&interlace_mode);
     char text[12];
 
-    if ((frames == frames_saved && threshold == threshold_saved && stalls == stalls_saved)
-            || pcsx_profile_quiet())
+    if ((frames == frames_saved && threshold == threshold_saved && stalls == stalls_saved
+            && interlace == interlace_saved) || pcsx_profile_quiet())
         return;
     pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
     if (frames != frames_saved)
@@ -845,27 +919,32 @@ void p4_menu_upkeep(void)
         save("stalls", stalls ? "on" : "off");
         stalls_saved = stalls;
     }
+    if (interlace != interlace_saved)
+    {
+        save("interlace", interlace_keys[interlace]);
+        interlace_saved = interlace;
+    }
 }
 
 int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
 {
-    int frames = atomic_load(&frameskip_frames);
-    bool on;
-    const char *stretch;
-    /* Auto reads the speaker queue, so it runs only while the speaker plays;
-       turning the speaker on or off counts as a change. */
-    bool automatic = frames == PCSX_BOARD_FRAMESKIP_AUTO;
-    bool playing = automatic && p4_audio_state(&on, &stretch) && on;
-
     *threshold = atomic_load(&frameskip_threshold);
     if (changes)
-        *changes = atomic_load(&frameskip_changes) * 2 + playing;
-    return automatic && !playing ? 0 : frames;
+        *changes = atomic_load(&frameskip_changes);
+    return atomic_load(&frameskip_frames);
 }
 
 bool pcsx_board_stalls(void)
 {
     return atomic_load(&stalls_on);
+}
+
+/* The board default until p4_menu_init() */
+enum pcsx_interlace pcsx_board_interlace(void)
+{
+    int mode = atomic_load(&interlace_mode);
+
+    return mode < 0 ? interlace_default() : (enum pcsx_interlace)mode;
 }
 
 #else
@@ -916,6 +995,11 @@ int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
 bool pcsx_board_stalls(void)
 {
     return true;
+}
+
+enum pcsx_interlace pcsx_board_interlace(void)
+{
+    return interlace_default();
 }
 
 #endif

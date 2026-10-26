@@ -176,9 +176,10 @@ struct audio_dac_ops
 /* The codec starts muted. */
 void audio_dac_init(struct audio_dac *dac);
 /* After each block written: played is its AUDIO_PLAY_ flags, off the
-   speaker turned off, db the wanted volume. */
+   speaker turned off, mute the Mute setting (the DAC muted while sound
+   plays on), db the wanted volume. */
 void audio_dac_update(struct audio_dac *dac, const struct audio_dac_ops *ops,
-        unsigned played, bool off, int db);
+        unsigned played, bool off, bool mute, int db);
 
 #define AUDIO_VOLUME_STEP_DB 3
 #define AUDIO_VOLUME_MIN_DB (-60)

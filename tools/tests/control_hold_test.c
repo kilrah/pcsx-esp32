@@ -127,6 +127,12 @@ uint32_t pcsx_profile_frame_count(void)
     return 0;
 }
 
+static unsigned interruptions;
+void pcsx_profile_interrupted(void)
+{
+    interruptions++;
+}
+
 static bool holding, quit, in_range;
 static unsigned frames, states, resets, stops;
 

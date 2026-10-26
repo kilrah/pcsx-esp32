@@ -89,6 +89,13 @@ int main(void)
     start = now;
     frame(&pacing, 100, 0, 1);
     assert(fabs((double)(now - start) - 20000) < 1);
+    /* Lateness: 0 at the deadline, the time past it after a long frame */
+    pcsx_pacing_restart(&pacing, now);
+    frame(&pacing, 0, 0, 1);
+    assert(fabs(pcsx_pacing_late(&pacing, now)) < 1);
+    now += (int64_t)(1.5 * pacing.period_us);
+    pcsx_pacing_next(&pacing, now, 0, 1);
+    assert(fabs(pcsx_pacing_late(&pacing, now) - 0.5 * pacing.period_us) < 2);
     printf("PASS\n");
     return 0;
 }

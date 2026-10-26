@@ -12,7 +12,8 @@
    "threads", a writer and the
    player run on two threads (built with TSan) and every played sample must
    follow the last. I2S frames: whole DMA buffers only, every sample once
-   and in order, left = right. */
+   and in order, left = right. Mute keeps the DAC muted while sound plays and
+   holds volume writes until it ends. */
 
 #include <assert.h>
 #include <math.h>
@@ -275,11 +276,15 @@ static bool fake_volume(int db)
 
 static const struct audio_dac_ops fake_ops = {fake_mute, fake_volume, fake_volume};
 
+/* The Mute setting the blocks run with */
+static bool dac_mute_setting;
+
 /* Runs blocks with these flags; only the first carries a flush. */
 static void dac_blocks(struct audio_dac *dac, unsigned count, unsigned played, bool off, int db)
 {
     for (unsigned i = 0; i < count; i++)
-        audio_dac_update(dac, &fake_ops, i ? played & ~AUDIO_PLAY_FLUSHED : played, off, db);
+        audio_dac_update(dac, &fake_ops, i ? played & ~AUDIO_PLAY_FLUSHED : played, off,
+                dac_mute_setting, db);
 }
 
 static void dac_case(enum fault mute_fault, enum fault unmute_fault)
@@ -317,6 +322,20 @@ static void dac_case(enum fault mute_fault, enum fault unmute_fault)
     assert(codec.muted);
     dac_blocks(&dac, 1, AUDIO_PLAY_SOUND, false, -12);
     assert(!codec.muted && codec.db == -12);
+    /* Mute while sound plays: muted at once and kept so; volume changes
+       wait. Unmuted, the next sound block sets the volume and unmutes. */
+    dac_mute_setting = true;
+    dac_blocks(&dac, 4, AUDIO_PLAY_SOUND, false, -12);
+    assert(codec.muted);
+    dac_blocks(&dac, 2, AUDIO_PLAY_SOUND, false, -15);
+    assert(codec.muted && codec.db == -12);
+    dac_blocks(&dac, 1, AUDIO_PLAY_FLUSHED, false, -15);
+    dac_blocks(&dac, 1, AUDIO_PLAY_SOUND, true, -15);
+    assert(codec.muted);
+    dac_mute_setting = false;
+    dac_blocks(&dac, 1, AUDIO_PLAY_SOUND, false, -15);
+    dac_blocks(&dac, 1, AUDIO_PLAY_SOUND, false, -15);
+    assert(!codec.muted && codec.db == -15);
 }
 
 static void test_dac(void)

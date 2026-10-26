@@ -93,11 +93,13 @@ bool pcsx_board_framebuffer(unsigned width, unsigned height, void **pixels, size
 esp_err_t pcsx_board_video(const void *pixels, unsigned width, unsigned height, size_t pitch);
 /* Output of RGB565 frames converted on the GPU thread. Acquire returns a
    buffer index, or -1 without this output; submit queues the buffer. frame
-   is the frame count when the frame was requested. */
+   is the frame count when the frame was requested; field is 1 when the rows
+   of a 480-line frame shown as one field (Bob) are its odd display rows,
+   which go one panel row lower, else 0. */
 bool pcsx_board_frame_output(void);
 int pcsx_board_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch);
 void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
-        uint32_t frame);
+        uint32_t frame, unsigned field);
 /* Converts h rows of w BGR555 pixels to RGB565 with other hardware. Row i
    is at vram + ((offset + i * stride) & 0xfffff), does not wrap at the
    right edge of VRAM, and goes to dst + i * pitch, in a buffer that starts
@@ -113,6 +115,7 @@ esp_err_t pcsx_board_profile(const char *json, size_t size);
 void pcsx_board_drain_output(void);
 /* Writes color to columns x .. x + w - 1 of the rows y .. y + h - 1 that are
    multiples of step (1 or 2) in the 1024 x 512 vram, with other hardware.
+   With step 2, column x + the row stride of row y is column x of row y + 1.
    False leaves the fill to the CPU. */
 bool pcsx_board_vram_fill(uint16_t *vram, int x, int y, int w, int h, uint16_t color, int step);
 /* PS1 RAM and VRAM of the loaded game, for hardware prefetch. */
@@ -130,6 +133,8 @@ bool pcsx_board_prefetch_vram(bool on);
    speaker. Flush drops queued sound; play restarts muted once the target
    is queued again. */
 bool pcsx_board_audio(void);
+/* True while the speaker plays (audio on) */
+bool pcsx_board_audio_on(void);
 size_t pcsx_board_audio_write(const int16_t *stereo, size_t frames);
 float pcsx_board_audio_balance(void);
 float pcsx_board_audio_fill(void);
@@ -150,13 +155,36 @@ void *pcsx_board_audio_task(void);
    changed settings. */
 void pcsx_board_frame_end(void);
 /* The frameskip chosen on the board: 0 off, PCSX_BOARD_FRAMESKIP_AUTO (skip
-   while the speaker queue is below threshold percent of its target), or 1-9
-   frames skipped after each drawn one. changes, if given, moves with each
+   while the speaker queue is below threshold percent of its target; with
+   the speaker off, while the frame starts late against the wall clock), or
+   1-9 frames skipped after each drawn one. changes, if given, moves with each
    change. */
 #define PCSX_BOARD_FRAMESKIP_AUTO (-1)
 int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes);
 /* True while CPU and GTE stalls are emulated, as chosen on the board; on at
    first. */
 bool pcsx_board_stalls(void);
+/* How 480-line (interlaced) frames are drawn and shown */
+enum pcsx_interlace
+{
+    /* Both fields each frame, shown as 480 lines */
+    PCSX_INTERLACE_PROGRESSIVE,
+    /* The even field, shown as 240 lines */
+    PCSX_INTERLACE_DISCARD,
+    /* The field just drawn, shown as 240 lines at its own position */
+    PCSX_INTERLACE_BOB,
+    /* VRAM as it is: the new field with the one before, 480 lines */
+    PCSX_INTERLACE_WEAVE,
+    PCSX_INTERLACE_MODES
+};
+/* The 480-line mode chosen on the board; any task. */
+enum pcsx_interlace pcsx_board_interlace(void);
+
+/* The mode until a choice is saved: Discard on panels of fewer than 480
+   rows, Bob on the others. */
+static inline enum pcsx_interlace pcsx_interlace_default(unsigned panel_height)
+{
+    return panel_height < 480 ? PCSX_INTERLACE_DISCARD : PCSX_INTERLACE_BOB;
+}
 
 #endif

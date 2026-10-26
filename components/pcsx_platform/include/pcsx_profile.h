@@ -128,6 +128,16 @@ bool pcsx_profile_measure(uint32_t warmup, uint32_t frames);
 void pcsx_profile_set_check(pcsx_profile_check check);
 /* Readable from any task. */
 uint32_t pcsx_profile_frame_count(void);
+/* Frames so far, with the time the last one ended and the count of
+   interruptions (stops, state requests) before it, read together; an
+   interruption is counted from the end of the first frame after it. */
+uint32_t pcsx_profile_progress(int64_t *last_us, uint32_t *interruptions);
+/* Frames frameskip did not draw: the frontend task adds them, any task
+   reads the total. */
+void pcsx_profile_skipped_add(uint32_t frames);
+uint32_t pcsx_profile_skipped(void);
+/* The frontend task stopped or served a request between frames. */
+void pcsx_profile_interrupted(void);
 uint32_t pcsx_profile_rate_millihz(void);
 /* Code cache bytes in use and available, flushes because it was full,
    code regions dropped to make room, and blocks and step blocks

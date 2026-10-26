@@ -68,6 +68,87 @@ int main(void)
     assert(pcsx_frameskip_occupancy(1.0f, 1.2f) == 0 && pcsx_frameskip_occupancy(1.0f, 2.5f) == 0);
     /* Never more than the queue */
     assert(pcsx_frameskip_occupancy(0.5f, 0.5f) == 50);
+
+    /* Skipped frames from the core's decision at each display start, as
+       gpulib makes it: a flip 1-5 frames after the last one, with
+       frameskip active, ends a skipped frame (gpulib adds to its count);
+       a longer gap turns frameskip off. A run is one letter per frame:
+       S skipped, D drawn, - no flip, = two flips in one frame, R a reset
+       that puts the last flip 6 frames back (state load, new options). */
+    static const struct
+    {
+        int set;
+        const char *frames;
+        unsigned skipped;
+    } runs[] = {
+        {-1, "DSSSSSSSSSD", 9}, /* 9 in a row: gpulib's 3-bit count wraps */
+        {-1, "DSSSSSSSDD", 7},  /* 7, then a drawn frame */
+        {-1, "DSSSSSSSSDSD", 9},
+        {9, "DSDSDSDSDSDSDSDSD", 8},
+        {-1, "DSS------SSD", 2}, /* a long gap turns it off */
+        {-1, "DS=SDS==D", 6},
+        {-1, "DSSRSSD", 2},
+        {0, "DSSSD", 0},        /* off */
+    };
+    for (unsigned r = 0; r < sizeof(runs) / sizeof(runs[0]); r++)
+    {
+        uint32_t frame = 100, last = 99;
+        bool active = false;
+        struct { int cnt:3; } core = {0};
+        unsigned total = 0, expected = 0;
+
+        for (const char *f = runs[r].frames; *f; f++, frame++)
+        {
+            if (*f == 'R')
+            {
+                active = false;
+                last = frame - 6;
+                continue;
+            }
+            for (int flip = 0; flip < (*f == '-' ? 0 : *f == '=' ? 2 : 1); flip++)
+            {
+                uint32_t before = last;
+                bool was = active;
+
+                /* GP1(05): decide_frameskip() when set and in a later frame */
+                if (runs[r].set && frame != last)
+                {
+                    if (frame - last > 5)
+                    {
+                        active = false;
+                        core.cnt = 0;
+                    }
+                    else
+                    {
+                        if (active)
+                        {
+                            core.cnt++;
+                            expected++;
+                        }
+                        else
+                            core.cnt = 0;
+                        active = *f == 'S' || (*f == '=' && flip == 0);
+                    }
+                }
+                last = frame;
+                total += pcsx_frameskip_skip_ended(runs[r].set, was, before, last);
+            }
+        }
+        assert(total == expected && total == runs[r].skipped);
+    }
+    /* Single decisions: within 5 frames, later frame, active, set */
+    assert(pcsx_frameskip_skip_ended(-1, true, 7, 8) && pcsx_frameskip_skip_ended(3, true, 7, 12));
+    assert(!pcsx_frameskip_skip_ended(-1, true, 7, 13) && !pcsx_frameskip_skip_ended(-1, true, 7, 7));
+    assert(!pcsx_frameskip_skip_ended(-1, false, 7, 8) && !pcsx_frameskip_skip_ended(0, true, 7, 8));
+    /* Frame counter wrap */
+    assert(pcsx_frameskip_skip_ended(-1, true, 0xffffffffu, 1));
+    /* Without sound: 100 on time, 0 from one period late */
+    assert(pcsx_frameskip_late_occupancy(-3000.0, 16683.0) == 100
+            && pcsx_frameskip_late_occupancy(0.0, 16683.0) == 100);
+    assert(pcsx_frameskip_late_occupancy(16683.0 / 2, 16683.0) == 50);
+    assert(pcsx_frameskip_late_occupancy(16683.0 / 4, 16683.0) == 75);
+    assert(pcsx_frameskip_late_occupancy(16683.0, 16683.0) == 0
+            && pcsx_frameskip_late_occupancy(1e6, 16683.0) == 0);
     printf("PASS\n");
     return 0;
 }

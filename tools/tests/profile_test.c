@@ -291,8 +291,57 @@ static void check_output_snapshots(void)
     assert(observed >= 200);
 }
 
+/* Progress for the status bars: an interruption is published with the end
+   of the next frame, never with the time of the frame before it; the time
+   keeps all 64 bits; a reader in another thread sees frames and time of one
+   write. */
+static int progress_go;
+static void *progress_writer(void *unused)
+{
+    (void)unused;
+    while (!__atomic_load_n(&progress_go, __ATOMIC_ACQUIRE))
+        ;
+    for (uint32_t i = 1; i <= 200000; i++)
+        progress_write(i, ((int64_t)i << 32) | i, i / 10);
+    return NULL;
+}
+
+static void check_progress(void)
+{
+    int64_t us;
+    uint32_t count;
+
+    pcsx_profile_frame();
+    uint32_t frames = pcsx_profile_progress(&us, &count);
+    int64_t before = us;
+    uint32_t counted = count;
+    assert(us == mock_time);
+    mock_time += 1000;
+    pcsx_profile_interrupted();
+    assert(pcsx_profile_progress(&us, &count) == frames && us == before && count == counted);
+    mock_time += 3000000;
+    pcsx_profile_frame();
+    assert(pcsx_profile_progress(&us, &count) == frames + 1 && us == mock_time &&
+            count == counted + 1);
+    pcsx_profile_frame();
+    assert(pcsx_profile_progress(&us, &count) == frames + 2 && count == counted + 1);
+
+    pthread_t writer;
+    assert(!pthread_create(&writer, NULL, progress_writer, NULL));
+    __atomic_store_n(&progress_go, 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 200000; i++)
+    {
+        uint32_t n = pcsx_profile_progress(&us, &count);
+        assert(us == (((int64_t)n << 32) | n) || n == frames + 2);
+        assert(n == frames + 2 || count == n / 10);
+    }
+    assert(!pthread_join(writer, NULL));
+    progress_write(0, 0, 0);
+}
+
 int main(void)
 {
+    check_progress();
     check_ranges("1-3,3-5", 2);
     check_ranges("0-4294967295", 1);
     check_ranges("0--1", 0);

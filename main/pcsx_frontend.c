@@ -76,6 +76,7 @@ static const struct retro_core_option_v2_definition *core_options;
 static struct pcsx_frameskip frameskip;
 /* The stall choice the core last read */
 static bool stalls = true;
+static enum pcsx_interlace interlace;
 /* The core's auto frameskip reads the speaker queue through this. */
 static retro_audio_buffer_status_callback_t audio_status;
 
@@ -141,6 +142,16 @@ static bool environment(unsigned command, void *data)
                 changes, pcsx_profile_quiet());
         if (variable->value)
             return true;
+        if (strcmp(variable->key, "pcsx_rearmed_ilace_mode") == 0)
+        {
+            static const char *const modes[PCSX_INTERLACE_MODES] = {
+                "progressive", "discard", "bob", "weave",
+            };
+
+            interlace = pcsx_board_interlace();
+            variable->value = modes[interlace];
+            return true;
+        }
         if (strcmp(variable->key, "pcsx_rearmed_nostalls") == 0)
         {
             stalls = pcsx_board_stalls();
@@ -190,14 +201,15 @@ static bool environment(unsigned command, void *data)
 
         int frames = pcsx_board_frameskip(&threshold, &changes);
         *(bool *)data = pcsx_frameskip_update(&frameskip, frames, changes, pcsx_profile_quiet())
-                || pcsx_board_stalls() != stalls;
+                || pcsx_board_stalls() != stalls || pcsx_board_interlace() != interlace;
         return true;
     }
     case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
     {
         const struct retro_audio_buffer_status_callback *callback = data;
-        audio_status = callback && pcsx_board_audio() ? callback->callback : NULL;
-        return !callback || audio_status;
+        /* Auto reads the speaker queue, or frame lateness without sound. */
+        audio_status = callback ? callback->callback : NULL;
+        return true;
     }
     case RETRO_ENVIRONMENT_GET_CAN_DUPE:
         *(bool *)data = true;
@@ -238,6 +250,19 @@ static bool environment(unsigned command, void *data)
     default:
         return false;
     }
+}
+
+/* Skipped frames from the core's own decision at each display start
+   (linked with --wrap; the core's calls inside gpulib are not seen). */
+void __real_GPUwriteStatus(uint32_t data);
+void __wrap_GPUwriteStatus(uint32_t data)
+{
+    uint32_t last = gpu.frameskip.last_flip_frame;
+    bool active = gpu.frameskip.active;
+
+    __real_GPUwriteStatus(data);
+    if (pcsx_frameskip_skip_ended(gpu.frameskip.set, active, last, gpu.frameskip.last_flip_frame))
+        pcsx_profile_skipped_add(1);
 }
 
 static void video_refresh(const void *data, unsigned width, unsigned height, size_t pitch)
@@ -525,9 +550,17 @@ esp_err_t pcsx_frontend_run(const char *path)
                 }
                 if (audio_status)
                 {
-                    unsigned threshold;
-                    unsigned occupancy = pcsx_frameskip_occupancy(pcsx_board_audio_fill(),
-                            pcsx_board_audio_stretch());
+                    unsigned threshold, occupancy = 100;
+
+                    if (pcsx_board_audio_on())
+                        occupancy = pcsx_frameskip_occupancy(pcsx_board_audio_fill(),
+                                pcsx_board_audio_stretch());
+#if CONFIG_PCSX_FRAME_PACING
+                    else
+                        occupancy = pcsx_frameskip_late_occupancy(
+                                pcsx_pacing_late(&pacing, esp_timer_get_time()),
+                                pacing.period_us);
+#endif
 
                     pcsx_board_frameskip(&threshold, NULL);
                     audio_status(true, occupancy, occupancy < threshold);

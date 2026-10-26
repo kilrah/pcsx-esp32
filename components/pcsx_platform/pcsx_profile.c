@@ -965,6 +965,62 @@ uint32_t pcsx_profile_frame_count(void)
     return __atomic_load_n(&total_frames, __ATOMIC_RELAXED);
 }
 
+/* Written by the frontend task only; odd while it writes. Every field is a
+   32-bit atomic, the time in two halves; the sequence keeps them together. */
+static uint32_t progress_seq, progress_frames, progress_us_lo, progress_us_hi,
+        progress_interruptions;
+static uint32_t skipped_frames;
+
+void pcsx_profile_skipped_add(uint32_t frames)
+{
+    __atomic_fetch_add(&skipped_frames, frames, __ATOMIC_RELAXED);
+}
+
+uint32_t pcsx_profile_skipped(void)
+{
+    return __atomic_load_n(&skipped_frames, __ATOMIC_RELAXED);
+}
+
+/* Interruptions not yet published: they go out with the next frame end */
+static uint32_t interruptions_pending;
+
+static void progress_write(uint32_t frames, int64_t now, uint32_t interruptions)
+{
+    uint32_t seq = __atomic_load_n(&progress_seq, __ATOMIC_RELAXED);
+
+    __atomic_store_n(&progress_seq, seq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&progress_frames, frames, __ATOMIC_RELAXED);
+    __atomic_store_n(&progress_us_lo, (uint32_t)now, __ATOMIC_RELAXED);
+    __atomic_store_n(&progress_us_hi, (uint32_t)((uint64_t)now >> 32), __ATOMIC_RELAXED);
+    __atomic_store_n(&progress_interruptions, interruptions, __ATOMIC_RELAXED);
+    __atomic_store_n(&progress_seq, seq + 2, __ATOMIC_RELEASE);
+}
+
+uint32_t pcsx_profile_progress(int64_t *last_us, uint32_t *interruptions)
+{
+    for (;;)
+    {
+        uint32_t seq = __atomic_load_n(&progress_seq, __ATOMIC_ACQUIRE);
+        uint32_t frames = __atomic_load_n(&progress_frames, __ATOMIC_RELAXED);
+        uint32_t lo = __atomic_load_n(&progress_us_lo, __ATOMIC_RELAXED);
+        uint32_t hi = __atomic_load_n(&progress_us_hi, __ATOMIC_RELAXED);
+        uint32_t count = __atomic_load_n(&progress_interruptions, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (!(seq & 1) && __atomic_load_n(&progress_seq, __ATOMIC_RELAXED) == seq)
+        {
+            *last_us = (int64_t)((uint64_t)hi << 32 | lo);
+            *interruptions = count;
+            return frames;
+        }
+    }
+}
+
+void pcsx_profile_interrupted(void)
+{
+    interruptions_pending++;
+}
+
 uint32_t pcsx_profile_rate_millihz(void)
 {
     return __atomic_load_n(&fps_millihz, __ATOMIC_RELAXED);
@@ -1011,6 +1067,11 @@ esp_err_t pcsx_profile_frame(void)
     window.frames++;
     __atomic_store_n(&total_frames, total_frames + 1, __ATOMIC_RELAXED);
     int64_t now = esp_timer_get_time();
+    /* An interruption is published with the end of the first frame after it,
+       so a reader never pairs the new count with a time from before it. */
+    progress_write(total_frames, now,
+            __atomic_load_n(&progress_interruptions, __ATOMIC_RELAXED) + interruptions_pending);
+    interruptions_pending = 0;
     if (range_count)
     {
         measure_frame(now);

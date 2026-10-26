@@ -604,15 +604,23 @@ bool pcsx_board_frame_output(void)
 #endif
 }
 
+/* A 240-line panel: one field of 480-line frames, or both averaged
+   (Progressive) */
+unsigned p4_board_interlace_modes(void)
+{
+    return 1u << PCSX_INTERLACE_PROGRESSIVE | 1u << PCSX_INTERLACE_DISCARD
+            | 1u << PCSX_INTERLACE_BOB;
+}
+
 int pcsx_board_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch)
 {
     return p4_nano_lcd_frame_acquire(width, height, pixels, pitch);
 }
 
 void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
-        uint32_t frame)
+        uint32_t frame, unsigned field)
 {
-    p4_nano_lcd_frame_submit(index, width, height, pitch, frame);
+    p4_nano_lcd_frame_submit(index, width, height, pitch, frame, field);
 }
 
 void *pcsx_board_frame_task(void)

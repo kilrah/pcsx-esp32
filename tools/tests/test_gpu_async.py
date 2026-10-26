@@ -94,6 +94,55 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
             raise AssertionError(build.stdout + build.stderr)
         return binary
 
+    def build_order(self, thread, first=None):
+        # gpulib (gpu.c) with a recording renderer, without and with the GPU thread;
+        # first: a directory searched before the others (a mutant gpu.c)
+        binary = (first or self.root) / ("gpu_ilace_order_test" + ("_thread" if thread else ""))
+        build = subprocess.run([
+            shutil.which("cc"), "-std=gnu11", "-O2", "-g", "-pthread",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+            "-Wno-unused-variable", "-Wno-sign-compare", "-Wno-unused-function",
+            "-Wno-missing-field-initializers", "-fsanitize=address,undefined",
+            *(["-DUSE_ASYNC_GPU"] if thread else []),
+            *(["-I" + str(first)] if first else []),
+            "-I" + str(self.root), "-I" + str(REPO / "main"),
+            "-I" + str(REPO / "components/pcsx_platform"),
+            "-I" + str(REPO / "components/pcsx_platform/include"),
+            "-I" + str(REPO / "components/pcsx/core/frontend"),
+            "-I" + str(REPO / "components/pcsx/core/plugins/gpulib"),
+            "-I" + str(REPO / "components/pcsx/core/include"),
+            str(REPO / "tools/tests/gpu_ilace_order_test.c"), "-o", str(binary),
+        ], capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        return binary
+
+    def test_ilace_field_order(self):
+        # Bob: drawing reaches the renderer before later GP1(05h) / GP1(08h)
+        # changes (CPU and DMA words, empty and busy queue); flips carry the
+        # field drawn last
+        for thread in (False, True):
+            with self.subTest(thread=thread):
+                run = subprocess.run([str(self.build_order(thread))], capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("ILACE ORDER OK", run.stdout)
+
+    def test_ilace_field_order_without_flush(self):
+        # Without the flush before GP1(05h) / GP1(08h), buffered CPU words are
+        # drawn with the new field, also while the worker is held busy
+        text = (REPO / "components/pcsx/core/plugins/gpulib/gpu.c").read_text()
+        old = "    flush_cmd_buffer(&gpu);\n    sync_ecmds_status_bits(&gpu);\n  }\n\n  switch (cmd) {"
+        self.assertEqual(text.count(old), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory)
+            (first / "gpu.c").write_text(text.replace(old, "  }\n\n  switch (cmd) {"))
+            for thread in (False, True):
+                with self.subTest(thread=thread):
+                    run = subprocess.run([str(self.build_order(thread, first))],
+                                         capture_output=True, text=True, timeout=60)
+                    self.assertNotEqual(run.returncode, 0, run.stdout)
+                    self.assertIn("BAD bob gp1(05) cpu busy: tag 2 phase 0", run.stdout)
+                    self.assertNotIn("not busy", run.stdout)
+
     def run_case(self, case, *args, binary=None):
         result = subprocess.run([str(binary or self.binary), case, *args],
                                 capture_output=True, text=True, timeout=20)

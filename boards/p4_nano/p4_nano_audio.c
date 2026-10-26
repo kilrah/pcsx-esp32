@@ -96,10 +96,12 @@ static atomic_uint i2s_overflows;
    owns the codec and applies them. */
 static atomic_int volume_db, stretch;
 static atomic_bool speaker_on;
+/* Mute: the DAC muted while sound, pacing and the volume go on */
+static atomic_bool muted;
 static atomic_uint changed_ms;
 /* As in the settings file; frontend task only */
 static int volume_saved, stretch_saved;
-static bool speaker_saved;
+static bool speaker_saved, mute_saved;
 /* WSOLA blocks, their time and the longest since the last stats read, and
    the ratio now (16.16) */
 static atomic_uint wsola_blocks, wsola_us, wsola_max_us, ratio;
@@ -295,7 +297,7 @@ static void player_task(void *arg)
             atomic_store(&ratio, 65536);
             memset(block, 0, AUDIO_BLOCK * sizeof(*block));
             write_block(block);
-            audio_dac_update(&dac, &ops, 0, true, atomic_load(&volume_db));
+            audio_dac_update(&dac, &ops, 0, true, atomic_load(&muted), atomic_load(&volume_db));
             continue;
         }
         uint32_t start = esp_cpu_get_cycle_count();
@@ -313,7 +315,7 @@ static void player_task(void *arg)
                 ? player->ratio : 65536);
 
         write_block(block);
-        audio_dac_update(&dac, &ops, played, false, atomic_load(&volume_db));
+        audio_dac_update(&dac, &ops, played, false, atomic_load(&muted), atomic_load(&volume_db));
     }
 }
 
@@ -413,6 +415,8 @@ esp_err_t p4_nano_audio_init(void)
     atomic_store(&stretch, stretch_saved);
     speaker_saved = !p4_setting_get("audio", text, sizeof(text)) || strcmp(text, "off");
     atomic_store(&speaker_on, speaker_saved);
+    mute_saved = p4_setting_get("mute", text, sizeof(text)) && !strcmp(text, "on");
+    atomic_store(&muted, mute_saved);
     audio_player_init(player, stretch_saved);
     atomic_store(&ratio, 65536);
 
@@ -452,9 +456,10 @@ esp_err_t p4_nano_audio_init(void)
         goto fail;
     }
     if (!codec_absent && i2s_channel_get_info(channel, &clocks) == ESP_OK)
-        ESP_LOGI(TAG, "Speaker: ES8311 %u Hz, MCLK %lu Hz, volume %d dB, stretch %s%s",
+        ESP_LOGI(TAG, "Speaker: ES8311 %u Hz, MCLK %lu Hz, volume %d dB, stretch %s%s%s",
                 AUDIO_RATE, (unsigned long)clocks.mclk_hz, volume_saved,
-                stretch_names[stretch_saved], speaker_saved ? "" : ", off");
+                stretch_names[stretch_saved], mute_saved ? ", muted" : "",
+                speaker_saved ? "" : ", off");
     return ESP_OK;
 
 fail:
@@ -498,6 +503,19 @@ bool p4_nano_audio_set(int on, int mode)
     return true;
 }
 
+bool p4_audio_mute(int on, bool *state)
+{
+    if (!task)
+        return false;
+    if (on >= 0)
+    {
+        atomic_store(&muted, on != 0);
+        changed();
+    }
+    *state = atomic_load(&muted);
+    return true;
+}
+
 bool p4_audio_state(bool *on, const char **mode)
 {
     if (!task)
@@ -529,10 +547,11 @@ static void save(const char *key, const char *value)
 void p4_nano_audio_upkeep(void)
 {
     int db = atomic_load(&volume_db), mode = atomic_load(&stretch);
-    bool on = atomic_load(&speaker_on);
+    bool on = atomic_load(&speaker_on), mute = atomic_load(&muted);
     char text[8];
 
-    if (!task || (db == volume_saved && mode == stretch_saved && on == speaker_saved)
+    if (!task || (db == volume_saved && mode == stretch_saved && on == speaker_saved
+            && mute == mute_saved)
             || pcsx_profile_quiet() || (unsigned)(esp_timer_get_time() / 1000)
             - atomic_load(&changed_ms) < AUDIO_SAVE_DELAY_MS)
         return;
@@ -553,11 +572,21 @@ void p4_nano_audio_upkeep(void)
         save("audio", on ? "on" : "off");
         speaker_saved = on;
     }
+    if (mute != mute_saved)
+    {
+        save("mute", mute ? "on" : "off");
+        mute_saved = mute;
+    }
 }
 
 bool pcsx_board_audio(void)
 {
     return task != NULL;
+}
+
+bool pcsx_board_audio_on(void)
+{
+    return task && atomic_load(&speaker_on);
 }
 
 /* With the speaker off, sound is dropped and pacing runs at the nominal
@@ -625,6 +654,11 @@ bool p4_nano_audio_set(int on, int mode)
     return false;
 }
 
+bool p4_audio_mute(int on, bool *state)
+{
+    return false;
+}
+
 bool p4_audio_state(bool *on, const char **mode)
 {
     return false;
@@ -640,6 +674,11 @@ void p4_nano_audio_upkeep(void)
 }
 
 bool pcsx_board_audio(void)
+{
+    return false;
+}
+
+bool pcsx_board_audio_on(void)
 {
     return false;
 }

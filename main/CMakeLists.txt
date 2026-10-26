@@ -27,6 +27,9 @@ if(CONFIG_PCSX_GPU_THREAD)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE USE_ASYNC_GPU)
 endif()
 
+# Counts frames frameskip skipped; see pcsx_frontend.c.
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=GPUwriteStatus")
+
 # Times core units that are called directly; see pcsx_core_time.c.
 if(CONFIG_PCSX_PROFILE_SPLIT)
     foreach(name gteDispatch psxDma0 psxDma1 mdec0Interrupt mdec1Interrupt

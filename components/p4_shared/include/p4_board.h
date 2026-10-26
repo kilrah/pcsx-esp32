@@ -36,6 +36,10 @@ long p4_state_size(unsigned slot);
    reads it. False without a speaker. The volume is saved 2 s after the
    last change. */
 bool p4_audio_volume(int steps, int *db);
+/* Mute: on 1 mutes the DAC, 0 unmutes, -1 only reads; state is the result.
+   Sound, pacing and the volume go on. False without a speaker. Saved 2 s
+   after the last change. */
+bool p4_audio_mute(int on, bool *state);
 /* Whether the speaker is on, and the stretch name. False without a speaker. */
 bool p4_audio_state(bool *on, const char **stretch);
 
@@ -47,6 +51,9 @@ bool p4_audio_state(bool *on, const char **stretch);
 esp_err_t p4_lcd_menu_open(uint16_t *saved);
 esp_err_t p4_lcd_menu_present(const uint16_t *picture);
 void p4_lcd_menu_close(const uint16_t *saved);
+
+/* The 480-line modes the board shows, as bits 1 << enum pcsx_interlace */
+unsigned p4_board_interlace_modes(void);
 
 /* Prints console data unfiltered, without splitting log lines. */
 int p4_console_printf(const char *format, ...)

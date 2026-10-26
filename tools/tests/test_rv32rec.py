@@ -706,7 +706,7 @@ class Rv32JitTest(unittest.TestCase):
                      "t1_stores", "t1_smc", "t1_smc_span", "t1_smc_wide", "t1_pair_neighbor",
                      "t1_spad_end", "mem_align", "pairs",
                      "t1_nowrite", "t1_store_slots", "t1_slot_cover", "t1_f3", "t1_f3_align",
-                     "t1_f3_pending", "t1_f3_link", "t1_f3_join", "t1_f3_cut", "t1_f3_gte",
+                     "t1_f3_pending", "t1_f3_link", "t1_f3_join", "t1_f3_cut", "t1_f3_gte", "t1_spad_first",
                      "t1_cop2", "t1_f2",
                      "t1_cop2_smc", "t1_cop2_iso"):
             for lazy in ("1", "0"):

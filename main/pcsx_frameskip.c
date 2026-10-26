@@ -43,3 +43,20 @@ unsigned pcsx_frameskip_occupancy(float fill, float stretch)
 
     return level >= 1.0f ? 100 : level > 0.0f ? (unsigned)(level * 100.0f) : 0;
 }
+
+/* gpulib's FRAMESKIP_MAX_FLIP_DELAY: a longer gap turns frameskip off */
+#define FLIP_DELAY_MAX 5
+
+bool pcsx_frameskip_skip_ended(int set, bool active, uint32_t last, uint32_t now)
+{
+    uint32_t delay = now - last;
+
+    return set && active && delay && delay <= FLIP_DELAY_MAX;
+}
+
+unsigned pcsx_frameskip_late_occupancy(double late_us, double period_us)
+{
+    if (late_us <= 0.0)
+        return 100;
+    return late_us >= period_us ? 0 : (unsigned)(100.0 * (1.0 - late_us / period_us));
+}

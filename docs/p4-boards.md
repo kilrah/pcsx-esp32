@@ -100,8 +100,11 @@ idf.py -B build-wt9234 -D PCSX_BOARD=p4_nano \
   - Volume: 3 dB steps from -60 to 0 dB; -6 dB at first
     (`CONFIG_PCSX_P4_AUDIO_VOLUME_DB`). Changed with the console or serial
     commands.
-  - `/sdcard/settings.txt` keeps `volume=<dB>`, `audio=on|off` and
-    `audio_stretch=wsola|rate|off`. They are read at boot and saved 2 s
+  - Mute (console `mute on|off`, Mute in the Settings menu) mutes the DAC
+    only. Sound, pacing and the volume go on; the speaker state of
+    `audio off` is a separate setting.
+  - `/sdcard/settings.txt` keeps `volume=<dB>`, `mute=on|off`, `audio=on|off`
+    and `audio_stretch=wsola|rate|off`. They are read at boot and saved 2 s
     after the last change, between frames while the game runs and outside
     measured ranges.
   - With the speaker turned off (`audio off`), sound is dropped, nothing
@@ -210,6 +213,7 @@ idf.py -B build-wt9234 -D PCSX_BOARD=p4_nano \
     `save` and `load` print `SD card unavailable`.
   - `volume`, `volume +`, `volume -`: print the speaker volume, or change it
     by 3 dB, as `Volume: N dB`. `status` also prints it.
+  - `mute`, `mute on`, `mute off`: print or change Mute, as `Mute: on`.
   - `audio`, `audio on`, `audio off`, `audio stretch wsola|rate|off`: print
     or change the speaker state and the stretch, as `Audio: on, stretch
     wsola`. A change drops queued sound.
@@ -292,17 +296,24 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
   - Game List: the folders in `/sdcard/roms/` that hold a CUE; `*` marks
     this boot's game; long names scroll. CIRCLE saves the folder for every
     boot, as `game keep FOLDER`, and restarts. LEFT and RIGHT turn a page.
-  - Settings: Frameskip Off, Auto (with a speaker) or 1-9 frames skipped
-    after each drawn one; Threshold (with Auto, 10-90% in 10% steps, 50% at
-    first): Auto skips a frame while the effective speaker queue is below
-    the threshold, at most 3 in a row. The queue level is measured against
-    100 ms and reduced by 5% of its original value for each 1% of stretch,
-    down to zero. A lower threshold allows more stretch before skipping.
-    Auto and fixed frameskip follow the game's display-address updates,
-    so some games display only half their frames. Skipping reduces drawing
-    work; emulation work still runs. Auto is off while the speaker is off.
-    Volume in 3 dB steps (with a speaker). CPU Stalls On (default) or Off:
-    Off skips CPU and GTE waits and can change game timing.
+  - Settings: Frameskip Off, Auto or 1-9 frames skipped after each drawn
+    one; Threshold (with Auto, 10-90% in 10% steps, 50% at first): Auto
+    skips a frame while its level is below the threshold, at most 3 in a
+    row. The level depends on the audio setting.
+    - With the speaker on, the speaker queue against 100 ms, reduced by 5%
+      of its value for each 1% of stretch, down to zero. A lower threshold
+      allows more stretch before skipping.
+    - With the speaker off and frame pacing, how late the frame starts:
+      100 on time, 0 at one frame period late.
+    - Auto and fixed frameskip follow the game's display-address updates,
+      so some games display only half their frames. Skipping reduces
+      drawing work; emulation work still runs.
+    Volume in 3 dB steps and Mute On or Off (A or Left/Right; with a speaker).
+    CPU Stalls On (default) or Off:
+    Off skips CPU and GTE waits and can change game timing. Interlace, for
+    480-line frames: Progressive (line pairs averaged into the 240 lines),
+    Discard (the even field, default) or Bob (the field just drawn, at its
+    own position); `interlace=progressive|discard|bob`.
     Changes apply at once.
     `/sdcard/settings.txt` keeps `frameskip=off|auto|1-9`,
     `frameskip_threshold=N` and `stalls=on|off`, saved between frames after

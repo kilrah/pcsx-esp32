@@ -20,5 +20,8 @@ void pcsx_pacing_restart(struct pcsx_pacing *pacing, int64_t now_us);
    next one, 0 when it is due. balance and fill are the speaker queue's
    (pcsx_board_audio_balance and _fill), 0 without a speaker. */
 int64_t pcsx_pacing_next(struct pcsx_pacing *pacing, int64_t now_us, float balance, float fill);
+/* How late a frame starting now is against its deadline, in us; 0 or less
+   on time. */
+double pcsx_pacing_late(const struct pcsx_pacing *pacing, int64_t now_us);
 
 #endif

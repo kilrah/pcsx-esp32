@@ -444,15 +444,15 @@ void audio_dac_init(struct audio_dac *dac)
 }
 
 void audio_dac_update(struct audio_dac *dac, const struct audio_dac_ops *ops,
-        unsigned played, bool off, int db)
+        unsigned played, bool off, bool mute, int db)
 {
-    if ((played & AUDIO_PLAY_FLUSHED) || off)
+    if ((played & AUDIO_PLAY_FLUSHED) || off || mute)
     {
         if (dac->unmuted)
             dac->muted = false;
         dac->unmuted = false;
     }
-    if (off || !(played & AUDIO_PLAY_SOUND))
+    if (off || mute || !(played & AUDIO_PLAY_SOUND))
     {
         if (!dac->unmuted && !dac->muted)
             dac->muted = ops->mute(true);

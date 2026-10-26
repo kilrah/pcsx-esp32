@@ -83,6 +83,22 @@ class AudioTest(unittest.TestCase):
         self.assertIn("if (pcsx_board_audio())\n        spu_config.iVolume = 512;", frontend)
 
 
+    def test_mute_setting(self):
+        """Mute is read from settings.txt at start, saved by upkeep like the volume, and
+        reaches only the DAC update: the queue writer and the pacing balance never see it."""
+        speaker = (REPO / "boards/p4_nano/p4_nano_audio.c").read_text()
+        self.assertIn('mute_saved = p4_setting_get("mute", text, sizeof(text)) && !strcmp(text, "on");',
+                      speaker)
+        self.assertIn('save("mute", mute ? "on" : "off");', speaker)
+        self.assertEqual(speaker.count("atomic_load(&muted), atomic_load(&volume_db));"), 2)
+        for name in ("size_t pcsx_board_audio_write(", "float pcsx_board_audio_balance("):
+            body = speaker[speaker.index(name):]
+            body = body[:body.index("\n}\n")]
+            self.assertNotIn("muted", body)
+        player = speaker[speaker.index("static void player_task("):]
+        player = player[:player.index("\n}\n")]
+        self.assertEqual(player.count("muted"), 2)
+
     def test_speaker_off(self):
         """While off, the speaker task keeps the queue empty (test_player) and
         reports no stretch."""

@@ -110,7 +110,7 @@ tools/run-espemu.sh
   Common commands:
   - `status`, `stop`, `resume`, `screenshot`.
   - `save [0-9]`, `load [0-9]`, `game FOLDER`, `measure WARMUP FRAMES`.
-  - `volume +|-`.
+  - `volume +|-`, `mute on|off`.
 - Host tools in `tools/`: `p4-input.py`, `serial-pad`, `p4-state.py`,
   `p4-file.py`, `p4-screenshot.py`, `p4-measure.py`.
   See [P4 boards](docs/p4-boards.md).

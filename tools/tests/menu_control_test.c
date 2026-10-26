@@ -49,6 +49,10 @@ uint32_t pcsx_profile_frame_count(void)
     return 0;
 }
 
+void pcsx_profile_interrupted(void)
+{
+}
+
 bool pcsx_profile_quiet(void)
 {
     return false;
@@ -74,6 +78,11 @@ void heap_caps_free(void *p)
 }
 
 bool p4_audio_volume(int steps, int *db)
+{
+    return false;
+}
+
+bool p4_audio_mute(int on, bool *state)
 {
     return false;
 }
@@ -110,6 +119,16 @@ bool p4_sd_ready(void)
 
 void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
 {
+}
+
+unsigned p4_board_interlace_modes(void)
+{
+    return 1u << PCSX_INTERLACE_DISCARD | 1u << PCSX_INTERLACE_BOB;
+}
+
+void pcsx_board_panel_info(struct pcsx_panel *panel)
+{
+    *panel = (struct pcsx_panel){.width = 320, .height = 240};
 }
 
 bool p4_setting_get(const char *key, char *value, size_t size)
