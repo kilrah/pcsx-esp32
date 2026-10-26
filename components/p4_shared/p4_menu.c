@@ -9,6 +9,7 @@
 #include "p4_ui.h"
 #include "pcsx_board.h"
 #include "pcsx_control.h"
+#include "pcsx_memcard.h"
 #include "pcsx_profile.h"
 #include "pcsx_serial.h"
 #include "pcsx_serial_protocol.h"
@@ -691,6 +692,8 @@ static void poll_state(void)
     }
     if (result == ESP_OK)
         snprintf(text, sizeof(text), "Saved slot %u", menu.request_slot);
+    else if (load && result == PCSX_MEMCARD_NOT_SAVED)
+        snprintf(text, sizeof(text), "Not loaded: card save failed");
     else
         snprintf(text, sizeof(text), "%s slot %u failed", load ? "Load" : "Save",
                 menu.request_slot);

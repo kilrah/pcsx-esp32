@@ -4,6 +4,7 @@
 
 #include "pcsx_profile.h"
 #include "pcsx_control.h"
+#include "pcsx_memcard.h"
 #include "pcsx_profile_pc.h"
 
 #include <errno.h>
@@ -156,6 +157,8 @@ enum
     MEASURE_ACTIVE
 };
 #define MEASURE_MAX_FRAMES 1000000
+/* Longest wait for a card write at a range start */
+#define CARD_WAIT_MS 2000
 static unsigned measure_state;
 static uint32_t measure_warmup, measure_frames, measure_count;
 static pcsx_profile_check check_state;
@@ -579,6 +582,8 @@ static void log_ranges(void)
         for (unsigned e = 0; e < sizeof(events) / sizeof(events[0]); e++)
             if (r->disturbed & 1u << e)
                 ESP_LOGW("pcsx_profile", "%sdisturbed by %s", tag, events[e]);
+        if (r->disturbed & PCSX_PROFILE_CARD)
+            ESP_LOGW("pcsx_profile", "%sdisturbed by card write", tag);
         if (r->disturbed & PCSX_PROFILE_WATCHDOG)
             ESP_LOGW("pcsx_profile", "%sdisturbed by watchdog (%"PRIu32" since boot)",
                     tag, r->watchdogs);
@@ -788,6 +793,8 @@ static void begin_range(void)
     portEXIT_CRITICAL(&range_lock);
     if (drain_output)
         drain_output();
+    /* No card write starts in a range; one still running disturbs it. */
+    bool card_idle = pcsx_memcard_pause(CARD_WAIT_MS);
     sample_tasks();
     sample_outputs(ranges[range_next].outputs);
     ranges[range_next].jit_flushes = code_flushes;
@@ -798,6 +805,8 @@ static void begin_range(void)
     {
         begun = true;
         active_range = range_next;
+        if (!card_idle)
+            ranges[active_range].disturbed |= PCSX_PROFILE_CARD;
         for (unsigned i = 0; i < 2; i++)
             if (active[i] || output_active[i] || started[i] != output_started[i])
                 ranges[active_range].disturbed |= i ? PCSX_PROFILE_SCREENSHOT : PCSX_PROFILE_LOG;
@@ -805,6 +814,8 @@ static void begin_range(void)
     portEXIT_CRITICAL(&range_lock);
     if (begun)
         pcsx_profile_pc_begin(range_next);
+    else
+        pcsx_memcard_unpause();
     reset_window();
     frames_begin(&ranges[range_next].frames);
     memset(frame_mark_us, 0, sizeof(frame_mark_us));
@@ -890,6 +901,9 @@ static void measure_frame(int64_t now)
         r->jit_drops = code_drops - r->jit_drops;
         r->jit_compiles = code_compiles - r->jit_compiles;
         r->jit_used = code_used;
+        /* Card writes resume after the range's values are taken. */
+        if (pcsx_memcard_unpause())
+            r->disturbed |= PCSX_PROFILE_CARD;
         /* After the elapsed time is taken; a next range begins after it. */
         r->checked = check_state != NULL;
         if (check_state)
@@ -946,6 +960,7 @@ esp_err_t pcsx_profile_start(pcsx_profile_sink sink, pcsx_profile_drain drain)
     portENTER_CRITICAL(&range_lock);
     active_range = RANGES;
     portEXIT_CRITICAL(&range_lock);
+    pcsx_memcard_unpause();
     __atomic_store_n(&total_frames, 0, __ATOMIC_RELAXED);
     sequence = width = height = 0;
     parse_ranges(CONFIG_PCSX_PROFILE_FRAMES);

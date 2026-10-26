@@ -99,7 +99,8 @@ enum pcsx_profile_disturbance
     PCSX_PROFILE_SCREENSHOT = 2,
     PCSX_PROFILE_COMMAND = 4,
     PCSX_PROFILE_LOG = 8,
-    PCSX_PROFILE_WATCHDOG = 16
+    PCSX_PROFILE_WATCHDOG = 16,
+    PCSX_PROFILE_CARD = 32
 };
 
 /* All counters belong to the frontend task. Times use the guest clock. */

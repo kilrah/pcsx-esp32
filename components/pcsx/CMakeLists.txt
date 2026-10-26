@@ -92,7 +92,7 @@ idf_component_register(
         "core/deps/libchdr/deps/miniz-3.1.2"
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
     LDFRAGMENTS "pcsx_memory.lf"
-    PRIV_REQUIRES vfs esp_mm heap esp_timer
+    PRIV_REQUIRES vfs esp_mm heap esp_timer pcsx_platform
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
@@ -111,6 +111,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     P_HAVE_MMAP=0
     P_HAVE_POSIX_MEMALIGN=0
     DISABLE_MEM_LUTS=0
+    # Card writes reach the frontend's copy (components/pcsx_platform/pcsx_memcard.c).
+    SIO_MCD_SAVE_HOOK=pcsx_memcard_written
 )
 # VRAM rows in memory (components/pcsx_platform/include/pcsx_vram.h)
 if(CONFIG_PCSX_VRAM_PAD)

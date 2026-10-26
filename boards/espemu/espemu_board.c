@@ -13,6 +13,11 @@ esp_err_t pcsx_board_state_path(const char *game_path, char *path, size_t capaci
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+esp_err_t pcsx_board_card_path(const char *game_path, char *path, size_t capacity)
+{
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
 /* The host window shows whole frames. */
 void pcsx_board_panel_info(struct pcsx_panel *panel)
 {

@@ -353,6 +353,37 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     `python3 tools/p4-state.py PORT load 0`. Close other serial monitors first.
   - Host tools select baud from `--baud` or `--build BUILD_DIR`, then
     `PCSX_P4_BAUD`, then 2000000. `--build` reads `config/sdkconfig.json`.
+- Memory card on SD:
+  - Card 1 of `/sdcard/roms/Game/Game.cue` is
+    `/sdcard/saves/ps1/Game/Game.mcd` (raw 128 KiB). Card 2 is off.
+    Each CUE has its own card.
+  - The card loads after the game and before a boot state load. States do
+    not hold the card; a state load or reset does not reload it.
+  - Every card write of the core reaches a copy (one hook in `SaveMcd()`).
+    A CPU1 task stores the card 500 ms after the last write, or 10 s after
+    the first unsaved write while writes go on. These are targets: measured
+    ranges, a slow SD card and retries delay them.
+  - A save writes `.tmp`, reads it back, then creates an empty marker
+    `Game.mcd.vGGGGGGGG-CCCCCCCC` (generation and CRC-32). The previous card
+    moves to `.bak`. A boot loads the newest file with a marker and finishes
+    or undoes an interrupted save. An unfinished save's `.tmp` is removed
+    when a kept card holds the same data, else it replaces the one `.cut`
+    file. Other files that do not match are kept as `.bad-N` or `.old-N`.
+  - A card without markers is imported: raw, VGS (`.mem`, `.vgs`) or
+    DexDrive (`.gme`) data that starts with `MC`. Header forms become raw;
+    the original is kept as `.old-N`. To replace a card on a PC, also
+    delete its `.mcd.v*` files.
+  - A game change stores the card first and is refused if that fails, also
+    after a failed card start.
+  - No card write starts in a measured range. A write still running 2 s
+    after the range start, or a forced store in a range, marks the range
+    `disturbed by card write`.
+  - A state load stores the card before the core restores anything. If
+    that fails the state is not loaded and the game goes on as it was
+    (`State not loaded: memory card save failed`; menu: `Not loaded: card
+    save failed`). A restart during the restore loses no card change.
+  - Log: `pcsx_mcd: Card saved: generation N, ...` with the write time and
+    the longest core wait.
 - SD files over the console (read only):
   - `file ls [DIR]` lists a folder; `file get PATH` sends a file in 64 KiB
     base64 chunks with chunk and file CRC32 checks.

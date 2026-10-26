@@ -129,9 +129,18 @@ void pcsx_sleep_us(uint32_t us) { (void)us; }
 void mock_log(const char *format, ...) { (void)format; }
 /* The board restarts: the test goes on after the load. */
 static jmp_buf restarted;
-static unsigned restarts;
+static unsigned restarts, card_commits, commits_at_restart;
+/* The memory card is stored before each restore; a restart comes only
+   after a store for that load. */
+int pcsx_memcard_commit(void)
+{
+    card_commits++;
+    return 0;
+}
 void esp_restart(void)
 {
+    assert(card_commits > commits_at_restart);
+    commits_at_restart = card_commits;
     restarts++;
     longjmp(restarted, 1);
 }

@@ -3,6 +3,7 @@
  */
 
 #include "pcsx_board.h"
+#include "pcsx_memcard.h"
 #include "p4_menu.h"
 #include "p4_nano_audio.h"
 #include "p4_nano_board.h"
@@ -46,6 +47,7 @@
 #define SD_MOUNT_PATH "/sdcard"
 #define SD_GAME_DIR SD_MOUNT_PATH "/roms"
 #define SD_STATE_DIR SD_MOUNT_PATH "/states/ps1"
+#define SD_SAVE_DIR SD_MOUNT_PATH "/saves/ps1"
 #define PATH_BYTES 512
 /* The core keeps the CUE and every BIN open while it parses a CUE, and the
    BINs stay open while the game runs. The VFS has 64 descriptors in total,
@@ -92,7 +94,9 @@ static esp_err_t sd_transaction(int slot, sdmmc_command_t *cmd)
     return result;
 }
 
-esp_err_t pcsx_board_state_path(const char *game_path, char *path, size_t capacity)
+/* <dir>/<folders>/<CUE name><suffix> for a CUE in SD_GAME_DIR. */
+static esp_err_t game_file_path(const char *game_path, const char *dir, const char *suffix,
+        char *path, size_t capacity)
 {
     const char *prefix = SD_GAME_DIR "/";
     if (strncmp(game_path, prefix, strlen(prefix)) != 0)
@@ -107,8 +111,18 @@ esp_err_t pcsx_board_state_path(const char *game_path, char *path, size_t capaci
     for (const char *p = relative; *p; p++)
         if ((p == relative || p[-1] == '/') && (*p == '/' || *p == '.'))
             return ESP_ERR_INVALID_ARG;
-    int n = snprintf(path, capacity, SD_STATE_DIR "/%.*s.state", (int)(dot - relative), relative);
+    int n = snprintf(path, capacity, "%s/%.*s%s", dir, (int)(dot - relative), relative, suffix);
     return n > 0 && (size_t)n < capacity ? ESP_OK : ESP_ERR_INVALID_SIZE;
+}
+
+esp_err_t pcsx_board_state_path(const char *game_path, char *path, size_t capacity)
+{
+    return game_file_path(game_path, SD_STATE_DIR, ".state", path, capacity);
+}
+
+esp_err_t pcsx_board_card_path(const char *game_path, char *path, size_t capacity)
+{
+    return game_file_path(game_path, SD_SAVE_DIR, ".mcd", path, capacity);
 }
 
 /* Logs the host state when the card clock does not change. */
@@ -471,6 +485,12 @@ void p4_game(const char *folder)
             ESP_LOGW(TAG, "No CUE file in " SD_GAME_DIR "/%s", folder);
             return;
         }
+    }
+    /* The card is stored before the restart; a failure keeps this game. */
+    if (pcsx_memcard_commit() != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Memory card not saved; game not changed");
+        return;
     }
     bool saved;
     if (clear)

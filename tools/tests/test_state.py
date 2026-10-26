@@ -21,6 +21,7 @@ enum { ESP_OK, ESP_FAIL, ESP_ERR_NO_MEM, ESP_ERR_INVALID_ARG,
        ESP_ERR_INVALID_SIZE, ESP_ERR_NOT_SUPPORTED, ESP_ERR_NOT_FOUND,
        ESP_ERR_INVALID_RESPONSE, ESP_ERR_INVALID_STATE };
 #define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
+static inline const char *esp_err_to_name(esp_err_t e) { (void)e; return "error"; }
 """,
     "esp_log.h": "#define ESP_LOGI(...) ((void)0)\n#define ESP_LOGW(...) ((void)0)\n"
         "void mock_log(const char *format, ...);\n#define ESP_LOGE(tag, ...) mock_log(__VA_ARGS__)\n",
@@ -132,11 +133,11 @@ class StateTest(unittest.TestCase):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text("#pragma once\n" + text)
             source = (REPO / "boards/p4_nano/p4_nano_board.c").read_text()
-            start = source.index("esp_err_t pcsx_board_state_path(")
-            end = source.index("\n}\n", start) + 3
+            start = source.index("static esp_err_t game_file_path(")
+            end = source.index("\n}\n", source.index("esp_err_t pcsx_board_card_path(")) + 3
             defines = "\n".join(line for line in source.splitlines()
                                 if line.startswith(("#define SD_MOUNT_PATH", "#define SD_GAME_DIR",
-                                                    "#define SD_STATE_DIR")))
+                                                    "#define SD_STATE_DIR", "#define SD_SAVE_DIR")))
             (root / "board_path.h").write_text(defines + "\n" + source[start:end])
             source = (CORE / "frontend/libretro.c").read_text()
             start = source.index("size_t retro_serialize_size(void)")

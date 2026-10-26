@@ -49,9 +49,13 @@ void mock_log(const char *format, ...)
     mock_time += log_us;
 }
 
+/* Task snapshots taken */
+static unsigned task_samples;
+
 UBaseType_t uxTaskGetSystemState(TaskStatus_t *tasks, UBaseType_t size, uint32_t *total)
 {
     assert(size >= mock_task_count);
+    task_samples++;
     *total = 0;
     if (task_failures)
     {
@@ -67,6 +71,30 @@ UBaseType_t uxTaskGetSystemState(TaskStatus_t *tasks, UBaseType_t size, uint32_t
     }
     memcpy(tasks, mock_tasks, mock_task_count * sizeof(*tasks));
     return mock_task_count;
+}
+
+/* A range start pauses card writes and waits for a running one; the range
+   end unpauses. card_busy: one still runs after the wait. */
+static unsigned card_pauses, card_unpauses, samples_at_pause, unpause_gap;
+static bool card_busy, card_written, pause_open;
+bool pcsx_memcard_pause(uint32_t timeout_ms)
+{
+    assert(timeout_ms == 2000);
+    card_pauses++;
+    samples_at_pause = task_samples;
+    pause_open = true;
+    return !card_busy;
+}
+/* card_written: a forced store ran in the pause. The gap counts the task
+   snapshots since the pause (the range's start and end values). */
+bool pcsx_memcard_unpause(void)
+{
+    card_unpauses++;
+    /* The first unpause after a pause ends it. */
+    if (pause_open)
+        unpause_gap = task_samples - samples_at_pause;
+    pause_open = false;
+    return card_written;
 }
 
 void pcsx_control_set_running(bool running)
@@ -718,6 +746,21 @@ int main(void)
     run(4000);
     assert(log_count == 4 && strstr(logs[2], " report=6000/6000us"));
     assert(strstr(find("STAT"), portNUM_PROCESSORS > 1 ? " cpu1=50% " : " cpu1=0% "));
+    /* Every range start paused card writes; every range end resumed them. */
+    assert(card_pauses && card_unpauses >= card_pauses);
+    /* A card write still running at the start disturbs the range. */
+    card_busy = true;
+    start("1-2");
+    run(3);
+    card_busy = false;
+    assert(find("1-2 disturbed by card write"));
+    /* A forced store during the range: counted at its end, after the end
+       values are taken. */
+    card_written = true;
+    start("1-2");
+    run(3);
+    card_written = false;
+    assert(find("1-2 disturbed by card write") && unpause_gap >= 2);
     puts("profile ranges OK");
     return 0;
 }

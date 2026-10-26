@@ -20,6 +20,7 @@ void heap_caps_free(void *p) { (void)p; }
 void vTaskDelay(unsigned ticks) { (void)ticks; }
 void pcsx_sleep_us(uint32_t us) { (void)us; }
 void esp_restart(void) { assert(!"restart"); for (;;); }
+esp_err_t pcsx_memcard_commit(void) { assert(!"card commit"); return ESP_FAIL; }
 void mock_log(const char *format, ...) { (void)format; }
 uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *p, uint32_t n) { (void)p; (void)n; return crc; }
 size_t retro_serialize_size(void) { return 0x440000; }
@@ -41,7 +42,6 @@ static esp_err_t boot_load(unsigned slot)
 }
 static void drain_work(void) {}
 static void pcsx_vout_reset(void) {}
-static const char *esp_err_to_name(esp_err_t e) { (void)e; return "error"; }
 #undef ESP_LOGW
 #define ESP_LOGW(tag, ...) (warnings++, snprintf(warning, sizeof(warning), __VA_ARGS__))
 #define pcsx_state_load boot_load

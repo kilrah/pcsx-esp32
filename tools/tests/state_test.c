@@ -59,8 +59,25 @@ void mock_log(const char *format, ...) { (void)format; }
 
 /* The board restarts: the test goes on after the load, which leaves the
    core and its buffer as they are. */
+/* The memory card is stored before each restart. */
+/* The memory card is stored before each restore; a restart comes only
+   after a store for that load. */
+static unsigned card_commits, card_failures, card_stores, stores_at_restart;
+esp_err_t pcsx_memcard_commit(void)
+{
+    card_commits++;
+    if (card_failures)
+    {
+        card_failures--;
+        return ESP_FAIL;
+    }
+    card_stores++;
+    return ESP_OK;
+}
 void esp_restart(void)
 {
+    assert(card_stores > stores_at_restart);
+    stores_at_restart = card_stores;
     restarts++;
     longjmp(restarted, 1);
 }
@@ -378,6 +395,10 @@ int main(int argc, char **argv)
     assert(pcsx_board_state_path("/sdcard/roms/bad.bin", path, sizeof(path)) != ESP_OK);
     assert(pcsx_board_state_path("/host/game.cue", path, sizeof(path)) != ESP_OK);
     assert(pcsx_board_state_path("/sdcard/roms/a.cue", path, 5) != ESP_OK);
+    assert(pcsx_board_card_path("/sdcard/roms/MR/MR.cue", path, sizeof(path)) == ESP_OK);
+    assert(!strcmp(path, "/sdcard/saves/ps1/MR/MR.mcd"));
+    assert(pcsx_board_card_path("/sdcard/roms/x//bad.cue", path, sizeof(path)) != ESP_OK);
+    assert(pcsx_board_card_path("/sdcard/roms/a.cue", path, 18) != ESP_OK);
 
     core_funcs = SaveFuncs;
     assert(!pcsx_state_restarted());
@@ -529,6 +550,19 @@ int main(int argc, char **argv)
         assert(!strcmp(pcsx_state_restarted(), "a chunk was unreadable"));
     }
     change_rereads = false;
+    /* A card that cannot be stored: no restore and no restart; the game
+       goes on as it was. */
+    unsigned restores = loads, commits = card_commits, stopped = restarts;
+    memset(core, 0xcd, sizeof(core));
+    card_failures = 1;
+    assert(load(0) == PCSX_MEMCARD_NOT_SAVED);
+    assert(loads == restores && restarts == stopped && card_commits == commits + 1);
+    for (size_t i = 0; i < sizeof(core); i++)
+        assert(core[i] == 0xcd);
+    /* Each load that restores stored the card first. */
+    commits = card_commits;
+    load_fill(0, 0x78);
+    assert(card_commits == commits + 1);
     assert(!pcsx_state_restarted());
     load_fill(0, 0x78);
     assert(yields > 100);

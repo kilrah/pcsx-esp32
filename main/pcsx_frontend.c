@@ -16,6 +16,7 @@
 #include "pcsx_core_time.h"
 #include "pcsx_frameskip.h"
 #include "pcsx_map.h"
+#include "pcsx_memcard.h"
 #include "pcsx_pacing.h"
 #include "pcsx_vout.h"
 #include "unai_fill.h"
@@ -507,9 +508,13 @@ esp_err_t pcsx_frontend_run(const char *path)
         else
         {
             struct retro_system_av_info av;
-            char state_path[PCSX_STATE_PATH_BYTES];
+            char state_path[PCSX_STATE_PATH_BYTES], card_path[PCSX_STATE_PATH_BYTES];
 
             pcsx_board_prefetch(ram, ram_size, gpu.vram, PCSX_VRAM_BYTES);
+            /* The card file before any state load; states do not hold it. */
+            if (pcsx_board_card_path(path, card_path, sizeof(card_path)) == ESP_OK)
+                pcsx_memcard_start(card_path, retro_get_memory_data(RETRO_MEMORY_SAVE_RAM),
+                        retro_get_memory_size(RETRO_MEMORY_SAVE_RAM));
             esp_err_t state_result = pcsx_board_state_path(path, state_path, sizeof(state_path));
             pcsx_state_init(path, state_result == ESP_OK ? state_path : NULL);
             /* A boot load that restarted the board is not tried again at once. */
@@ -609,6 +614,7 @@ esp_err_t pcsx_frontend_run(const char *path)
                     output_result = pcsx_profile_frame();
             }
             result = output_result;
+            pcsx_memcard_stop();
             retro_unload_game();
         }
     }

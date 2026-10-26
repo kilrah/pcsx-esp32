@@ -20,6 +20,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "libretro.h"
+#include "pcsx_memcard.h"
 #include "pcsx_sleep.h"
 
 #define CHUNK_BYTES 65536
@@ -119,7 +120,8 @@ static bool read_chunk(struct stream *s, size_t i)
 
 /* The core has begun to restore and does not check its reads: a byte it
    cannot get as checked restarts the board instead of going back to it.
-   The next boot skips its boot load once (pcsx_state_restarted()). */
+   The next boot skips its boot load once (pcsx_state_restarted()). The
+   memory card was stored before the restore began. */
 static void restart(enum restart_reason reason, size_t chunk)
 {
     if (reason == RESTART_READ)
@@ -452,6 +454,14 @@ esp_err_t pcsx_state_load(unsigned slot)
         uint32_t crc;
         result = checksum(&s, &crc) && crc == get32(header + 20) ? ESP_OK
                 : ESP_ERR_INVALID_RESPONSE;
+    }
+    /* The memory card is not in the state. It is stored before the core
+       restores anything: without that the game goes on as it was, and a
+       restart during the restore loses no card change. */
+    if (result == ESP_OK && pcsx_memcard_commit() != ESP_OK)
+    {
+        ESP_LOGW(TAG, "State not loaded: memory card save failed");
+        result = PCSX_MEMCARD_NOT_SAVED;
     }
     if (result == ESP_OK)
         result = core_state(&s, false);

@@ -38,6 +38,8 @@
 /* Other tasks run this long after each base64 line (VFS consoles). */
 #define BASE64_YIELD_US 500
 #define LINE_BYTES 512
+/* Wait for the game to stop before a game change */
+#define GAME_HOLD_MS 2000
 
 static const char *TAG = "p4_nano";
 static SemaphoreHandle_t lock;
@@ -254,8 +256,18 @@ static void command_line(const char *line)
         mute_command(!line[4] ? -1 : line[6] == 'n');
     else if (strcmp(line, "game") == 0 || strncmp(line, "game ", 5) == 0)
     {
-        if (card_ready())
-            p4_game(line[4] ? line + 5 : NULL);
+        if (!card_ready())
+            return;
+        if (!line[4])
+            p4_game(NULL);
+        /* The game stops while its card is stored before the restart. */
+        else if (pcsx_control_hold(GAME_HOLD_MS))
+        {
+            p4_game(line + 5);
+            pcsx_control_release();
+        }
+        else
+            ESP_LOGW(TAG, "Game busy");
     }
     else
         state_command(line);

@@ -117,8 +117,27 @@ void p4_nano_info(void)
 {
     infos++;
 }
+/* game FOLDER holds the game while the card is stored. */
+static unsigned holds, releases;
+static bool hold_busy, held;
+bool pcsx_control_hold(uint32_t timeout_ms)
+{
+    (void)timeout_ms;
+    if (hold_busy)
+        return false;
+    holds++;
+    held = true;
+    return true;
+}
+void pcsx_control_release(void)
+{
+    assert(held);
+    held = false;
+    releases++;
+}
 void p4_game(const char *folder)
 {
+    assert(!folder || held);
     games++;
     snprintf(game_arg, sizeof(game_arg), "%s", folder ? folder : "(null)");
 }
@@ -672,6 +691,12 @@ int main(void)
     assert(games == 3);
     command_line("game keep GT2");
     assert(games == 4 && !strcmp(game_arg, "keep GT2"));
+    assert(holds == 3 && releases == 3 && !held);
+    hold_busy = true;
+    log_size = 0;
+    command_line("game GT2");
+    assert(games == 4 && strstr(logs, "W Game busy\n"));
+    hold_busy = false;
     command_line("info");
     assert(infos == 1);
 

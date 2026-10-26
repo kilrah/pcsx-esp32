@@ -11,7 +11,7 @@
   - Optional RV32 dynamic recompiler.
   - Optional GPU thread on CPU1.
   - HLE BIOS; no BIOS file is needed.
-  - Games and save states on the SD card.
+  - Games, save states and memory cards on the SD card.
   - Speaker sound with frame pacing.
   - Full-screen menu with a game list and settings.
   - Status overlay: CPU use, FPS, speed and memory, with code cache use
@@ -100,6 +100,7 @@ tools/run-espemu.sh
   - Games: `/sdcard/roms/Game Name/Game Name.cue` with its BIN files.
     By default, the first CUE starts; the Game List changes it.
   - Save states: `/sdcard/states/ps1/Game Name/`.
+  - Memory card 1: `/sdcard/saves/ps1/Game Name/Game Name.mcd`.
   - Settings: `/sdcard/settings.txt`.
 - Menu: Select and Start together, or
   `python3 tools/p4-input.py PORT cmd home`.

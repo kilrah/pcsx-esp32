@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 idf_component_register(
-    SRCS "pcsx_control.c" "pcsx_profile.c" "pcsx_profile_calls.c" "pcsx_profile_pc.c"
-        "pcsx_serial.c" "pcsx_sleep.c"
+    SRCS "pcsx_control.c" "pcsx_memcard.c" "pcsx_memcard_file.c" "pcsx_profile.c"
+        "pcsx_profile_calls.c" "pcsx_profile_pc.c" "pcsx_serial.c" "pcsx_sleep.c"
     INCLUDE_DIRS "include"
     REQUIRES esp_common
-    PRIV_REQUIRES esp_psram heap log esp_timer esp_driver_gptimer
+    PRIV_REQUIRES esp_psram heap log esp_timer esp_driver_gptimer esp_rom
 )
 
 # Counts calls by call site; the names match WRAPPED in pcsx_profile_calls.c.

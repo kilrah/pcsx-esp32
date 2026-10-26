@@ -488,6 +488,11 @@ static void test_slot_save_load_reset(void)
     complete(tickets, -1);
     p4_menu_tick();
     assert(menu.open && !strcmp(menu.message, "Load slot 2 failed"));
+    /* A load stopped because the memory card could not be stored. */
+    press(PCSX_SERIAL_A);
+    complete(tickets, PCSX_MEMCARD_NOT_SAVED);
+    p4_menu_tick();
+    assert(menu.open && !strcmp(menu.message, "Not loaded: card save failed"));
     /* A loaded state resumes the game. */
     press(PCSX_SERIAL_A);
     complete(tickets, ESP_OK);
