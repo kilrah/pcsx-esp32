@@ -403,9 +403,17 @@ void LoadMcds(char *mcd1, char *mcd2) {
 	LoadMcd(2, mcd2);
 }
 
+#ifdef SIO_MCD_SAVE_HOOK
+// called for every card write, before the file is updated; a port may keep a copy
+void SIO_MCD_SAVE_HOOK(const char *data, uint32_t adr, int size);
+#endif
+
 void SaveMcd(char *mcd, char *data, uint32_t adr, int size) {
 	FILE *f;
 
+#ifdef SIO_MCD_SAVE_HOOK
+	SIO_MCD_SAVE_HOOK(data, adr, size);
+#endif
 	if (mcd == NULL || *mcd == 0 || strcmp(mcd, "none") == 0)
 		return;
 
