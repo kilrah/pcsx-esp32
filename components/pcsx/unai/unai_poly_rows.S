@@ -13,6 +13,13 @@
    weave forms: names with _il, the first row by phase and RS_DREW / C_DREW
    set by rows with pixels. */
 
+/* first in iram0_text, ahead of code whose size changes often */
+#ifdef UNAI_ROWS_IL
+#define UNAI_HOT_TEXT .text
+#else
+#define UNAI_HOT_TEXT .section .iram1.unai_poly_rows, "ax", @progbits
+#endif
+
 #ifdef UNAI_ROWS_IL
 #define unai_poly_ft_rv			unai_poly_ft_rv_il
 #define unai_poly_4bpp_ld_rows_rv	unai_poly_4bpp_ld_rows_rv_il
@@ -48,13 +55,16 @@
 /* Byte offsets in lit (unai_poly.c) */
 #define LIT_FILLED	512
 #define LIT_NFILLED	544
-#define LIT_CLUT	808
-#define LIT_BGR		840
+#define LIT_CLUT	816
+#define LIT_BGR		848
 
-/* Frame: ra, s0-s11, a0-a6 of the fill helper, ra of the row loop */
+/* Frame: ra, s0-s11, a0-a6 of the fill helper, ra of the row loop, CFG
+   and the pass of the PIE fill */
 #define FRAME		96
 #define FR_FILL		52
 #define FR_BODY		80
+#define FR_CFG		84
+#define FR_PASS		88
 
 /* Registers: s0 st, s1 dst, s2 u, s3 v (bytes), s4 u step, s5 v step
    (bytes), s6 u mask, s7 v mask, s8 texture base, s9-s11 and t3 the light
@@ -370,6 +380,7 @@
 9:
 .endm
 
+	UNAI_HOT_TEXT
 	.balign 4
 	.global unai_poly_ft_rv
 	.type unai_poly_ft_rv, @function
@@ -797,7 +808,7 @@ unai_poly_ft_rv:
 	j	.Lnext\sfx
 .endm
 
-	.text
+	UNAI_HOT_TEXT
 	.balign 4
 	.global unai_poly_4bpp_ld_rows_rv
 	.type unai_poly_4bpp_ld_rows_rv, @function
@@ -920,6 +931,15 @@ fill:
 	sub	a2, t1, a0
 	srai	a2, a2, 2
 	andi	a2, a2, 32
+#ifdef PCSX_UNAI_PIE
+	la	a3, unai_poly_fill_pie
+	lw	a3, 0(a3)
+	beqz	a3, 5f
+	/* in reach from the _il rows outside IRAM too */
+	la	t0, unai_poly_fill_half
+	jr	t0
+5:
+#endif
 	add	a3, a2, t0
 	lw	a4, LIT_NFILLED(a0)
 	add	t2, a0, a4
@@ -1006,3 +1026,222 @@ fill:
 	ret
 	/* the size includes the row loops and their slow stubs */
 	.size unai_poly_4bpp_ld_rows_rv, . - unai_poly_4bpp_ld_rows_rv
+
+#if defined(PCSX_UNAI_PIE) && !defined(UNAI_ROWS_IL)
+/* CFG bits 7:4: vxrm, the rounding mode of instructions with rm = DYNAMIC */
+#define CFG_VXRM	0xf0
+/* fill_scr: s & 0x8000 and the entry's upper halfword of colors 0-7 and
+   8-15, then the light r, g, b */
+#define SCR_LIGHT	64
+
+/* One dither row of eight colors: dv from a2, s & 0x8000 and the upper
+   halfwords from t6, entries to a1, which then moves on by step. q0-q2 b,
+   g, r products, q3 and q7 the shift counts 5 and -7, a3 0, a4 4095
+   ((x >> 7) clamped to 31 is (x clamped to 4095) >> 7 for x >= -128). */
+.macro vrow step
+	esp.vldbc.16.ip	q4, a2, 2
+	esp.vld.128.ip	q6, t6, 16
+	esp.vadd.s16	q5, q2, q4
+	esp.vsat.s16	q5, q5, a3, a4
+	esp.vsld.16	q5, q5, q7
+	esp.orq	q5, q5, q6
+	esp.vadd.s16	q6, q0, q4
+	esp.vsat.s16	q6, q6, a3, a4
+	esp.vsld.16	q6, q6, q7
+	esp.vsld.16	q6, q6, q3
+	esp.vadd.s16	q4, q1, q4
+	esp.vsat.s16	q4, q4, a3, a4
+	esp.vsld.16	q4, q4, q7
+	esp.orq	q4, q4, q6
+	esp.vsld.16	q4, q4, q3
+	esp.vld.128.ip	q6, t6, -16
+	esp.orq	q5, q5, q4
+	esp.vzip.16	q5, q6
+	esp.vst.128.ip	q5, a1, 16
+	esp.vst.128.ip	q6, a1, \step
+.endm
+
+/* fill of unai_poly_rows.S with PIE: all 16 colors of the half at once as
+   lit_fill() fills one; filled[] gets 64 + start. Entered from fill with
+   a0 lit, a2 start, t1 the entry to return in t2, a0 and a2-a5 saved; t0
+   is free.
+   Returns to fill's caller. Clobbers q0-q7 and SAR; CFG is written back.
+   Internal to the rows assembly. */
+	.section .text.unai_poly_fill_half, "ax", @progbits
+	.balign 4
+	.global unai_poly_fill_half
+	.type unai_poly_fill_half, @function
+unai_poly_fill_half:
+	sw	a1, FR_FILL + 4(sp)
+	lw	a4, LIT_NFILLED(a0)
+	add	a3, a0, a4
+	ori	a5, a2, 64
+	sb	a5, LIT_FILLED(a3)
+	addi	a4, a4, 1
+	sw	a4, LIT_NFILLED(a0)
+	/* the light components as halfwords */
+	lw	a5, LIT_BGR(a0)
+	zext.b	a3, a5
+	la	t6, fill_scr
+	sh	a3, SCR_LIGHT(t6)
+	srli	a3, a5, 8
+	zext.b	a3, a3
+	sh	a3, SCR_LIGHT + 2(t6)
+	srli	a3, a5, 16
+	zext.b	a3, a3
+	sh	a3, SCR_LIGHT + 4(t6)
+	/* rounding mode FLOOR for the right shifts */
+	esp.movx.r.cfg	a3
+	sw	a3, FR_CFG(sp)
+	andi	a3, a3, ~CFG_VXRM
+	esp.movx.w.cfg	a3
+	la	a5, fill_k
+	esp.vld.128.ip	q3, a5, 16
+	esp.vld.128.ip	q7, a5, 16
+	li	a3, 0
+	sh2add	a1, a2, a0
+	srli	a2, a2, 2
+	sw	a2, FR_FILL + 24(sp)
+	sw	zero, FR_PASS(sp)
+	/* colors 0-7, then 8-15: CLUT colors to products and the rows of s &
+	   0x8000 and of the upper halfword (LIT_ON or LIT_SKIP), then the four
+	   dither rows */
+1:	lw	a4, FR_PASS(sp)
+	add	t6, a0, a4
+	addi	t6, t6, LIT_CLUT
+	esp.vld.128.ip	q0, t6, 0
+	la	t6, fill_scr
+	sh1add	t6, a4, t6
+	la	a5, fill_k + 32
+	esp.vld.128.ip	q4, a5, 16	/* 0x8000 */
+	esp.zero.q	q6
+	esp.andq	q5, q0, q4
+	esp.vcmp.eq.s16	q6, q0, q6
+	esp.vst.128.ip	q5, t6, 16
+	esp.vld.128.ip	q5, a5, 16	/* 0xc000 */
+	esp.andq	q6, q6, q5
+	esp.xorq	q6, q6, q4
+	esp.vst.128.ip	q6, t6, -16
+	la	a2, fill_scr + SCR_LIGHT
+	esp.vld.128.ip	q4, a5, 16	/* 0x1f */
+	esp.vldbc.16.ip	q6, a2, 2
+	esp.andq	q5, q0, q4
+	esp.movx.w.sar	a3
+	esp.vmul.s16	q2, q5, q6	/* r */
+	esp.vld.128.ip	q4, a5, 16	/* 0x3e0 */
+	esp.vldbc.16.ip	q6, a2, 2
+	esp.andq	q5, q0, q4
+	li	a4, 5
+	esp.movx.w.sar	a4
+	esp.vmul.s16	q1, q5, q6	/* g */
+	esp.vld.128.ip	q4, a5, 16	/* 0x7c00 */
+	esp.vldbc.16.ip	q6, a2, 2
+	esp.andq	q5, q0, q4
+	li	a4, 10
+	esp.movx.w.sar	a4
+	esp.vmul.s16	q0, q5, q6	/* b */
+	/* dither values from start - 64 */
+	la	a2, fill_dv
+	lw	a4, FR_FILL + 24(sp)
+	add	a2, a2, a4
+	li	a4, 4095
+	vrow	48
+	vrow	176
+	vrow	48
+	vrow	-304		/* to colors 8-15 of row 0 */
+	lw	a4, FR_PASS(sp)
+	addi	a4, a4, 16
+	sw	a4, FR_PASS(sp)
+	li	a5, 32
+	bltu	a4, a5, 1b
+	lw	a3, FR_CFG(sp)
+	esp.movx.w.cfg	a3
+	lw	t2, 0(t1)
+	lw	a0, FR_FILL(sp)
+	lw	a1, FR_FILL + 4(sp)
+	lw	a2, FR_FILL + 8(sp)
+	lw	a3, FR_FILL + 12(sp)
+	lw	a4, FR_FILL + 16(sp)
+	lw	a5, FR_FILL + 20(sp)
+	ret
+	.size unai_poly_fill_half, . - unai_poly_fill_half
+
+/* int32_t unai_poly_fill_half_call(struct lit_table *t, int start)
+   unai_poly_fill_half() from C for the boot check: fills the half start
+   (0 or 32) of t and returns t->e[start]. */
+	.section .text.unai_poly_fill_half_call, "ax", @progbits
+	.balign 4
+	.global unai_poly_fill_half_call
+	.type unai_poly_fill_half_call, @function
+unai_poly_fill_half_call:
+	addi	sp, sp, -FRAME
+	sw	ra, 0(sp)
+	sw	a0, FR_FILL(sp)
+	sw	a2, FR_FILL + 8(sp)
+	sw	a3, FR_FILL + 12(sp)
+	sw	a4, FR_FILL + 16(sp)
+	sw	a5, FR_FILL + 20(sp)
+	mv	a2, a1
+	sh2add	t1, a2, a0
+	jal	unai_poly_fill_half
+	mv	a0, t2
+	lw	ra, 0(sp)
+	addi	sp, sp, FRAME
+	ret
+	.size unai_poly_fill_half_call, . - unai_poly_fill_half_call
+
+/* void unai_poly_lit_clear(int32_t *e)
+   Zeroes e[0..31] and e[64..95] (e 16-byte aligned): a half filled by
+   unai_poly_fill_half(). Clobbers q0. After the rows code: its own section,
+   as that code uses subsections. */
+	.section .iram1.unai_poly_lit_clear, "ax", @progbits
+	.balign 4
+	.global unai_poly_lit_clear
+	.type unai_poly_lit_clear, @function
+unai_poly_lit_clear:
+	esp.zero.q	q0
+	.rept 7
+	esp.vst.128.ip	q0, a0, 16
+	.endr
+	esp.vst.128.ip	q0, a0, 144
+	.rept 8
+	esp.vst.128.ip	q0, a0, 16
+	.endr
+	ret
+	.size unai_poly_lit_clear, . - unai_poly_lit_clear
+
+	/* PSRAM, as EXT_RAM_BSS_ATTR */
+	.section .ext_ram.bss.fill_scr, "aw", @nobits
+	.balign	16
+fill_scr:
+	.space	SCR_LIGHT + 8
+
+	.section .rodata
+	.balign	16
+/* shift counts 5 and -7, then the masks in the order of use */
+fill_k:
+	.rept 8
+	.half	5
+	.endr
+	.rept 8
+	.half	-7
+	.endr
+	.rept 8
+	.half	0x8000
+	.endr
+	.rept 8
+	.half	0xc000
+	.endr
+	.rept 8
+	.half	0x1f
+	.endr
+	.rept 8
+	.half	0x3e0
+	.endr
+	.rept 8
+	.half	0x7c00
+	.endr
+/* dither values of rows {0, 1, 4, 5} and {2, 3, 6, 7} */
+fill_dv:
+	.half	-64, -48, 0, 16, -32, -16, 32, 48
+#endif

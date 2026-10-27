@@ -27,6 +27,22 @@
 #define LOGI(...) ESP_LOGI("unai_poly", __VA_ARGS__)
 #define LOGE(...) ESP_LOGE("unai_poly", __VA_ARGS__)
 #endif
+#ifndef EXT_RAM_BSS_ATTR
+#define EXT_RAM_BSS_ATTR
+#endif
+
+/* Hot GPU C code after the asm GPU code at the front of iram0_text (link
+   order, CMakeLists.txt): code whose size changes often does not move it */
+#ifdef ESP_PLATFORM
+#define UNAI_HOT_C __attribute__((section(".iram1.unai_poly_c")))
+#else
+#define UNAI_HOT_C
+#endif
+#ifdef CONFIG_PCSX_IRAM_MORE_HOT
+#define UNAI_MORE_HOT_C UNAI_HOT_C
+#else
+#define UNAI_MORE_HOT_C
+#endif
 
 typedef uint32_t __attribute__((may_alias)) u32a;
 
@@ -40,16 +56,21 @@ int unai_poly_checked;
    that checked them skip the check. */
 struct lit_table {
 	int32_t e[8 * 16];	/* [dither row * 16 + CLUT index]; 0: not filled */
-	/* start + CLUT index of the fills since the last clear; each half and
-	   color is filled once, so 2 x 16 at most */
+	/* start + CLUT index of the fills since the last clear, or 64 + start
+	   for all colors of the half; each half and color is filled once, so
+	   2 x 16 at most */
 	uint8_t filled[32];
 	int nfilled;
 	int32_t *rows[4][4][4];	/* [y & 3][x & 3]: e rows of pixels x..x+3 */
 	const int16_t (*dither)[4];
-	uint16_t clut[16] __attribute__((aligned(4)));
+	uint16_t clut[16] __attribute__((aligned(16)));
 	uint32_t bgr;
 	int valid;
-};
+} __attribute__((aligned(16)));
+/* nonzero: the rows assembly fills a half with PIE */
+EXT_RAM_BSS_ATTR int unai_poly_fill_pie;
+/* zeroes the rows of a half filled by the PIE fill (unai_poly_rows.S) */
+void unai_poly_lit_clear(int32_t *e);
 static struct lit_table lit;
 #ifdef PCSX_UNAI_ROWS_ASM
 /* Tables of the raw kinds: light 0x808080 and dither value 0 give the
@@ -96,7 +117,7 @@ static __attribute__((noinline)) int32_t lit_fill(const int32_t *row, unsigned c
 }
 
 /* cba is 32-byte aligned in vram */
-static void lit_use_table(struct lit_table *t, const uint16_t *cba, uint32_t bgr)
+static UNAI_HOT_C void lit_use_table(struct lit_table *t, const uint16_t *cba, uint32_t bgr)
 {
 	const u32a *c = (const u32a *)cba, *k = (const u32a *)t->clut;
 	uint32_t d = t->bgr ^ bgr;
@@ -110,8 +131,15 @@ static void lit_use_table(struct lit_table *t, const uint16_t *cba, uint32_t bgr
 	memcpy(t->clut, cba, sizeof(t->clut));
 	/* only the entries filled since the last clear */
 	for (int i = 0; i < t->nfilled; i++) {
-		int32_t *e = t->e + t->filled[i];
-		e[0] = e[16] = e[64] = e[80] = 0;
+		int32_t *e = t->e + (t->filled[i] & 63);
+#if defined(PCSX_UNAI_ROWS_ASM) && defined(PCSX_UNAI_PIE)
+		if (t->filled[i] & 64)
+			unai_poly_lit_clear(e);
+		else
+#endif
+		{
+			e[0] = e[16] = e[64] = e[80] = 0;
+		}
 	}
 	t->nfilled = 0;
 	t->bgr = bgr;
@@ -277,16 +305,18 @@ struct unai_rows_rv_il {
 _Static_assert(sizeof(void *) != 4 || (offsetof(struct unai_rows_rv, lit) == 84 &&
 	offsetof(struct unai_rows_rv_il, drew) == 88 &&
 	offsetof(struct lit_table, filled) == 512 && offsetof(struct lit_table, nfilled) == 544 &&
-	offsetof(struct lit_table, clut) == 808 && offsetof(struct lit_table, bgr) == 840),
+	offsetof(struct lit_table, clut) == 816 && offsetof(struct lit_table, bgr) == 848),
 	"unai_rows_rv and lit offsets");
 
 void unai_poly_4bpp_ld_rows_rv(const struct unai_rows_rv *st);
 void unai_poly_4bpp_ld_rows_rv_il(struct unai_rows_rv_il *st);
 #endif
 
-/* il: the bob and weave form (phase, and 2 when a row had pixels) */
+/* il: the bob and weave form (phase, and 2 when a row had pixels); mode:
+   0 without blending, else the blending mode 1 or 3 (C rows only) */
 static inline __attribute__((always_inline)) int ld_rows(const struct unai_poly_rows *r,
-	uint32_t phase, const struct unai_poly_inn *inn, const int16_t (*dither)[4], const int il)
+	uint32_t phase, const struct unai_poly_inn *inn, const int16_t (*dither)[4], const int il,
+	const int mode)
 {
 	if (r->skip > 1)
 		return 0;
@@ -324,19 +354,21 @@ static inline __attribute__((always_inline)) int ld_rows(const struct unai_poly_
 	du3 *= step;
 	dv3 *= step;
 #ifdef PCSX_UNAI_ROWS_ASM
-	if (il) {
+	if (!mode && il) {
 		struct unai_rows_rv_il st = { { base, n, x3, x4, u3, v3, dx3, dx4, du3, dv3, xmin, xmax,
 			du, dv, tba, umask, vmask, &lit.rows[0][0][0], y, (int32_t)step,
 			(int32_t)(step * UNAI_ROW_BYTES), &lit }, 0 };
 		unai_poly_4bpp_ld_rows_rv_il(&st);
 		return st.drew ? 2 : 1;
 	}
-	struct unai_rows_rv st = { base, n, x3, x4, u3, v3, dx3, dx4, du3, dv3, xmin, xmax, du, dv,
-		tba, umask, vmask, &lit.rows[0][0][0], y, (int32_t)step,
-		(int32_t)(step * UNAI_ROW_BYTES), &lit };
-	unai_poly_4bpp_ld_rows_rv(&st);
-	return 1;
-#else
+	if (!mode) {
+		struct unai_rows_rv st = { base, n, x3, x4, u3, v3, dx3, dx4, du3, dv3, xmin, xmax,
+			du, dv, tba, umask, vmask, &lit.rows[0][0][0], y, (int32_t)step,
+			(int32_t)(step * UNAI_ROW_BYTES), &lit };
+		unai_poly_4bpp_ld_rows_rv(&st);
+		return 1;
+	}
+#endif
 	int drew = 0;
 
 	for (; n; n--, y += step, base += step * (UNAI_ROW_BYTES / 2),
@@ -359,24 +391,42 @@ static inline __attribute__((always_inline)) int ld_rows(const struct unai_poly_
 		if (xb > xmax)
 			xb = xmax;
 		if (xb > xa) {
-			span_uv(0, base + xa, xb - xa, tba, u, v << 1, du, dv * 2, umask, vmask, y);
+			span_uv(mode, base + xa, xb - xa, tba, u, v << 1, du, dv * 2, umask, vmask, y);
 			drew = il;
 		}
 	}
 	return drew ? 2 : 1;
-#endif
 }
 
 int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_poly_inn *inn,
 	const int16_t (*dither)[4])
 {
-	return ld_rows(r, 0, inn, dither, 0);
+	return ld_rows(r, 0, inn, dither, 0, 0);
 }
 
 int unai_poly_4bpp_ld_rows_il(const struct unai_poly_rows_il *r, const struct unai_poly_inn *inn,
 	const int16_t (*dither)[4])
 {
-	return ld_rows(&r->r, r->phase, inn, dither, 1);
+	return ld_rows(&r->r, r->phase, inn, dither, 1, 0);
+}
+
+/* The blended rows with the mode fixed */
+static __attribute__((noinline)) UNAI_MORE_HOT_C int lb_rows1(const struct unai_poly_rows *r,
+	const struct unai_poly_inn *inn, const int16_t (*dither)[4])
+{
+	return ld_rows(r, 0, inn, dither, 0, 1);
+}
+
+static __attribute__((noinline)) UNAI_MORE_HOT_C int lb_rows3(const struct unai_poly_rows *r,
+	const struct unai_poly_inn *inn, const int16_t (*dither)[4])
+{
+	return ld_rows(r, 0, inn, dither, 0, 3);
+}
+
+int unai_poly_4bpp_lb_rows(const struct unai_poly_rows *r, const struct unai_poly_inn *inn,
+	const int16_t (*dither)[4], int mode)
+{
+	return mode == 1 ? lb_rows1(r, inn, dither) : lb_rows3(r, inn, dither);
 }
 
 #ifdef PCSX_UNAI_ROWS_ASM
@@ -391,7 +441,7 @@ int unai_poly_ft_rv_il(struct unai_poly_ft_cmd *c);
 
 /* From unai_poly_ft_rv() before the first half with rows, as
    unai_poly_4bpp_ld_rows() checks the table there */
-void unai_poly_ft_lit(const struct unai_poly_ft_cmd *c)
+UNAI_HOT_C void unai_poly_ft_lit(const struct unai_poly_ft_cmd *c)
 {
 	if (c->kind != UNAI_FT_LIT) {
 		/* the core draws raw texels without the light table */
@@ -435,7 +485,7 @@ static inline __attribute__((always_inline)) int poly_ft(struct unai_poly_ft_cmd
 	return r && c->drew ? 2 : r;
 }
 
-int unai_poly_ft(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
+UNAI_HOT_C int unai_poly_ft(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
 	const int16_t (*dither)[4])
 {
 	return poly_ft(c, inn, dither, 0);
@@ -449,7 +499,7 @@ int unai_poly_ft_il(struct unai_poly_ft_cmd *c, struct unai_poly_inn *inn,
 #endif
 
 
-void unai_poly_fill(uint16_t *dst, uint32_t count, uint32_t color)
+UNAI_HOT_C void unai_poly_fill(uint16_t *dst, uint32_t count, uint32_t color)
 {
 	uint32_t pair = color | color << 16;
 
@@ -1097,6 +1147,61 @@ static int check_once(unsigned spans)
 }
 #endif
 
+#if defined(PCSX_UNAI_ROWS_ASM) && defined(PCSX_UNAI_PIE)
+int32_t unai_poly_fill_half_call(struct lit_table *t, int start);
+
+/* The PIE fill of the rows assembly against lit_color(): both halves,
+   lights at the range ends and mixed, CLUT colors 0, 0xffff, 0x8000,
+   0x7fff and pseudo-random ones. Returns 1 when every entry matches. */
+static int fill_check(void)
+{
+	static EXT_RAM_BSS_ATTR struct lit_table t;
+	static const uint32_t bgrs[] = {0, 0x808080, 0xffffff, 0x01ff7f, 0x7f2a05, 0xfe0180};
+	static const int rows[4] = {0, 16, 64, 80};
+	uint32_t seed = 1, cycles = 0;
+	unsigned fills = 0;
+
+	for (unsigned k = 0; k < sizeof(bgrs) / sizeof(bgrs[0]); k++) {
+		for (int start = 0; start <= 32; start += 32) {
+			memset(&t, 0, sizeof(t));
+			for (int c = 0; c < 16; c++) {
+				seed = seed * 1103515245u + 12345u;
+				t.clut[c] = c == 0 ? 0 : c == 1 ? 0xffff : c == 2 ? 0x8000 : c == 3 ? 0x7fff
+					: (uint16_t)(seed >> 16);
+			}
+			t.bgr = bgrs[k];
+			uint32_t t0 = NOW();
+			unai_poly_fill_half_call(&t, start);
+			cycles += NOW() - t0;
+			fills++;
+			if (t.nfilled != 1 || t.filled[0] != 64 + start) {
+				LOGE("PIE fill check failed: light %06x half %d: filled list", (unsigned)t.bgr, start);
+				return 0;
+			}
+			for (int c = 0; c < 16; c++) {
+				uint32_t s = t.clut[c];
+				int32_t r = (s & 0x001f) * (t.bgr & 0xff), g = (s & 0x03e0) * ((t.bgr >> 8) & 0xff),
+					b = (s & 0x7c00) * ((t.bgr >> 16) & 0xff);
+
+				for (int i = 0; i < 4; i++) {
+					int32_t want = s ? lit_color(s, r, g, b, start - 64 + rows[i]) : (int32_t)LIT_SKIP;
+					int32_t got = t.e[start + rows[i] + c], other = t.e[(32 - start) + rows[i] + c];
+
+					if (got != want || other) {
+						LOGE("PIE fill check failed: light %06x half %d color %d row %d: %08x, "
+							"expected %08x", (unsigned)t.bgr, start, c, i, (unsigned)got,
+							(unsigned)want);
+						return 0;
+					}
+				}
+			}
+		}
+	}
+	LOGI("PIE fill check: %u fills, %u cycles each", fills, cycles / fills);
+	return 1;
+}
+#endif
+
 int unai_poly_check(void)
 {
 #ifdef PCSX_UNAI_PIE
@@ -1109,6 +1214,11 @@ int unai_poly_check(void)
 	int passed = check_once(64);
 #endif
 	pie_ok = passed > 0 && !pie_off;
+#ifdef PCSX_UNAI_ROWS_ASM
+	/* the rows assembly fills its light tables with PIE when this passes;
+	   else with the scalar fill */
+	unai_poly_fill_pie = pie_ok && fill_check();
+#endif
 	return pie_ok;
 #else
 	return 0;

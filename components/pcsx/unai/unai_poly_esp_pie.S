@@ -1,6 +1,13 @@
 /* Copyright (C) 2026 Midworld Kim
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
+/* first in iram0_text, ahead of code whose size changes often */
+#ifdef UNAI_ROWS_IL
+#define UNAI_HOT_TEXT .text
+#else
+#define UNAI_HOT_TEXT .section .iram1.unai_poly_esp_pie, "ax", @progbits
+#endif
+
 
 /* 4 bpp spans with dithered Gouraud lighting with ESP PIE (RISC-V XespV),
    eight pixels per pass in 16-bit lanes. See unai_poly.c for the layout of
@@ -144,7 +151,7 @@
 	esp.orq	q1, q1, q2
 .endm
 
-	.text
+	UNAI_HOT_TEXT
 	.balign 4
 	.global unai_poly_4bpp_gd_esp_pie
 	.type unai_poly_4bpp_gd_esp_pie, @function

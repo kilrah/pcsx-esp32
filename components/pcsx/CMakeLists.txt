@@ -42,7 +42,6 @@ set(pcsx_core_sources
     "core/frontend/cspace.c"
     "cspace/cspace_rgb565.c"
     "unai/unai_sprite.c"
-    "unai/unai_poly.c"
     "unai/unai_fill.c"
     "core/frontend/libretro.c"
     "core/frontend/main.c"
@@ -177,6 +176,7 @@ if(CONFIG_IDF_TARGET_ESP32P4)
         target_sources(${COMPONENT_LIB} PRIVATE "cspace/cspace_rgb565_esp_pie.S"
             "mdec/mdec_rgb24.c" "mdec/mdec_rgb24_esp_pie.S" "unai/unai_poly_esp_pie.S")
         set_source_files_properties("unai/unai_poly.c" "unai/unai_poly_gt.S" "unai/unai_poly_gt_il.S"
+            "unai/unai_poly_rows.S" "unai/unai_poly_rows_il.S"
             PROPERTIES COMPILE_DEFINITIONS "PCSX_UNAI_PIE")
         set_source_files_properties("cspace/cspace_rgb565.c"
             PROPERTIES COMPILE_DEFINITIONS "PCSX_CSPACE_ESP_PIE")
@@ -195,9 +195,17 @@ if(CONFIG_IDF_TARGET_ESP32P4)
     # Setup and rows of flat-lit 4 bpp triangles (Zba, Zbb); _il: bob and weave forms
     target_sources(${COMPONENT_LIB} PRIVATE "unai/unai_poly_rows.S" "unai/unai_poly_gt.S"
         "unai/unai_poly_rows_il.S" "unai/unai_poly_gt_il.S")
+    # Loads the asm GPU objects before unai_poly.c: link order in iram0_text
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-u unai_poly_ft_rv" "-u unai_poly_gt_rv")
+    if(NOT "$ENV{PCSX_BOARD}" STREQUAL "espemu")
+        target_link_libraries(${COMPONENT_LIB} INTERFACE "-u unai_poly_4bpp_gd_esp_pie")
+    endif()
     set_property(SOURCE "unai/unai_poly.c" "core/plugins/gpu_unai/gpulib_if.cpp" APPEND PROPERTY
         COMPILE_DEFINITIONS "PCSX_UNAI_ROWS_ASM")
 endif()
+
+# After the asm GPU code: its hot functions follow that code in iram0_text.
+target_sources(${COMPONENT_LIB} PRIVATE "unai/unai_poly.c")
 
 # MDEC output decoding runs where CONFIG_PCSX_MDEC_RUN says.
 target_sources(${COMPONENT_LIB} PRIVATE "mdec/mdec_run.c")

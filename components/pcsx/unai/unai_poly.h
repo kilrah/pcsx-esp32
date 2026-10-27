@@ -77,6 +77,10 @@ int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_pol
 int unai_poly_4bpp_ld_rows_il(const struct unai_poly_rows_il *r, const struct unai_poly_inn *inn,
 	const int16_t (*dither)[4]);
 
+/* unai_poly_4bpp_ld_rows() for blending mode 1 or 3 */
+int unai_poly_4bpp_lb_rows(const struct unai_poly_rows *r, const struct unai_poly_inn *inn,
+	const int16_t (*dither)[4], int mode);
+
 /* A 4 bpp polygon command for unai_poly_ft(): the command words, 1 for
    4 vertices, VRAM, the CLUT row, the drawing area (inclusive left/top,
    exclusive right/bottom as the core), the drawing offset, interlace

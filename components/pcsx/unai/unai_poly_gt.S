@@ -36,6 +36,17 @@
 #define G_UMASK		64
 #define G_VMASK		68
 #define G_TEXEND	72
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+/* first in iram0_text, ahead of code whose size changes often; in
+   flash without PCSX_IRAM_MORE_HOT, as pcsx_memory.lf maps it */
+#if defined(UNAI_ROWS_IL) || !defined(CONFIG_PCSX_IRAM_MORE_HOT)
+#define UNAI_HOT_TEXT .text
+#else
+#define UNAI_HOT_TEXT .section .iram1.unai_poly_gt, "ax", @progbits
+#endif
+
 #ifdef UNAI_ROWS_IL
 #define unai_poly_gt_rv		unai_poly_gt_rv_il
 #define G_PHASE		76
@@ -373,7 +384,7 @@
 9:
 .endm
 
-	.text
+	UNAI_HOT_TEXT
 	.balign 4
 	.global unai_poly_gt_rv
 	.type unai_poly_gt_rv, @function
