@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* boards/p4_nano/p4_nano_sdread.c on a card in memory: reads must return
+/* components/p4_shared/p4_sdread.c on a card in memory: reads must return
    the card's data after any mix of reads and writes, failed card reads and
    reads at the card's end; read streams must use whole-block card reads.
    The read-ahead task runs never, after each call or at random points
@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "p4_nano_sdread.c"
+#include "p4_sdread.c"
 
 #define CARD_SECTORS 4099
 
@@ -239,21 +239,21 @@ int main(int argc, char **argv)
     for (int n = 1; n <= 2; n++)
     {
         fail_mutex = n;
-        assert(p4_nano_sdread_init(&test_card) == ESP_ERR_NO_MEM);
+        assert(p4_sdread_init(&test_card) == ESP_ERR_NO_MEM);
         assert(!disk_impl && !allocs && !mutexes && !card_lock && !state_lock && !fail_mutex);
     }
     for (unsigned n = 1; n <= BLOCKS; n++)
     {
         fail_alloc = n;
-        assert(p4_nano_sdread_init(&test_card) == ESP_ERR_NO_MEM);
+        assert(p4_sdread_init(&test_card) == ESP_ERR_NO_MEM);
         assert(!disk_impl && !allocs && !mutexes && !card_lock && !fail_alloc);
     }
     sdmmc_card_t other = test_card;
-    assert(p4_nano_sdread_init(&other) == ESP_ERR_NOT_SUPPORTED && !disk_impl && !mutexes);
-    assert(p4_nano_sdread_init(&test_card) == ESP_OK && disk_impl);
+    assert(p4_sdread_init(&other) == ESP_ERR_NOT_SUPPORTED && !disk_impl && !mutexes);
+    assert(p4_sdread_init(&test_card) == ESP_OK && disk_impl);
     assert(allocs == BLOCKS && mutexes == 2 && (no_task || ahead_task));
     disk_impl = NULL;
-    assert(p4_nano_sdread_init(&test_card) == ESP_ERR_INVALID_STATE && !disk_impl);
+    assert(p4_sdread_init(&test_card) == ESP_ERR_INVALID_STATE && !disk_impl);
     disk_impl = registered;
     assert(disk_impl->init(0) == 0 && disk_impl->status(0) == 0);
     DWORD sectors;

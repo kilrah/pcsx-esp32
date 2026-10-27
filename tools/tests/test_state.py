@@ -132,7 +132,7 @@ class StateTest(unittest.TestCase):
             for name, text in HEADERS.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text("#pragma once\n" + text)
-            source = (REPO / "boards/p4_nano/p4_nano_board.c").read_text()
+            source = (REPO / "components/p4_shared/p4_board.c").read_text()
             start = source.index("static esp_err_t game_file_path(")
             end = source.index("\n}\n", source.index("esp_err_t pcsx_board_card_path(")) + 3
             defines = "\n".join(line for line in source.splitlines()

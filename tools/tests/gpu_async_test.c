@@ -124,7 +124,7 @@ static int create_thread(pthread_t *id, const pthread_attr_t *attr,
         void *(*func)(void *), void *arg)
 {
     assert(config.pin_to_core == 1 && config.prio == 4);
-    assert(config.stack_size == 16384);
+    assert(config.stack_size == 6 * 1024);
     assert(config.stack_alloc_caps == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (fail_create)
         return EAGAIN;

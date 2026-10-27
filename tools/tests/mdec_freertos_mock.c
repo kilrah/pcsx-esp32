@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 
 /* Creation calls that fail: semaphores by number (1 = first), the task. */
 int mock_semaphore_fails;
@@ -103,6 +104,14 @@ BaseType_t xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t
     mock_worker_started = true;
     *handle = (TaskHandle_t)&mock_worker;
     return pdPASS;
+}
+
+/* The worker stack is in PSRAM. */
+BaseType_t xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_t stack,
+        void *arg, UBaseType_t prio, TaskHandle_t *handle, BaseType_t core, UBaseType_t caps)
+{
+    assert(caps == MALLOC_CAP_SPIRAM);
+    return xTaskCreatePinnedToCore(fn, name, stack, arg, prio, handle, core);
 }
 
 TaskHandle_t xTaskGetCurrentTaskHandle(void)

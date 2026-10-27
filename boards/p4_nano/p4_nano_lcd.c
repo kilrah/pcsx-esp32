@@ -3,10 +3,10 @@
  */
 
 #include "p4_crc.h"
-#include "p4_nano_cache.h"
-#include "p4_nano_frames.h"
-#include "p4_nano_lcd.h"
-#include "p4_nano_ppa.h"
+#include "p4_cache.h"
+#include "p4_frames.h"
+#include "p4_board.h"
+#include "p4_ppa.h"
 #include "p4_osd.h"
 #include "p4_screen.h"
 #include "p4_ui.h"
@@ -35,6 +35,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "sdkconfig.h"
 
 #define LCD_HOST SPI2_HOST
@@ -135,19 +136,19 @@ static int last_sent = -1;
 static volatile uint32_t sent_frames;
 /* Converted frames; the first is also the frame buffer of the frontend task. */
 #if CONFIG_PCSX_GPU_THREAD_VOUT
-#define SOURCES P4_NANO_FRAMES
+#define SOURCES P4_FRAMES
 #else
 #define SOURCES 1
 #endif
-static uint16_t *sources[P4_NANO_FRAMES];
-static struct p4_nano_frames frames;
+static uint16_t *sources[P4_FRAMES];
+static struct p4_frames frames;
 struct source_info
 {
     unsigned width, height;
     size_t pitch;
     uint32_t frame;
 };
-static struct source_info source_info[P4_NANO_FRAMES];
+static struct source_info source_info[P4_FRAMES];
 /* Request frame of the frame in each LCD buffer. */
 static uint32_t lcd_frame[LCD_BUFFERS];
 /* Given when a source buffer becomes free. */
@@ -209,7 +210,7 @@ static bool scale_done(ppa_client_handle_t client, ppa_event_data_t *event, void
     state[job.target] = BUFFER_READY;
     lcd_frame[job.target] = job.frame;
     if (source >= 0)
-        p4_nano_frames_release(&frames, source);
+        p4_frames_release(&frames, source);
     portEXIT_CRITICAL_ISR(&lock);
     xSemaphoreGiveFromISR(scale_idle, &woken);
     vTaskNotifyGiveFromISR(task, &woken);
@@ -276,7 +277,7 @@ static esp_err_t send_bars(const uint16_t *pixels)
 static bool blend_done(ppa_client_handle_t client, ppa_event_data_t *event, void *context)
 {
     BaseType_t woken = pdFALSE;
-    bool next = p4_nano_ppa_blend_give_from_isr();
+    bool next = p4_ppa_blend_give_from_isr();
 
     xSemaphoreGiveFromISR(blended, &woken);
     return next || woken == pdTRUE;
@@ -362,7 +363,7 @@ static int start_blends(int index)
             .bg_ck_rgb_high_thres = { .r = 255, .g = 255, .b = 255 },
             .mode = PPA_TRANS_MODE_NON_BLOCKING,
         };
-        if (!p4_nano_ppa_blend_take(blend_ready, pdMS_TO_TICKS(1000)))
+        if (!p4_ppa_blend_take(blend_ready, pdMS_TO_TICKS(1000)))
         {
             ESP_LOGE(TAG, "Status blend failed: engine busy");
             break;
@@ -370,7 +371,7 @@ static int start_blends(int index)
         esp_err_t result = ppa_do_blend(blend, &config);
         if (result != ESP_OK)
         {
-            p4_nano_ppa_blend_give();
+            p4_ppa_blend_give();
             ESP_LOGE(TAG, "Status blend failed: %s", esp_err_to_name(result));
             break;
         }
@@ -484,7 +485,7 @@ static void lcd_task(void *arg)
             /* The PPA wrote this picture (with blended bars); the CPU draws
                the plain bars. */
             if (taken == ESP_OK)
-                taken = p4_nano_cache_settle(buffers[from], LCD_BYTES);
+                taken = p4_cache_settle(buffers[from], LCD_BYTES);
             if (taken == ESP_OK)
             {
                 memcpy(capture->pixels, buffers[from], LCD_BYTES);
@@ -542,7 +543,7 @@ static void fit(unsigned size, unsigned panel_size, bool stretch,
     *scale = factor;
 }
 
-void p4_nano_lcd_panel(struct pcsx_panel *panel)
+void p4_lcd_panel(struct pcsx_panel *panel)
 {
     *panel = (struct pcsx_panel){
         .width = LCD_WIDTH,
@@ -605,7 +606,7 @@ static bool too_large(unsigned width, unsigned height)
     return true;
 }
 
-bool p4_nano_lcd_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch)
+bool p4_lcd_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch)
 {
     if (!task || !width || !height || too_large(width, height))
         return false;
@@ -634,7 +635,7 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
        borders; 240 lines take a whole number of panel rows. */
     struct pcsx_panel panel;
     unsigned area_x = 0, area_y = 0, area_w = LCD_WIDTH, area_h = LCD_HEIGHT;
-    p4_nano_lcd_panel(&panel);
+    p4_lcd_panel(&panel);
     if (!menu_picture)
         pcsx_panel_game_area(&panel, &area_x, &area_y, &area_w, &area_h);
     unsigned rows = area_h / 240 ? area_h / 240 : 1;
@@ -731,7 +732,7 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
     return result;
 }
 
-esp_err_t p4_nano_lcd_present(const void *pixels, unsigned width, unsigned height,
+esp_err_t p4_lcd_present(const void *pixels, unsigned width, unsigned height,
         size_t pitch)
 {
     if (!task || !width || !height || pitch % 2 || pitch / 2 < width)
@@ -755,12 +756,12 @@ esp_err_t p4_nano_lcd_present(const void *pixels, unsigned width, unsigned heigh
     return ESP_OK;
 }
 
-void *p4_nano_lcd_task(void)
+void *p4_lcd_task(void)
 {
     return task;
 }
 
-int p4_nano_lcd_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch)
+int p4_lcd_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch)
 {
     if (!output_task || !width || !height || too_large(width, height))
         return -1;
@@ -768,7 +769,7 @@ int p4_nano_lcd_frame_acquire(unsigned width, unsigned height, void **pixels, si
     {
         bool dropped;
         portENTER_CRITICAL(&lock);
-        int index = p4_nano_frames_acquire(&frames, OUTPUT_DROPS, &dropped);
+        int index = p4_frames_acquire(&frames, OUTPUT_DROPS, &dropped);
         portEXIT_CRITICAL(&lock);
         if (index >= 0)
         {
@@ -794,7 +795,7 @@ static bool start_ready(void)
     {
         struct source_info info = {0};
         portENTER_CRITICAL(&lock);
-        int index = p4_nano_frames_take(&frames);
+        int index = p4_frames_take(&frames);
         if (index >= 0)
             info = source_info[index];
         portEXIT_CRITICAL(&lock);
@@ -807,9 +808,9 @@ static bool start_ready(void)
         {
             portENTER_CRITICAL(&lock);
             if (result == ESP_ERR_NOT_FOUND)
-                p4_nano_frames_untake(&frames, index);
+                p4_frames_untake(&frames, index);
             else
-                p4_nano_frames_release(&frames, index);
+                p4_frames_release(&frames, index);
             portEXIT_CRITICAL(&lock);
             if (result != ESP_ERR_NOT_FOUND)
                 xSemaphoreGive(frame_freed);
@@ -833,12 +834,12 @@ static void output_main(void *arg)
 #endif
 
 /* A 240-line panel shows each field on the same rows. */
-void p4_nano_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
+void p4_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
         uint32_t frame, unsigned field)
 {
     portENTER_CRITICAL(&lock);
     source_info[index] = (struct source_info){width, height, pitch, frame};
-    p4_nano_frames_ready(&frames, index);
+    p4_frames_ready(&frames, index);
     portEXIT_CRITICAL(&lock);
 #if CONFIG_PCSX_GPU_THREAD_VOUT
     /* Avoid the CPU0 handoff when the scale can start now. */
@@ -895,7 +896,7 @@ static unsigned ui_scale(void)
 {
     struct pcsx_panel panel;
 
-    p4_nano_lcd_panel(&panel);
+    p4_lcd_panel(&panel);
     return pcsx_panel_ui_scale(&panel);
 }
 
@@ -939,7 +940,7 @@ void p4_lcd_menu_close(const uint16_t *saved)
     atomic_store(&menu_mode, false);
 }
 
-esp_err_t p4_nano_lcd_screenshot(bool deflate)
+esp_err_t p4_lcd_screenshot(bool deflate)
 {
     uint8_t *pixels;
     esp_err_t result = capture_screen(&pixels);
@@ -952,7 +953,7 @@ esp_err_t p4_nano_lcd_screenshot(bool deflate)
     return result;
 }
 
-esp_err_t p4_nano_lcd_screen_crc(void)
+esp_err_t p4_lcd_screen_crc(void)
 {
     uint8_t *pixels;
     esp_err_t result = capture_screen(&pixels);
@@ -969,7 +970,7 @@ esp_err_t p4_nano_lcd_screen_crc(void)
     return result;
 }
 
-esp_err_t p4_nano_lcd_init(void)
+esp_err_t p4_lcd_init(void)
 {
     const gpio_config_t backlight_config = {
         .pin_bit_mask = 1ULL << LCD_PIN_BL,
@@ -1028,14 +1029,10 @@ esp_err_t p4_nano_lcd_init(void)
             return ESP_ERR_NO_MEM;
     }
 #if CONFIG_PCSX_P4_OSD
+    /* PSRAM: internal DMA memory is scarce with the 512 KB L2 cache, and the
+       bars go out only when their text changes. */
     bars = heap_caps_aligned_calloc(LCD_ALIGN, 2, BAR_BYTES,
-            MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-    if (!bars)
-    {
-        ESP_LOGW(TAG, "Status bars in PSRAM: no internal DMA memory");
-        bars = heap_caps_aligned_calloc(LCD_ALIGN, 2, BAR_BYTES,
-                MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-    }
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
     if (!bars)
         return ESP_ERR_NO_MEM;
 #endif
@@ -1120,14 +1117,14 @@ esp_err_t p4_nano_lcd_init(void)
     }
 
     p4_osd_init(LCD_WIDTH, ui_scale());
-    if (xTaskCreatePinnedToCore(lcd_task, "pcsx_lcd", 3072, NULL,
-            tskIDLE_PRIORITY + 5, &task, LCD_TASK_CORE) != pdPASS)
+    if (xTaskCreatePinnedToCoreWithCaps(lcd_task, "pcsx_lcd", 3072, NULL,
+            tskIDLE_PRIORITY + 5, &task, LCD_TASK_CORE, MALLOC_CAP_SPIRAM) != pdPASS)
         return ESP_ERR_NO_MEM;
 #if CONFIG_PCSX_GPU_THREAD_VOUT
     /* Converted frames come from CPU1, which also renders. Their scales start
        on CPU1 when the PPA is idle, else in this task on CPU0. */
-    if (xTaskCreatePinnedToCore(output_main, "pcsx_output", 3072, NULL,
-            tskIDLE_PRIORITY + 5, &output_task, OUTPUT_TASK_CORE) != pdPASS)
+    if (xTaskCreatePinnedToCoreWithCaps(output_main, "pcsx_output", 3072, NULL,
+            tskIDLE_PRIORITY + 5, &output_task, OUTPUT_TASK_CORE, MALLOC_CAP_SPIRAM) != pdPASS)
         return ESP_ERR_NO_MEM;
 #endif
 

@@ -1,0 +1,17 @@
+# Copyright (C) 2026 Midworld Kim
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# CPU1 ends its wait for the scheduler here, in a loop with no delay. Keep
+# that loop out of PSRAM text.
+[mapping:p4_boot]
+archive: libfreertos.a
+entries:
+    app_startup:esp_startup_start_app_other_cores (noflash_text)
+
+# Console line and text buffers in PSRAM. Its task stack stays internal: the
+# task may write settings to flash.
+[mapping:p4_console_bss]
+archive: libp4_shared.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        p4_console (pcsx_extram_bss)

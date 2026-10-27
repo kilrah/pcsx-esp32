@@ -42,7 +42,7 @@ class BootTest(unittest.TestCase):
             build = subprocess.run([
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-g", "-I" + str(root),
-                "-I" + str(REPO / "boards/p4_nano"),
+                "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
                 str(REPO / "tools/tests/boot_wait_test.c"), "-o", str(binary),
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)

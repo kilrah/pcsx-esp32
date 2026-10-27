@@ -64,8 +64,8 @@ class CacheTest(unittest.TestCase):
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-parameter", "-fsanitize=address,undefined", "-g",
                     f"-DAREA={area}", f"-DMISS={miss}", f"-DVRAM={vram}", "-I" + str(root),
-                    "-I" + str(REPO / "boards/p4_nano"),
-                    "-I" + str(REPO / "boards/p4_nano/include"),
+                    "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
+                    "-I" + str(REPO / "components/p4_shared/include"),
                     "-I" + str(REPO / "components/pcsx_platform/include"),
                     str(REPO / "tools/tests/cache_test.c"), "-o", str(binary),
                 ], capture_output=True, text=True)
@@ -76,7 +76,7 @@ class CacheTest(unittest.TestCase):
 
     def test_vram_changes_with_other_tasks(self):
         # A mutex for the lock and atomic registers: a report is a race in
-        # p4_nano_cache.c.
+        # p4_cache.c.
         headers = dict(HEADERS)
         headers["sdkconfig.h"] = ("#define CONFIG_PCSX_P4_DCACHE_AUTOLOAD_RAM 1\n"
             "#define CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU 1\n")
@@ -101,8 +101,8 @@ class CacheTest(unittest.TestCase):
                 build = subprocess.run([
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-parameter", "-fsanitize=thread", "-g", "-O1",
-                    f"-DMODE={mode}", "-I" + str(root), "-I" + str(REPO / "boards/p4_nano"),
-                    "-I" + str(REPO / "boards/p4_nano/include"),
+                    f"-DMODE={mode}", "-I" + str(root), "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
+                    "-I" + str(REPO / "components/p4_shared/include"),
                     "-I" + str(REPO / "components/pcsx_platform/include"),
                     str(REPO / "tools/tests/cache_race_test.c"), "-o", str(binary),
                 ], capture_output=True, text=True)

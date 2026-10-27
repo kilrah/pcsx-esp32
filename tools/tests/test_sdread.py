@@ -61,30 +61,30 @@ class SdReadTest(unittest.TestCase):
     def test_card_ready_after_the_cache(self):
         # The cache replaces the disk functions without a lock; console
         # commands use the card only once it is marked ready (console_test).
-        board = (REPO / "boards/p4_nano/p4_nano_board.c").read_text()
+        board = (REPO / "components/p4_shared/p4_board.c").read_text()
 
         def body(signature):
             text = board[board.index(signature):]
             return text[:text.index("\n}\n")]
 
-        self.assertIn("p4_nano_sdread_init(card)", body("static esp_err_t sd_mount(void)"))
+        self.assertIn("p4_sdread_init(card)", body("static esp_err_t sd_mount(void)"))
         start = body("static esp_err_t sd_start(void)")
         self.assertGreater(start.index("atomic_store_explicit(&sd_ready, true, memory_order_release);"),
-                           start.index("p4_nano_sd_mount(&ops);"))
+                           start.index("p4_sd_mount(&ops);"))
         self.assertEqual(board.count("&sd_ready, true"), 1)
         # The speaker starts once, after the boot mount and before the
         # console, so a later "sd retry" never runs its setup beside console
         # commands; settings_test checks that settings need a mounted card.
         init = body("esp_err_t pcsx_board_init(void)")
-        self.assertEqual(board.count("p4_nano_audio_init();"), 1)
-        self.assertLess(init.index("sd_start();"), init.index("p4_nano_audio_init();"))
-        self.assertLess(init.index("p4_nano_audio_init();"), init.index("p4_nano_console_start();"))
-        self.assertEqual(board.count("p4_nano_console_start();"), 1)
+        self.assertEqual(board.count("p4_audio_init();"), 1)
+        self.assertLess(init.index("sd_start();"), init.index("p4_audio_init();"))
+        self.assertLess(init.index("p4_audio_init();"), init.index("p4_console_start();"))
+        self.assertEqual(board.count("p4_console_start();"), 1)
         self.assertIn("wait_for_card();", body("esp_err_t pcsx_board_connect("))
         # "sd retry" mounts again only when nothing stayed registered
         # (sdmount_test has the error set); otherwise it asks for a restart.
-        command = body("void p4_nano_sd_command(const char *args)")
-        self.assertLess(command.index("!p4_nano_sd_can_remount(error)"),
+        command = body("void p4_sd_command(const char *args)")
+        self.assertLess(command.index("!p4_sd_can_remount(error)"),
                         command.index("xSemaphoreGive(sd_retry);"))
         wait = body("static void wait_for_card(void)")
         self.assertIn('remount ? "Console: sd retry" : "Restart the board"', wait)
@@ -103,9 +103,9 @@ class SdReadTest(unittest.TestCase):
             build = subprocess.run([
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-                "-I" + str(root), "-I" + str(REPO / "boards/p4_nano/include"),
+                "-I" + str(root), "-I" + str(REPO / "components/p4_shared/include"),
                 str(REPO / "tools/tests/sdmount_test.c"),
-                str(REPO / "boards/p4_nano/p4_nano_sdmount.c"), "-o", str(binary),
+                str(REPO / "components/p4_shared/p4_sdmount.c"), "-o", str(binary),
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
@@ -115,7 +115,7 @@ class SdReadTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_waiting_screen(self):
         # The board's own functions, cut out by name, in sdwait_test.c
-        board = (REPO / "boards/p4_nano/p4_nano_board.c").read_text()
+        board = (REPO / "components/p4_shared/p4_board.c").read_text()
 
         def function(signature):
             text = board[board.index(signature):]
@@ -127,15 +127,15 @@ class SdReadTest(unittest.TestCase):
                 (root / name).parent.mkdir(exist_ok=True)
                 (root / name).write_text("#pragma once\n" + text)
             (root / "sdwait_board.c").write_text("\n".join(function(signature) for signature in (
-                "bool p4_sd_ready(void)", "void p4_nano_sd_command(const char *args)",
+                "bool p4_sd_ready(void)", "void p4_sd_command(const char *args)",
                 "static void wait_for_card(void)")))
             binary = root / "sdwait_test"
             build = subprocess.run([
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-                "-I" + str(root), "-I" + str(REPO / "boards/p4_nano/include"),
+                "-I" + str(root), "-I" + str(REPO / "components/p4_shared/include"),
                 str(REPO / "tools/tests/sdwait_test.c"),
-                str(REPO / "boards/p4_nano/p4_nano_sdmount.c"), "-o", str(binary),
+                str(REPO / "components/p4_shared/p4_sdmount.c"), "-o", str(binary),
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
@@ -148,7 +148,7 @@ class SdReadTest(unittest.TestCase):
         defaults = (REPO / "sdkconfig.p4_nano.defaults").read_text().splitlines()
         self.assertIn("CONFIG_FATFS_USE_FASTSEEK=y", defaults)
         self.assertIn("CONFIG_FATFS_FAST_SEEK_BUFFER_SIZE=256", defaults)
-        file = (REPO / "boards/p4_nano/p4_nano_file.c").read_text()
+        file = (REPO / "components/p4_shared/p4_file.c").read_text()
         self.assertIn('fopen(path, "rb")', file)
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
@@ -156,7 +156,7 @@ class SdReadTest(unittest.TestCase):
         # Each gpio_config() of an output reserves the pin again, and IDF
         # warns of a conflict; the gate is configured on its first use only.
         board = (REPO / "boards/p4_nano/p4_nano_board.c").read_text()
-        text = board[board.index("static void sd_power(bool on)"):]
+        text = board[board.index("void p4_board_sd_power(bool on)"):]
         power = text[:text.index("\n}\n") + 3]
         harness = """#include <stdbool.h>
 #include <stdint.h>
@@ -190,10 +190,10 @@ int main(int argc, char **argv)
     (void)argv;
     for (int i = 0; i < 3; i++)
     {
-        sd_power(false);
+        p4_board_sd_power(false);
         if (level != 1)
             return 1;
-        sd_power(true);
+        p4_board_sd_power(true);
         if (level != 0)
             return 2;
     }
@@ -234,8 +234,8 @@ int main(int argc, char **argv)
             build = subprocess.run([
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-                "-I" + str(root), "-I" + str(REPO / "boards/p4_nano"),
-                "-I" + str(REPO / "boards/p4_nano/include"),
+                "-I" + str(root), "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
+                "-I" + str(REPO / "components/p4_shared/include"),
                 str(REPO / "tools/tests/sdread_test.c"), "-o", str(binary),
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
@@ -258,8 +258,8 @@ int main(int argc, char **argv)
                 build = subprocess.run([
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                     "-pthread", "-fsanitize=" + sanitizer, "-fno-sanitize-recover=all",
-                    "-I" + str(root), "-I" + str(REPO / "boards/p4_nano"),
-                    "-I" + str(REPO / "boards/p4_nano/include"),
+                    "-I" + str(root), "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
+                    "-I" + str(REPO / "components/p4_shared/include"),
                     str(REPO / "tools/tests/sdread_thread_test.c"), "-o", str(binary),
                 ], capture_output=True, text=True)
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)

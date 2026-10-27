@@ -39,6 +39,11 @@ static inline uint16_t p4_ui_blend(uint16_t a, uint16_t b)
     return ((a & 0xf7de) >> 1) + ((b & 0xf7de) >> 1);
 }
 
+/* With CONFIG_PCSX_P4_VIRTUAL_PAD: an ARGB8888 layer at the UI size drawn
+   with pixels. Fill, frame, panel and text on pixels also write it, opaque;
+   tint writes alpha 128 over empty pixels. NULL ends it. */
+void p4_ui_set_layer(const uint16_t *pixels, uint32_t *layer);
+
 void p4_ui_fill(uint16_t *pixels, int x, int y, int w, int h, uint16_t color);
 /* Blends a rectangle half way to the color. */
 void p4_ui_tint(uint16_t *pixels, int x, int y, int w, int h, uint16_t color);

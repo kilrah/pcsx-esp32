@@ -93,7 +93,7 @@ HEADERS = {
         "ppa_client_config_t;\n"
         "typedef enum { PPA_TRANS_MODE_BLOCKING, PPA_TRANS_MODE_NON_BLOCKING } "
         "ppa_trans_mode_t;\n"
-        "#define PPA_SRM_COLOR_MODE_RGB565 0\n#define PPA_BLEND_COLOR_MODE_RGB565 0\n"
+        "#define PPA_SRM_COLOR_MODE_RGB565 0\n#define PPA_SRM_COLOR_MODE_ARGB8888 1\n#define PPA_BLEND_COLOR_MODE_RGB565 0\n"
         "#define PPA_SRM_ROTATION_ANGLE_0 0\n#define PPA_ALPHA_FIX_VALUE 1\n"
         "typedef struct { const void *buffer; uint32_t pic_w, pic_h, block_w, block_h, "
         "block_offset_x, block_offset_y; int srm_cm, blend_cm; } ppa_in_pic_blk_config_t;\n"
@@ -131,6 +131,7 @@ HEADERS = {
     "freertos/semphr.h": "typedef struct mock_sem *SemaphoreHandle_t;\n"
         "SemaphoreHandle_t xSemaphoreCreateBinary(void);\n"
         "SemaphoreHandle_t xSemaphoreCreateCounting(unsigned max, unsigned initial);\n"
+        "SemaphoreHandle_t xSemaphoreCreateMutex(void);\n"
         "BaseType_t xSemaphoreTake(SemaphoreHandle_t s, uint32_t wait);\n"
         "BaseType_t xSemaphoreGive(SemaphoreHandle_t s);\n"
         "BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *woken);\n"
@@ -143,6 +144,9 @@ HEADERS = {
         "static inline void vTaskNotifyGiveFromISR(TaskHandle_t t, BaseType_t *w) {}\n"
         "static inline BaseType_t xTaskCreatePinnedToCore(void (*f)(void *), const char *n, "
         "uint32_t s, void *a, unsigned p, TaskHandle_t *h, int c) { return pdPASS; }\n",
+    "freertos/idf_additions.h": "static inline BaseType_t xTaskCreatePinnedToCoreWithCaps("
+        "void (*f)(void *), const char *n, uint32_t s, void *a, unsigned p, TaskHandle_t *h, "
+        "int c, unsigned caps) { return pdPASS; }\n",
 }
 
 
@@ -200,7 +204,7 @@ int main(void)
         lcd = (REPO / "boards/p4_nano/p4_nano_lcd.c").read_text()
         self.assertIn("pcsx_frame_max(LCD_WIDTH, width, height);", lcd)
         # The default keeps the largest PS1 frame.
-        kconfig = (REPO / "boards/p4_nano/Kconfig").read_text()
+        kconfig = (REPO / "components/p4_shared/Kconfig").read_text()
         self.assertIn("    default PCSX_P4_SOURCE_BUFFER_PS1_MAX\n", kconfig)
         default = lcd[lcd.index("#else\n    *width = 640;"):]
         self.assertTrue(default.startswith("#else\n    *width = 640;\n    *height = 512;"))
@@ -225,13 +229,13 @@ int main(void)
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-parameter", "-Wno-unused-function",
                     "-fsanitize=address,undefined", "-g", *flags, "-I" + str(root),
-                    "-I" + str(REPO / "boards/p4_nano"),
-                    "-I" + str(REPO / "boards/p4_nano/include"),
+                    "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
+                    "-I" + str(REPO / "components/p4_shared/include"),
                     "-I" + str(REPO / "components/p4_shared/include"),
                     "-I" + str(REPO / "components/pcsx_platform/include"),
                     str(REPO / "tools/tests/lcd_ppa_test.c"),
-                    str(REPO / "boards/p4_nano/p4_nano_fill.c"),
-                    str(REPO / "boards/p4_nano/p4_nano_ppa.c"),
+                    str(REPO / "components/p4_shared/p4_fill.c"),
+                    str(REPO / "components/p4_shared/p4_ppa.c"),
                     str(REPO / "components/p4_shared/p4_screen.c"),
                     str(REPO / "components/p4_shared/p4_ui.c"),
                     str(REPO / "components/p4_shared/p4_font.c"), "-o", str(binary),

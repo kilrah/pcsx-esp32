@@ -41,8 +41,8 @@ class PpaTokenTest(unittest.TestCase):
                 build = subprocess.run([
                     shutil.which("cc"), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=" + sanitizer, "-g", "-pthread", "-I" + str(root),
-                    "-I" + str(REPO / "boards/p4_nano"),
-                    "-I" + str(REPO / "boards/p4_nano/include"),
+                    "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
+                    "-I" + str(REPO / "components/p4_shared/include"),
                     str(REPO / "tools/tests/ppa_token_test.c"), "-o", str(binary),
                 ], capture_output=True, text=True)
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)

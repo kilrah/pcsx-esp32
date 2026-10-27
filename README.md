@@ -7,6 +7,7 @@
     browser viewer.
   - P4 Nano: 320x240 SPI LCD, speaker, SD card.
   - WT9234-TINY: P4 Nano board code with USB Serial/JTAG.
+  - OSPTEK P4C5: 800x480 MIPI DSI LCD, touch panel, USB port.
 - Features on the P4 boards:
   - Optional RV32 dynamic recompiler.
   - Optional GPU thread on CPU1.
@@ -16,6 +17,7 @@
   - Full-screen menu with a game list and settings.
   - Status overlay: CPU use, FPS, speed and memory, with code cache use
     when the dynamic recompiler is on.
+  - Touch Virtual Pad (P4C5).
 
 ## Layout
 
@@ -28,7 +30,7 @@
 - `main/`: application and libretro frontend.
 - `components/pcsx_platform/`: board interface and profiling.
 - `components/p4_shared/`: code shared by the P4 boards.
-- `boards/`: `espemu`, `p4_nano`.
+- `boards/`: `espemu`, `p4_nano`, `osptek_p4c5`.
 - `tools/`: host tools, run scripts and tests (`tools/tests/`).
 - `docs/`: [P4 boards](docs/p4-boards.md),
   [RV32 dynamic recompiler](docs/rv32rec.md),
@@ -52,9 +54,11 @@ git submodule update --init -- \
 | ESP-EMU | `espemu` (default) | `idf.py -B build-espemu build merge-bin` |
 | P4 Nano | `p4_nano` | `idf.py -B build-p4 -D PCSX_BOARD=p4_nano build` |
 | WT9234-TINY | `p4_nano` with WT9234-TINY defaults | See [P4 boards](docs/p4-boards.md). |
+| OSPTEK P4C5 | `osptek_p4c5` | `idf.py -B build-p4c5 -D PCSX_BOARD=osptek_p4c5 build` |
 
 - Flash with `idf.py -B BUILD_DIR -D PCSX_BOARD=BOARD -p PORT flash`.
-- Board notes: [P4 boards](docs/p4-boards.md).
+- Board notes: [OSPTEK P4C5](boards/osptek_p4c5/README.md),
+  [P4 boards](docs/p4-boards.md).
 
 ### ESP-EMU
 
@@ -79,20 +83,21 @@ tools/run-espemu.sh
 - Set in menuconfig (`idf.py -B BUILD_DIR menuconfig`).
 - `-`: not in that build.
 
-| Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano | WT9234-TINY |
-| --- | --- | --- | --- | --- |
-| `FRAME_PACING` | Pace frames to the game's rate | off | on | on |
-| `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 |
-| `P4_MENU` | Full-screen menu | - | on | on |
-| `P4_OSD` | Status overlay | - | on | on |
-| `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty | empty |
-| `P4_AUDIO` | Speaker sound | - | on | on |
-| `P4_AUDIO_VOLUME_DB` | Volume at first boot (dB) | - | -18 | -18 |
-| `P4_AUDIO_STRETCH` | Sound when the game cannot keep up | - | wsola | wsola |
-| `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 | 4 |
-| `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 | 80 |
-| `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on | on |
-| `GPU_THREAD` | Render GPU commands on CPU1 | off | off | off |
+| Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano | WT9234-TINY | P4C5 |
+| --- | --- | --- | --- | --- | --- |
+| `FRAME_PACING` | Pace frames to the game's rate | off | on | on | on |
+| `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 | -1 |
+| `P4_MENU` | Full-screen menu | - | on | on | on |
+| `P4_OSD` | Status overlay | - | on | on | on |
+| `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty | empty | empty |
+| `P4_AUDIO` | Speaker sound | - | on | on | on |
+| `P4_AUDIO_VOLUME_DB` | Volume at first boot (dB) | - | -18 | -18 | -18 |
+| `P4_AUDIO_HIGH_PASS` | Speaker high-pass filter | - | off | off | 300 Hz |
+| `P4_AUDIO_STRETCH` | Sound when the game cannot keep up | - | wsola | wsola | wsola |
+| `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 | 4 | -1 |
+| `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 | 80 | - |
+| `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on | on | off |
+| `GPU_THREAD` | Render GPU commands on CPU1 | off | off | off | off |
 
 ## Use on the P4 boards
 
@@ -102,7 +107,7 @@ tools/run-espemu.sh
   - Save states: `/sdcard/states/ps1/Game Name/`.
   - Memory card 1: `/sdcard/saves/ps1/Game Name/Game Name.mcd`.
   - Settings: `/sdcard/settings.txt`.
-- Menu: Select and Start together, or
+- Menu: Select and Start together, Menu on the Virtual Pad, or
   `python3 tools/p4-input.py PORT cmd home`.
   - Main page: Resume, Slot, Save State, Load State, Reset Game, Game List,
     Settings.

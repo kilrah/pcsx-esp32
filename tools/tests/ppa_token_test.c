@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* p4_nano_ppa.c on pthreads: a waiter whose wait ends after it was chosen
+/* p4_ppa.c on pthreads: a waiter whose wait ends after it was chosen
    but before its signal keeps the token (task and ISR give); FIFO order,
    a full queue, timeouts at each queue position and ring wrap; four threads
    with short waits, one owner at a time. */
@@ -16,7 +16,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#include "p4_nano_ppa.h"
+#include "p4_ppa.h"
 
 struct sem
 {
@@ -114,7 +114,7 @@ BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *woken)
     return xSemaphoreGive(s);
 }
 
-#include "p4_nano_ppa.c"
+#include "p4_ppa.c"
 
 static void pause_ms(unsigned ms)
 {
@@ -167,7 +167,7 @@ static void *take_thread(void *arg)
 {
     struct request *r = arg;
 
-    r->result = p4_nano_ppa_blend_take(&r->ready, r->timeout);
+    r->result = p4_ppa_blend_take(&r->ready, r->timeout);
     atomic_store(&r->done, true);
     return NULL;
 }
@@ -175,9 +175,9 @@ static void *take_thread(void *arg)
 static void *give_thread(void *arg)
 {
     if (arg)
-        p4_nano_ppa_blend_give_from_isr();
+        p4_ppa_blend_give_from_isr();
     else
-        p4_nano_ppa_blend_give();
+        p4_ppa_blend_give();
     return NULL;
 }
 
@@ -193,7 +193,7 @@ static void handoff_timeout(bool isr)
     sem_init(&owner);
     sem_init(&extra);
     request_init(&r, 20);
-    assert(p4_nano_ppa_blend_take(&owner, 0));
+    assert(p4_ppa_blend_take(&owner, 0));
     pthread_mutex_lock(&gate_lock);
     gate_sem = &r.ready;
     give_entered = allow_give = endless_wait = false;
@@ -204,7 +204,7 @@ static void handoff_timeout(bool isr)
     wait_gate(&give_entered);
     wait_gate(&endless_wait);
     assert(!atomic_load(&r.done));
-    assert(!p4_nano_ppa_blend_take(&extra, 0));
+    assert(!p4_ppa_blend_take(&extra, 0));
     wait_queue(0);
     pthread_mutex_lock(&gate_lock);
     allow_give = true;
@@ -216,9 +216,9 @@ static void handoff_timeout(bool isr)
     pthread_mutex_lock(&gate_lock);
     gate_sem = NULL;
     pthread_mutex_unlock(&gate_lock);
-    p4_nano_ppa_blend_give();
-    assert(p4_nano_ppa_blend_take(&extra, 0));
-    p4_nano_ppa_blend_give();
+    p4_ppa_blend_give();
+    assert(p4_ppa_blend_take(&extra, 0));
+    p4_ppa_blend_give();
     sem_end(&owner);
     sem_end(&extra);
     sem_end(&r.ready);
@@ -239,26 +239,26 @@ static void fifo_and_timeouts(void)
         pthread_t threads[4];
         unsigned cancel = round % 4;
 
-        assert(p4_nano_ppa_blend_take(&owner, 0));
+        assert(p4_ppa_blend_take(&owner, 0));
         for (unsigned i = 0; i < 4; i++)
         {
             request_init(&r[i], portMAX_DELAY);
             assert(pthread_create(&threads[i], NULL, take_thread, &r[i]) == 0);
             wait_queue(i + 1);
         }
-        assert(!p4_nano_ppa_blend_take(&extra, 0));
+        assert(!p4_ppa_blend_take(&extra, 0));
         for (unsigned i = 0; i < 4; i++)
         {
-            p4_nano_ppa_blend_give_from_isr();
+            p4_ppa_blend_give_from_isr();
             assert(pthread_join(threads[i], NULL) == 0);
             assert(r[i].result);
             for (unsigned j = i + 1; j < 4; j++)
                 assert(!atomic_load(&r[j].done));
             sem_end(&r[i].ready);
         }
-        p4_nano_ppa_blend_give();
+        p4_ppa_blend_give();
 
-        assert(p4_nano_ppa_blend_take(&owner, 0));
+        assert(p4_ppa_blend_take(&owner, 0));
         for (unsigned i = 0; i < 4; i++)
         {
             request_init(&r[i], i == cancel ? 100 : portMAX_DELAY);
@@ -272,13 +272,13 @@ static void fifo_and_timeouts(void)
         {
             if (i != cancel)
             {
-                p4_nano_ppa_blend_give();
+                p4_ppa_blend_give();
                 assert(pthread_join(threads[i], NULL) == 0);
                 assert(r[i].result);
             }
             sem_end(&r[i].ready);
         }
-        p4_nano_ppa_blend_give();
+        p4_ppa_blend_give();
     }
     sem_end(&owner);
     sem_end(&extra);
@@ -298,7 +298,7 @@ static void *stress_thread(void *arg)
 
     for (unsigned i = 0; i < 10000; i++)
     {
-        if (!p4_nano_ppa_blend_take(&s->ready, (i + s->id) % 3))
+        if (!p4_ppa_blend_take(&s->ready, (i + s->id) % 3))
             continue;
         assert(atomic_fetch_add(&active, 1) == 0);
         if (i % 11 == 0)
@@ -306,9 +306,9 @@ static void *stress_thread(void *arg)
         atomic_fetch_add(&owned, 1);
         assert(atomic_fetch_sub(&active, 1) == 1);
         if ((i + s->id) & 1)
-            p4_nano_ppa_blend_give();
+            p4_ppa_blend_give();
         else
-            p4_nano_ppa_blend_give_from_isr();
+            p4_ppa_blend_give_from_isr();
     }
     return NULL;
 }

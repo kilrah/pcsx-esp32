@@ -122,7 +122,7 @@ int main(void)
     for (unsigned i = 0; i < 3; i++)
         assert(sent_log[i].command == PCSX_SERIAL_COMMAND_STATUS && !sent_log[i].buttons
                 && sent_log[i].ms == 10 + 500 * i);
-    pad_line(&pad, "I (1) p4_nano_console: SERIAL seq=3 command=status slot=0 result=done");
+    pad_line(&pad, "I (1) p4_console: SERIAL seq=3 command=status slot=0 result=done");
     pad_line(&pad, "I (1) pcsx: Game state: running, frames=10");
     assert(pad.ready && pad.stopped == 0);
 
@@ -171,7 +171,7 @@ int main(void)
     pad_command(&pad, PCSX_SERIAL_COMMAND_SAVE_STATE);
     run(&pad, 10, 0, true);
     assert(!strcmp(pad.result, "save 3 ..."));
-    result(&pad, "I (2) p4_nano_console: SERIAL seq=40 command=save slot=3 result=queued",
+    result(&pad, "I (2) p4_console: SERIAL seq=40 command=save slot=3 result=queued",
             "save 3 ...");
     result(&pad, "I (2) pcsx_state: State saved: /sdcard/states/ps1/x/x.state3",
             "save 3 complete");
@@ -180,18 +180,18 @@ int main(void)
     result(&pad, "W (3) pcsx: State load slot 3 failed: ESP_ERR_NOT_FOUND", "load 3 failed");
     pad_command(&pad, PCSX_SERIAL_COMMAND_LOAD_STATE);
     run(&pad, 10, 0, true);
-    result(&pad, "I (3) p4_nano_console: SERIAL seq=42 command=load slot=3 result=busy",
+    result(&pad, "I (3) p4_console: SERIAL seq=42 command=load slot=3 result=busy",
             "load 3 busy");
     result(&pad, "I (3) pcsx_state: State loaded: /sdcard/states/ps1/x/x.state", "load 0 complete");
     result(&pad, "I (3) pcsx_state: State loaded: /sdcard/states/ps1/x/x.state7.bak",
             "load 7 complete");
-    result(&pad, "W (3) p4_nano_console: State request busy", "load 7 complete");
+    result(&pad, "W (3) p4_console: State request busy", "load 7 complete");
 
     /* A late result of an earlier request does not complete a later one:
        save 3 queued, load 7 sent, save 3 done, load 7 rejected */
     pad_command(&pad, PCSX_SERIAL_COMMAND_SAVE_STATE);
     run(&pad, 10, 0, true);
-    result(&pad, "I (4) p4_nano_console: SERIAL seq=50 command=save slot=3 result=queued",
+    result(&pad, "I (4) p4_console: SERIAL seq=50 command=save slot=3 result=queued",
             "save 3 ...");
     pad.slot = 7;
     pad_command(&pad, PCSX_SERIAL_COMMAND_LOAD_STATE);
@@ -200,7 +200,7 @@ int main(void)
     pad.slot = 8;
     result(&pad, "I (4) pcsx_state: State saved: /sdcard/states/ps1/x/x.state3",
             "save 3 complete");
-    result(&pad, "I (4) p4_nano_console: SERIAL seq=51 command=load slot=7 result=busy",
+    result(&pad, "I (4) p4_console: SERIAL seq=51 command=load slot=7 result=busy",
             "load 7 busy");
 
     /* The result before the queued reply */
@@ -209,7 +209,7 @@ int main(void)
     run(&pad, 10, 0, true);
     result(&pad, "I (5) pcsx_state: State saved: /sdcard/states/ps1/x/x.state2",
             "save 2 complete");
-    result(&pad, "I (5) p4_nano_console: SERIAL seq=52 command=save slot=2 result=queued",
+    result(&pad, "I (5) p4_console: SERIAL seq=52 command=save slot=2 result=queued",
             "save 2 complete");
     result(&pad, "W (5) pcsx: State save slot 2 failed: ESP_FAIL", "save 2 failed");
 

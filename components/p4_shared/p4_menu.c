@@ -86,6 +86,10 @@ enum item
     ITEM_MUTE,
     ITEM_STALLS,
     ITEM_INTERLACE,
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    ITEM_VIRTUAL_PAD,
+    ITEM_PAD_OPACITY,
+#endif
     ITEMS
 };
 
@@ -101,6 +105,9 @@ static const char *const page_names[] = {"Main", "Settings", "Game List"};
 static const char *const item_names[ITEMS] = {
     "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "Settings",
     "Frameskip", "Threshold", "Volume", "Mute", "CPU Stalls", "Interlace",
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    "Virtual Pad", "Pad Opacity",
+#endif
 };
 static const enum page item_pages[ITEMS] = {
     [ITEM_FRAMESKIP] = PAGE_SETTINGS,
@@ -109,6 +116,10 @@ static const enum page item_pages[ITEMS] = {
     [ITEM_MUTE] = PAGE_SETTINGS,
     [ITEM_STALLS] = PAGE_SETTINGS,
     [ITEM_INTERLACE] = PAGE_SETTINGS,
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    [ITEM_VIRTUAL_PAD] = PAGE_SETTINGS,
+    [ITEM_PAD_OPACITY] = PAGE_SETTINGS,
+#endif
 };
 /* The frameskip, changed by the console task and read by the frontend task:
    0 off, PCSX_BOARD_FRAMESKIP_AUTO, or frames skipped after each drawn one */
@@ -133,6 +144,14 @@ static const char *const interlace_keys[PCSX_INTERLACE_MODES] = {
 static const char *const interlace_names[PCSX_INTERLACE_MODES] = {
     "Progressive", "Discard", "Bob", "Weave",
 };
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+/* As in the settings file; frontend task only */
+static bool pad_saved;
+static unsigned pad_opacity_saved = 25;
+/* Set while the menu is open: the game gets no touch buttons. Any task
+   reads it. */
+static atomic_bool touch_blocked;
+#endif
 
 /* The console task owns all of it. */
 static struct
@@ -191,6 +210,10 @@ static bool item_shown(enum item item)
         return atomic_load(&frameskip_frames) == PCSX_BOARD_FRAMESKIP_AUTO;
     if (item == ITEM_VOLUME || item == ITEM_MUTE)
         return speaker();
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    if (item == ITEM_VIRTUAL_PAD || item == ITEM_PAD_OPACITY)
+        return p4_board_virtual_pad_available();
+#endif
     return true;
 }
 
@@ -261,6 +284,12 @@ static bool item_value(enum item item, char *value, size_t size)
         snprintf(value, size, "< %s >", atomic_load(&stalls_on) ? "On" : "Off");
     else if (item == ITEM_INTERLACE)
         snprintf(value, size, "< %s >", interlace_names[pcsx_board_interlace()]);
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    else if (item == ITEM_VIRTUAL_PAD)
+        snprintf(value, size, p4_board_virtual_pad_enabled() ? "< On >" : "< Off >");
+    else if (item == ITEM_PAD_OPACITY)
+        snprintf(value, size, "< %u%% >", p4_board_virtual_pad_opacity());
+#endif
     else if (item == ITEM_GAME_LIST || item == ITEM_SETTINGS)
         snprintf(value, size, ">");
     else
@@ -349,6 +378,17 @@ static void compose(uint16_t *pixels)
 
     memcpy(pixels, menu.saved, MENU_BYTES);
     p4_ui_dim(pixels);
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    /* The board shows the touch pad between the dimmed screen and the menu. */
+    uint16_t *background;
+    uint32_t *layer = p4_lcd_menu_layer(&background);
+    if (layer)
+    {
+        memcpy(background, pixels, MENU_BYTES);
+        memset(layer, 0, MENU_BYTES * 2);
+    }
+    p4_ui_set_layer(pixels, layer);
+#endif
     p4_ui_panel(pixels);
     if (games)
         snprintf(text, sizeof(text), "Game List (%d)", menu.game_count);
@@ -410,6 +450,9 @@ static void compose(uint16_t *pixels)
         p4_ui_text(pixels, MENU_TEXT_X, MENU_FOOTER_Y,
                 games ? "A: Play  B: Back" : "A: OK  B: Back  Left/Right: Change",
                 MENU_TEXT_CHARS, P4_UI_COLOR_DIM);
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    p4_ui_set_layer(NULL, NULL);
+#endif
 }
 
 static void redraw(void)
@@ -482,6 +525,11 @@ static void close_menu(bool restore)
     menu.open = false;
     menu.pending = PENDING_NONE;
     p4_lcd_menu_close(menu.saved);
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    /* Contacts held now do not reach the resumed game. */
+    p4_board_virtual_pad_cancel();
+    atomic_store(&touch_blocked, false);
+#endif
     if (restore)
         pcsx_control_set_running(menu.was_running);
 }
@@ -560,6 +608,19 @@ static void step_interlace(int step)
     }
     atomic_store(&interlace_mode, mode);
 }
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+/* 25, 50 and 100 percent in turn */
+static void step_pad_opacity(bool right)
+{
+    unsigned opacity = p4_board_virtual_pad_opacity();
+
+    if (right)
+        opacity = opacity == 25 ? 50 : opacity == 50 ? 100 : 25;
+    else
+        opacity = opacity == 100 ? 50 : opacity == 50 ? 25 : 100;
+    p4_board_set_virtual_pad_opacity(opacity);
+}
+#endif
 
 /* Moves the cursor or changes the value under it. */
 static void direction(uint16_t buttons)
@@ -590,6 +651,12 @@ static void direction(uint16_t buttons)
         atomic_store(&stalls_on, !atomic_load(&stalls_on));
     else if (menu.items[menu.cursor] == ITEM_INTERLACE)
         step_interlace(right ? 1 : -1);
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    else if (menu.items[menu.cursor] == ITEM_VIRTUAL_PAD)
+        p4_board_set_virtual_pad(!p4_board_virtual_pad_enabled());
+    else if (menu.items[menu.cursor] == ITEM_PAD_OPACITY)
+        step_pad_opacity(right);
+#endif
     else if (menu.items[menu.cursor] == ITEM_SLOT || menu.items[menu.cursor] == ITEM_SAVE
             || menu.items[menu.cursor] == ITEM_LOAD)
     {
@@ -725,6 +792,10 @@ static bool open_menu(uint16_t buttons)
             return false;
         }
     }
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    atomic_store(&touch_blocked, true);
+    p4_board_virtual_pad_cancel();
+#endif
     menu.was_running = pcsx_control_running();
     pcsx_control_set_running(false);
     /* The screen as it is, under the dimmed panel; black if not at hand */
@@ -811,6 +882,13 @@ bool p4_menu_active(void)
     return menu.open;
 }
 
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+bool p4_menu_touch_blocked(void)
+{
+    return atomic_load(&touch_blocked);
+}
+#endif
+
 void p4_menu_tick(void)
 {
     int64_t now = esp_timer_get_time();
@@ -846,6 +924,27 @@ void p4_menu_status(void)
                 : menu.rows ? item_names[menu.items[menu.cursor]] : "none", menu.slot);
 }
 
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+/* Applies the saved pad choices; without touch they are not read. */
+static void pad_init(void)
+{
+    char text[8], *end;
+
+    if (!p4_board_virtual_pad_available())
+        return;
+    pad_saved = p4_setting_get("virtual_pad", text, sizeof(text)) && !strcmp(text, "on");
+    p4_board_set_virtual_pad(pad_saved);
+    pad_opacity_saved = 25;
+    if (p4_setting_get("virtual_pad_opacity", text, sizeof(text)))
+    {
+        long n = strtol(text, &end, 10);
+        if (end != text && !*end && (n == 25 || n == 50 || n == 100))
+            pad_opacity_saved = (unsigned)n;
+    }
+    p4_board_set_virtual_pad_opacity(pad_opacity_saved);
+}
+#endif
+
 void p4_menu_init(void)
 {
     char text[8], *end;
@@ -877,6 +976,9 @@ void p4_menu_init(void)
             if (!strcmp(key, interlace_keys[i]) && p4_board_interlace_modes() >> i & 1)
                 interlace_saved = i;
     atomic_store(&interlace_mode, interlace_saved);
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    pad_init();
+#endif
 }
 
 static void save(const char *key, const char *value)
@@ -888,6 +990,32 @@ static void save(const char *key, const char *value)
                 (unsigned)((esp_timer_get_time() - start + 500) / 1000));
 }
 
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+/* Saves a changed pad choice; without touch the choices keep their
+   defaults, so nothing is saved. */
+static void pad_upkeep(void)
+{
+    bool pad = p4_board_virtual_pad_enabled();
+    unsigned opacity = p4_board_virtual_pad_opacity();
+    char text[12];
+
+    if ((pad == pad_saved && opacity == pad_opacity_saved) || pcsx_profile_quiet())
+        return;
+    pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
+    if (pad != pad_saved)
+    {
+        save("virtual_pad", pad ? "on" : "off");
+        pad_saved = pad;
+    }
+    if (opacity != pad_opacity_saved)
+    {
+        snprintf(text, sizeof(text), "%u", opacity);
+        save("virtual_pad_opacity", text);
+        pad_opacity_saved = opacity;
+    }
+}
+#endif
+
 void p4_menu_upkeep(void)
 {
     int frames = atomic_load(&frameskip_frames);
@@ -896,6 +1024,9 @@ void p4_menu_upkeep(void)
     int interlace = atomic_load(&interlace_mode);
     char text[12];
 
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    pad_upkeep();
+#endif
     if ((frames == frames_saved && threshold == threshold_saved && stalls == stalls_saved
             && interlace == interlace_saved) || pcsx_profile_quiet())
         return;
@@ -970,6 +1101,13 @@ bool p4_menu_active(void)
 {
     return false;
 }
+
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+bool p4_menu_touch_blocked(void)
+{
+    return false;
+}
+#endif
 
 void p4_menu_tick(void)
 {

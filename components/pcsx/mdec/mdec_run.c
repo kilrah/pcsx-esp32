@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "sdkconfig.h"
 
 #define TAG "mdec_run"
@@ -65,8 +66,8 @@ void mdec_run_init(void)
     start = xSemaphoreCreateBinary();
     done = xSemaphoreCreateBinary();
     lock = xSemaphoreCreateMutex();
-    if (!start || !done || !lock || xTaskCreatePinnedToCore(worker_main, "pcsx_mdec", STACK,
-            NULL, PRIO, &task, CORE) != pdPASS)
+    if (!start || !done || !lock || xTaskCreatePinnedToCoreWithCaps(worker_main, "pcsx_mdec", STACK,
+            NULL, PRIO, &task, CORE, MALLOC_CAP_SPIRAM) != pdPASS)
     {
         ESP_LOGW(TAG, "MDEC worker on CPU%d not started; decoding on the caller", CORE);
         if (start)

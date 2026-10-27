@@ -6,12 +6,20 @@
 
 #include <string.h>
 
+#include "sdkconfig.h"
+
 #define UI_PIXEL(pixels, x, y) ((pixels)[(y) * ui_width + (x)])
 /* Waits at either end, then one pixel per step */
 #define MARQUEE_WAIT_US 1000000
 #define MARQUEE_STEP_US 30000
 
 static int ui_width = 320, ui_height = 240;
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+/* The layer pixel for a pixel of pixels, or NULL */
+#define UI_LAYER(pixels, x, y) ((pixels) == layer_pixels ? &layer[(y) * ui_width + (x)] : NULL)
+static const uint16_t *layer_pixels;
+static uint32_t *layer;
+#endif
 
 void p4_ui_set_size(int width, int height)
 {
@@ -29,11 +37,69 @@ int p4_ui_height(void)
     return ui_height;
 }
 
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+void p4_ui_set_layer(const uint16_t *pixels, uint32_t *argb)
+{
+    layer_pixels = argb ? pixels : NULL;
+    layer = argb;
+}
+
+static uint32_t layer_argb(uint16_t color)
+{
+    unsigned r = color >> 11, g = color >> 5 & 63, b = color & 31;
+    return 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+}
+
+/* Color at alpha 128 over a layer pixel with its own alpha */
+static uint32_t layer_tint(uint32_t below, uint32_t color)
+{
+    unsigned weight = ((below >> 24) * 127 + 127) / 255;
+    unsigned alpha = 128 + weight;
+    uint32_t result = alpha << 24;
+
+    for (unsigned shift = 0; shift < 24; shift += 8)
+        result |= (((color >> shift & 255) * 128 + (below >> shift & 255) * weight
+                + alpha / 2) / alpha) << shift;
+    return result;
+}
+
+static void layer_fill(const uint16_t *pixels, int x, int y, int w, int h, uint16_t color)
+{
+    uint32_t argb = layer_argb(color);
+
+    for (int row = y; pixels == layer_pixels && row < y + h; row++)
+        for (int col = x; col < x + w; col++)
+            *UI_LAYER(pixels, col, row) = argb;
+}
+
+static void layer_tint_area(const uint16_t *pixels, int x, int y, int w, int h,
+        uint16_t color)
+{
+    uint32_t argb = layer_argb(color);
+
+    for (int row = y; pixels == layer_pixels && row < y + h; row++)
+        for (int col = x; col < x + w; col++)
+        {
+            uint32_t *dest = UI_LAYER(pixels, col, row);
+            *dest = *dest ? layer_tint(*dest, argb) : (argb & 0xffffff) | 0x80000000u;
+        }
+}
+
+static void layer_dot(const uint16_t *pixels, int x, int y, uint16_t color)
+{
+    if (pixels == layer_pixels)
+        *UI_LAYER(pixels, x, y) = layer_argb(color);
+}
+#endif
+
 void p4_ui_fill(uint16_t *pixels, int x, int y, int w, int h, uint16_t color)
 {
     for (int row = y; row < y + h; row++)
         for (int col = x; col < x + w; col++)
             UI_PIXEL(pixels, col, row) = color;
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    layer_fill(pixels, x, y, w, h, color);
+#endif
 }
 
 void p4_ui_tint(uint16_t *pixels, int x, int y, int w, int h, uint16_t color)
@@ -41,6 +107,9 @@ void p4_ui_tint(uint16_t *pixels, int x, int y, int w, int h, uint16_t color)
     for (int row = y; row < y + h; row++)
         for (int col = x; col < x + w; col++)
             UI_PIXEL(pixels, col, row) = p4_ui_blend(UI_PIXEL(pixels, col, row), color);
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    layer_tint_area(pixels, x, y, w, h, color);
+#endif
 }
 
 void p4_ui_frame(uint16_t *pixels, int x, int y, int w, int h, uint16_t color)
@@ -86,7 +155,12 @@ static void draw_char(uint16_t *pixels, int x, int y, char c, uint16_t color)
     for (int row = 0; row < P4_FONT_HEIGHT; row++)
         for (int col = 0; col < P4_FONT_WIDTH; col++)
             if (glyph[row] >> col & 1)
+            {
                 UI_PIXEL(pixels, x + col, y + row) = color;
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+                layer_dot(pixels, x + col, y + row, color);
+#endif
+            }
 }
 
 void p4_ui_text(uint16_t *pixels, int x, int y, const char *text, int max_chars,
@@ -135,7 +209,12 @@ void p4_ui_text_clip(uint16_t *pixels, int x, int y, const char *text, int offse
                 continue;
             for (int row = 0; row < P4_FONT_HEIGHT; row++)
                 if (glyph[row] >> col & 1)
+                {
                     UI_PIXEL(pixels, px, y + row) = color;
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+                    layer_dot(pixels, px, y + row, color);
+#endif
+                }
         }
     }
 }

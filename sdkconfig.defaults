@@ -4,5 +4,5 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
-# CD loading nests several large directory and sector buffers.
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=65536
+# The IDF main task only starts the emulator task (main/app_main.c).
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

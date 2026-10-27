@@ -92,6 +92,15 @@ config PCSX_VRAM_PAD
         transfers keep 1024 x 512, and reads past column 1023 go on at the
         next row as with 1024-halfword rows (see the README).
 
+config PCSX_IRAM_MORE_HOT
+    bool "More hot code and data in internal RAM"
+    default y
+    depends on IDF_TARGET_ESP32P4
+    help
+        Five more hot GPU, GTE and SPU functions (about 7 KB) and the HLE
+        BIOS data (about 4 KB) stay in internal RAM. Turn it off on boards
+        whose static internal data does not fit below the 512 KB L2 cache.
+
 config PCSX_UNAI_PIE_LONG_CHECK
     bool "Long check of the vector polygon spans"
     default n

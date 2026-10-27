@@ -127,7 +127,7 @@ class SerialPadTest(unittest.TestCase):
                 self.assertTrue(all(b == 0 and c == 3 for _, b, c in probes), probes)
                 self.assertGreater(probes[2][0] - start, 2 * 0.49, probes)
                 reply = time.monotonic()
-                os.write(master, b"I (5) p4_nano_console: SERIAL seq=1 command=status slot=0 "
+                os.write(master, b"I (5) p4_console: SERIAL seq=1 command=status slot=0 "
                          b"result=done\r\n")
                 # Buttons every 100 ms (1 ms ticks); requests may still come
                 # before the app reads the reply.
@@ -205,7 +205,7 @@ class SerialPadTest(unittest.TestCase):
                         if select.select([master], [], [], 0.05)[0]:
                             data += os.read(master, 4096)
                         if reply and any(c == 3 for _, c in parse(data)):
-                            os.write(master, b"I (5) p4_nano_console: SERIAL seq=1 "
+                            os.write(master, b"I (5) p4_console: SERIAL seq=1 "
                                      b"command=status slot=0 result=done\r\n")
                             reply = False
                     code = app.poll()

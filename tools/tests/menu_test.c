@@ -13,8 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "p4_nano_board.h"
-#include "p4_nano_lcd.h"
+#include "p4_board.h"
 #include "pcsx_control.h"
 #include "pcsx_profile.h"
 
@@ -1034,6 +1033,65 @@ static void test_wide_ui(void)
     p4_menu_close();
 }
 
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+/* The layers for the touch pad: the composed picture stays the same, the
+   background is the dimmed screen, and the menu layer over it gives the
+   picture within 2 steps per channel (halving drops low bits); outside the
+   panel it is empty. */
+extern uint32_t *mock_menu_layer;
+extern uint16_t *mock_menu_background;
+
+static void check_layers(void)
+{
+    static uint16_t plain[PICTURE_PIXELS], background[PICTURE_PIXELS];
+    static uint32_t layer[PICTURE_PIXELS];
+
+    mock_menu_layer = NULL;
+    redraw();
+    memcpy(plain, shown, sizeof(plain));
+    mock_menu_layer = layer;
+    mock_menu_background = background;
+    redraw();
+    mock_menu_layer = NULL;
+    assert(!memcmp(plain, shown, sizeof(plain)));
+    for (int i = 0; i < PICTURE_PIXELS; i++)
+    {
+        int x = i % 320, y = i / 320;
+        unsigned alpha = layer[i] >> 24;
+        assert(background[i] == ((menu.saved[i] >> 1) & 0x7bef));
+        assert(alpha == 0 || alpha >= 128);
+        if (x < P4_UI_PANEL_X || x >= P4_UI_PANEL_X + P4_UI_PANEL_W
+                || y < P4_UI_PANEL_Y || y >= P4_UI_PANEL_Y + P4_UI_PANEL_H)
+            assert(!layer[i]);
+        else
+            assert(alpha);
+        for (int shift = 0; shift < 3; shift++)
+        {
+            static const int bits[3] = {5, 6, 5}, at[3] = {0, 5, 11};
+            int max = (1 << bits[shift]) - 1;
+            int below = background[i] >> at[shift] & max;
+            int want = plain[i] >> at[shift] & max;
+            int color = layer[i] >> (8 * shift) & 255;
+            int got = (color * (int)alpha * max / 255 + below * 255 * (255 - (int)alpha) / 255
+                    + 127) / 255;
+            assert(got - want <= 2 && want - got <= 2);
+        }
+    }
+}
+
+static void test_layers(void)
+{
+    open();
+    for (int i = 0; i < PICTURE_PIXELS; i++)
+        menu.saved[i] = (uint16_t)(i * 37);
+    check_layers();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    check_layers();
+    p4_menu_close();
+}
+#endif
+
 int main(void)
 {
     test_no_memory();
@@ -1048,7 +1106,14 @@ int main(void)
     test_game_list();
     test_select_start();
     test_capture_and_memory();
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    test_layers();
+#endif
     test_wide_ui();
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    printf("PASS with layers\n");
+#else
     printf("PASS\n");
+#endif
     return 0;
 }

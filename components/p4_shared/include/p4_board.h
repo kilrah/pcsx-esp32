@@ -51,9 +51,72 @@ bool p4_audio_state(bool *on, const char **stretch);
 esp_err_t p4_lcd_menu_open(uint16_t *saved);
 esp_err_t p4_lcd_menu_present(const uint16_t *picture);
 void p4_lcd_menu_close(const uint16_t *saved);
+/* With CONFIG_PCSX_P4_VIRTUAL_PAD: the menu's layers, for showing the touch
+   pad above the dimmed screen and below the menu: background (RGB565) and
+   the menu alone (ARGB8888), both at the UI size, filled before each
+   p4_lcd_menu_present(). NULL: the composed picture only, also until the
+   pad first shows. */
+uint32_t *p4_lcd_menu_layer(uint16_t **background);
 
 /* The 480-line modes the board shows, as bits 1 << enum pcsx_interlace */
 unsigned p4_board_interlace_modes(void);
+/* The board's panel output (frames, menu pictures, captures) */
+struct pcsx_panel;
+
+esp_err_t p4_lcd_init(void);
+/* Gives the core an RGB565 buffer that the PPA is not reading. */
+bool p4_lcd_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch);
+/* The panel as pcsx_board_panel_info gives it. */
+void p4_lcd_panel(struct pcsx_panel *panel);
+/* Scales an RGB565 frame to the panel and queues it for sending. */
+esp_err_t p4_lcd_present(const void *pixels, unsigned width, unsigned height,
+        size_t pitch);
+
+/* Converted frames from CPU1: acquire returns a source buffer index, or -1
+   without output. A frame waiting for the PPA can be dropped for a new one. */
+int p4_lcd_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch);
+/* Queues an acquired buffer for scaling; frame is the request frame, field
+   as in pcsx_board_frame_submit(). */
+void p4_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitch,
+        uint32_t frame, unsigned field);
+/* The task that sends panel buffers. */
+void *p4_lcd_task(void);
+
+/* The card supply, off or on, for a power cycle after a failed mount.
+   Boards without a switch do nothing. */
+void p4_board_sd_power(bool on);
+
+/* Captures a completed panel frame and prints it as base64 RGB565; with
+   deflate, as a raw deflate stream when that is smaller. */
+esp_err_t p4_lcd_screenshot(bool deflate);
+/* Captures like a screenshot and logs the CRC32 of the RGB565 picture and of
+   the rows between the status bars as 8-bit RGB. */
+esp_err_t p4_lcd_screen_crc(void);
+
+/* Logs the build version, ELF SHA256 prefix and app partition, and the game
+   of this boot with the source of its folder. */
+void p4_info(void);
+/* "sd": logs the card state. "sd retry": asks the waiting main task to mount
+   the card again. */
+void p4_sd_command(const char *args);
+
+/* Touch virtual pad, on boards that select CONFIG_PCSX_P4_VIRTUAL_PAD.
+   Without a working panel: unavailable, and the rest do nothing or return 0
+   (opacity: 25). */
+/* Before p4_menu_init(), which applies the saved choice. */
+void p4_board_virtual_pad_init(void);
+bool p4_board_virtual_pad_available(void);
+bool p4_board_virtual_pad_enabled(void);
+void p4_board_set_virtual_pad(bool enabled);
+/* 25, 50 or 100 percent */
+unsigned p4_board_virtual_pad_opacity(void);
+void p4_board_set_virtual_pad_opacity(unsigned percent);
+/* One atomic snapshot: buttons in bits 0..15, P4_VIRTUAL_PAD_MENU in bit 16. */
+uint32_t p4_board_virtual_input(void);
+/* Bits pressed since the last call, for the console task only. */
+uint32_t p4_board_virtual_pressed(void);
+/* Releases all contacts; they count again once all are lifted. */
+void p4_board_virtual_pad_cancel(void);
 
 /* Prints console data unfiltered, without splitting log lines. */
 int p4_console_printf(const char *format, ...)

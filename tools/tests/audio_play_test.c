@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* boards/p4_nano/p4_nano_audio_play.c: the mono mix and queue room; start
+/* components/p4_shared/p4_audio_play.c: the mono mix and queue room; start
    at the target, shortages and restart; read speed by queue level, phase
    rounding back at full speed, linear interpolation; flushes; balance and
    fill; volume steps. WSOLA: unchanged samples at r = 1, input used per
@@ -12,8 +12,11 @@
    "threads", a writer and the
    player run on two threads (built with TSan) and every played sample must
    follow the last. I2S frames: whole DMA buffers only, every sample once
-   and in order, left = right. Mute keeps the DAC muted while sound plays and
-   holds volume writes until it ends. */
+   and in order, left = right. High-pass: gain against the Butterworth
+   curve, DC removal, saturation at full-scale steps and reset; at the
+   supported corners, 10 s of +-DC and then silence settle within 1 LSB.
+   Mute keeps the DAC muted while sound plays and holds volume writes until
+   it ends. */
 
 #include <assert.h>
 #include <math.h>
@@ -32,7 +35,7 @@ static atomic_uint bad_reads;
             >= atomic_load(&(queue)->head) - atomic_load(&(queue)->tail) \
             ? (void)atomic_fetch_add(&bad_reads, 1) : (void)0)
 
-#include "p4_nano_audio_play.c"
+#include "p4_audio_play.c"
 
 static int16_t samples[AUDIO_QUEUE];
 static struct audio_queue queue;
@@ -969,6 +972,95 @@ static void test_threads(void)
             atomic_load(&queue.underruns));
 }
 
+/* Peak of the settled output for a full-scale/4 sine at hz */
+static double high_pass_gain(unsigned corner, double hz)
+{
+    struct audio_high_pass filter;
+    static int16_t wave[AUDIO_RATE];
+    double peak = 0;
+
+    audio_high_pass_init(&filter, corner);
+    for (unsigned i = 0; i < AUDIO_RATE; i++)
+        wave[i] = (int16_t)lround(8192 * sin(2 * M_PI * hz * i / AUDIO_RATE));
+    audio_high_pass_block(&filter, wave, AUDIO_RATE);
+    for (unsigned i = AUDIO_RATE / 2; i < AUDIO_RATE; i++)
+        peak = fmax(peak, abs(wave[i]));
+    return peak / 8192;
+}
+
+static void test_high_pass(void)
+{
+    static const double tones[] = {50, 100, 200, 400, 1000, 5000};
+    struct audio_high_pass filter;
+    int16_t data[AUDIO_BLOCK];
+
+    for (unsigned corner = 200; corner <= 300; corner += 100)
+        for (unsigned t = 0; t < sizeof(tones) / sizeof(tones[0]); t++)
+        {
+            double want = 1 / sqrt(1 + pow(corner / tones[t], 4));
+            double got = high_pass_gain(corner, tones[t]);
+            assert(fabs(20 * log10(got / want)) < 0.2);
+        }
+    /* -3 dB at the P4C5 corner */
+    assert(fabs(20 * log10(high_pass_gain(300, 300)) + 3.01) < 0.2);
+    /* DC goes to 0. */
+    audio_high_pass_init(&filter, 200);
+    for (unsigned b = 0; b < 20; b++)
+    {
+        for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+            data[i] = 10000;
+        audio_high_pass_block(&filter, data, AUDIO_BLOCK);
+    }
+    for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+        assert(abs(data[i]) <= 1);
+    /* A step from -32768 to 32767 overshoots: saturated, not wrapped. */
+    audio_high_pass_init(&filter, 200);
+    for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+        data[i] = i < AUDIO_BLOCK / 2 ? -32768 : 32767;
+    audio_high_pass_block(&filter, data, AUDIO_BLOCK);
+    assert(data[AUDIO_BLOCK / 2] == 32767);
+    for (unsigned i = AUDIO_BLOCK / 2 + 1; i < AUDIO_BLOCK; i++)
+        assert(abs(data[i] - data[i - 1]) < 4096);
+    /* 10 s of DC (both signs, also full scale), then 1 s of silence: the
+       last second of DC and the last half second of silence stay within
+       1 LSB (full-scale DC at 100 Hz leaves +-1 from the output rounding). */
+    static const unsigned corners[] = {AUDIO_HIGH_PASS_MIN_HZ, 150, 200, 300, 500,
+        AUDIO_HIGH_PASS_MAX_HZ};
+    static const int levels[] = {10000, -10000, 32767, -32768, 1, -1};
+    for (unsigned c = 0; c < sizeof(corners) / sizeof(corners[0]); c++)
+        for (unsigned l = 0; l < sizeof(levels) / sizeof(levels[0]); l++)
+        {
+            audio_high_pass_init(&filter, corners[c]);
+            for (unsigned b = 0; b < 1100; b++)
+            {
+                for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+                    data[i] = (int16_t)(b < 1000 ? levels[l] : 0);
+                /* Even blocks in two calls */
+                unsigned first = b & 1 ? AUDIO_BLOCK : 7;
+                audio_high_pass_block(&filter, data, first);
+                audio_high_pass_block(&filter, data + first, AUDIO_BLOCK - first);
+                if ((b >= 900 && b < 1000) || b >= 1050)
+                    for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+                        assert(abs(data[i]) <= 1);
+            }
+        }
+    /* Reset: after other sound, the same input gives the same output as a
+       new filter. */
+    audio_high_pass_init(&filter, 200);
+    for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+        data[i] = (int16_t)(i & 1 ? 20000 : -20000);
+    audio_high_pass_block(&filter, data, AUDIO_BLOCK);
+    int16_t again[AUDIO_BLOCK];
+    for (unsigned i = 0; i < AUDIO_BLOCK; i++)
+        data[i] = again[i] = (int16_t)(i * 37);
+    audio_high_pass_reset(&filter);
+    audio_high_pass_block(&filter, data, AUDIO_BLOCK);
+    struct audio_high_pass fresh;
+    audio_high_pass_init(&fresh, 200);
+    audio_high_pass_block(&fresh, again, AUDIO_BLOCK);
+    assert(!memcmp(data, again, sizeof(data)));
+}
+
 static void test_slots(void)
 {
     static int16_t frames[AUDIO_I2S_FRAMES * 2 * 2];
@@ -1025,6 +1117,7 @@ int main(int argc, char **argv)
         test_wsola_bounds();
         test_select();
         test_slots();
+        test_high_pass();
     }
     assert(!atomic_load(&bad_reads));
     printf("PASS\n");

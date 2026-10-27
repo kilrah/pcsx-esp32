@@ -10,7 +10,7 @@
   - Run, core remainder and its parts, scheduler wait, GPU wait, copy, scale,
     scale wait, scale submit, video/input/disc RPC, and report overhead: counts,
     total time, and maximum time in guest microseconds.
-    Scale, scale wait and scale submit are P4 Nano PPA times; they stay zero in
+    Scale, scale wait and scale submit are P4 PPA times; they stay zero in
     ESP-EMU. Scale submit includes the driver cache sync and job setup.
   - Disc read bytes/calls, seek/tell calls, errors, frame dimensions, new/duplicate
     frames, and generated stereo audio sample frames.
@@ -70,7 +70,7 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
       created or deleted inside the range are noted.
     - `GPU_WAIT`: frontend GPU waits by caller address, `lock` or `cond`.
       Resolve the address with `riscv32-esp-elf-addr2line -f -i`.
-    - `AUDIO`, with the P4 Nano speaker: sound queued and not yet played
+    - `AUDIO`, with the speaker: sound queued and not yet played
       after each frame (mean and minimum ms), shortages, I2S send queue overflows, the mean stretch
       ratio, and stretched blocks with their mean and longest time and the
       time per second (`wsola_ms_s`). Periodic reports print it too.
@@ -107,7 +107,7 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
   - Inside a range, core messages below warnings, frontend messages and video
     size logs are skipped and counted.
   - These mark the range as disturbed: input, console commands, and printed
-    core warnings or errors. On the P4 Nano, any log line or screenshot output
+    core warnings or errors. On the P4 boards, any log line or screenshot output
     inside the range also marks it. A task watchdog timeout marks current and
     later ranges until reboot, since its dump can cross a range boundary.
     The warning shows timeouts since boot at the end of that range.
@@ -206,10 +206,10 @@ python3 tools/pc-profile.py board.log build-p4/pcsx_esp32.map
     `riscv32-esp-elf-addr2line -f -e build-p4/pcsx_esp32.elf` names it.
   - The wrappers add time to every call, so use counts and relative times,
     not frame times.
-- The P4 Nano console uses UART0 and a 4 KiB TX buffer. Messages shorter than
-  512 bytes use one driver call; the writer sleeps until the message fits.
-  Longer messages, USB Serial/JTAG and configurations with a secondary
-  console use VFS.
+- The P4 console on UART0 (P4 Nano, P4C5) uses a 4 KiB TX buffer. Messages
+  shorter than 512 bytes use one driver call; the writer sleeps until the
+  message fits. Longer messages, USB Serial/JTAG and configurations with a
+  secondary console use VFS.
 - `STAT` shows `report=` as the mean and maximum microseconds per report.
 - The frontend yields one tick at the first frame end after 1 s, so the
   idle tasks run for the task watchdog. `wait` is that time; other frames record 0.

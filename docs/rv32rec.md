@@ -128,8 +128,9 @@ idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
   execution continues if that instruction did not complete the step.
   Pending loads use step blocks or one interpreter instruction.
   Precise mode, DCIC bit 23, and non-HLE callers use the interpreter.
-- The code cache is 13 MiB of PSRAM by default, configurable with
-  `CONFIG_PCSX_RV32REC_CODE_KB`. It is split into regions of up to 1 MiB.
+- The code cache is 13 MiB of PSRAM by default (10 MiB on the P4C5),
+  configurable with `CONFIG_PCSX_RV32REC_CODE_KB`. It is split into regions
+  of up to 1 MiB.
   Blocks fill one region after another; when the cache is full, the
   next region is dropped whole (its blocks, step blocks, and the links
   into them) and filled again. A cache of one region is flushed instead.

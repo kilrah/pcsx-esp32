@@ -1,0 +1,27 @@
+/* Copyright (C) 2026 Midworld Kim
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+/* Speaker output through the ES8311 DAC and the NS4150B amplifier. The
+   board audio functions in pcsx_board.h use it. */
+
+#ifndef P4_AUDIO_H
+#define P4_AUDIO_H
+
+#include <stdbool.h>
+
+#include "esp_err.h"
+#include "p4_board.h"
+
+/* After the SD card mount, which holds the saved volume. */
+esp_err_t p4_audio_init(void);
+/* Turns the speaker on or off and sets the stretch (enum audio_stretch);
+   -1 keeps one. Changes take effect at a flush and are saved like the
+   volume. False without a speaker. */
+bool p4_audio_set(int on, int stretch);
+/* The stretch for "off", "rate" or "wsola", or -1 */
+int p4_audio_stretch(const char *name);
+/* Between frames on the frontend task: saves changed settings. */
+void p4_audio_upkeep(void);
+
+#endif

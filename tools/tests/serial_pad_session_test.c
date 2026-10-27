@@ -67,7 +67,7 @@ int serial_read(int port, void *data, size_t size)
         return line(data, size, "I (1279) cpu_start: Pro cpu start user code\n");
     }
     if (mode >= MODE_RELEASE && reads == 1)
-        return line(data, size, "I (2) p4_nano_console: SERIAL seq=1 command=status slot=0 "
+        return line(data, size, "I (2) p4_console: SERIAL seq=1 command=status slot=0 "
                 "result=done\n");
     return 0;
 }

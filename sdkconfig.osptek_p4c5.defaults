@@ -1,0 +1,39 @@
+# OSPTEK P4C5 defaults.
+CONFIG_SPIRAM_MODE_HEX=y
+# PSRAM at its 250 MHz maximum (datasheet v0.7); chip revision v3.x only.
+CONFIG_SPIRAM_SPEED_250M=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_FREERTOS_HZ=250
+# Disc images use long file names.
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
+# Read-only files keep a cluster map, so far seeks in disc images read no FAT
+# sectors; 256 words map up to 127 fragments, others seek as before.
+CONFIG_FATFS_USE_FASTSEEK=y
+CONFIG_FATFS_FAST_SEEK_BUFFER_SIZE=256
+# Code runs from PSRAM, which is faster than flash.
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+# Leave PSRAM for cached menu layers and virtual controls.
+CONFIG_PCSX_RV32REC_CODE_KB=10240
+# Logs and screenshots use only the UART console.
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# Console at 2 Mbps on the default UART0 pins; the ROM still prints at 115200.
+CONFIG_ESP_CONSOLE_UART_CUSTOM=y
+CONFIG_ESP_CONSOLE_UART_CUSTOM_NUM_0=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=2000000
+# 4 MiB app partition, as on the P4 Nano.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_p4_nano.csv"
+# The codec's I2C interrupt runs from PSRAM: it is not IRAM-safe, and the
+# app writes no flash while it runs.
+# CONFIG_I2C_MASTER_ISR_HANDLER_IN_IRAM is not set
+# The speaker plays little below 250 Hz and distorts on lower notes.
+CONFIG_PCSX_P4_AUDIO_HIGH_PASS=y
+CONFIG_PCSX_P4_AUDIO_HIGH_PASS_HZ=300
+# Minimum chip revision v3.1.
+CONFIG_ESP32P4_REV_MIN_301=y
+# The card takes the carrier's 3.3 V rail.
+CONFIG_PCSX_SD_LDO_CHAN=-1

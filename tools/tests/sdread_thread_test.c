@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* boards/p4_nano/p4_nano_sdread.c with the read-ahead task on a real thread:
+/* components/p4_shared/p4_sdread.c with the read-ahead task on a real thread:
    foreground reads, writes and failed block reads run while the task reads
    ahead. Reads must return the card's data; card I/O holds card_lock only;
    card_lock is never taken while state_lock is held. Built with ASan/UBSan
@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "p4_nano_sdread.c"
+#include "p4_sdread.c"
 
 #define CARD_SECTORS 8192
 #define OPERATIONS 20000
@@ -198,7 +198,7 @@ int main(void)
 
     for (size_t i = 0; i < sizeof(disk); i++)
         disk[i] = model[i] = (uint8_t)next();
-    assert(p4_nano_sdread_init(&test_card) == ESP_OK && ahead_task);
+    assert(p4_sdread_init(&test_card) == ESP_OK && ahead_task);
     /* Mostly streams, a jump every 11th, a write every 13th, a failed block
        read every 71st */
     for (unsigned i = 0; i < OPERATIONS; i++)

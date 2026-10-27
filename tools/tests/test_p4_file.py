@@ -32,7 +32,7 @@ class Clock:
 
 
 class Firmware:
-    """Answers file commands as p4_nano_file.c does."""
+    """Answers file commands as p4_file.c does."""
 
     def __init__(self, clock, files):
         self.clock = clock

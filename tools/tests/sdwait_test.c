@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* p4_sd_ready(), p4_nano_sd_command() and wait_for_card() as cut out of
-   boards/p4_nano/p4_nano_board.c by test_sdread.py: the LCD's second line and
+/* p4_sd_ready(), p4_sd_command() and wait_for_card() as cut out of
+   components/p4_shared/p4_board.c by test_sdread.py: the LCD's second line and
    the mounts for each order of mount errors, also with a retry asked for
    during an attempt. */
 
@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "p4_nano_sdmount.h"
+#include "p4_sdmount.h"
 
 #define TAG "test"
 #define ESP_LOGI log_line
@@ -44,7 +44,7 @@ static bool pending;
 static char second_line[32];
 static jmp_buf blocked;
 
-void p4_nano_sd_command(const char *args);
+void p4_sd_command(const char *args);
 
 static int xSemaphoreGive(int *semaphore)
 {
@@ -61,7 +61,7 @@ static int xSemaphoreTake(int *semaphore, unsigned ticks)
     if (requests)
     {
         requests--;
-        p4_nano_sd_command("retry");
+        p4_sd_command("retry");
     }
     if (!pending)
         longjmp(blocked, 1);
@@ -81,7 +81,7 @@ static esp_err_t sd_start(void)
 
     assert(mounts <= result_count);
     if (during && !--during)
-        p4_nano_sd_command("retry");
+        p4_sd_command("retry");
     atomic_store(&sd_error, result);
     if (result == ESP_OK)
         atomic_store(&sd_ready, true);

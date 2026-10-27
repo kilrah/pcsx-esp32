@@ -72,7 +72,7 @@ int64_t esp_timer_get_time(void)
     return now_us;
 }
 
-#include "p4_nano_console.c"
+#include "p4_console.c"
 
 static int running = -1;
 static unsigned statuses, measures, games;
@@ -113,7 +113,7 @@ bool pcsx_board_stalls(void)
     return !stalls_off;
 }
 static unsigned infos;
-void p4_nano_info(void)
+void p4_info(void)
 {
     infos++;
 }
@@ -148,7 +148,7 @@ bool p4_sd_ready(void)
 {
     return sd_ready;
 }
-void p4_nano_sd_command(const char *args)
+void p4_sd_command(const char *args)
 {
     size_t used = strlen(sd_args);
     snprintf(sd_args + used, sizeof(sd_args) - used, "[%s]", args);
@@ -196,20 +196,20 @@ void mock_before_take(void)
     /* A writer is tracked before it can wait for the console mutex. */
     assert(writers[0] + writers[1] == 1);
 }
-esp_err_t p4_nano_lcd_screenshot(bool deflate)
+esp_err_t p4_lcd_screenshot(bool deflate)
 {
     screenshots++;
     raw_screenshots += !deflate;
     return screenshot_result;
 }
-esp_err_t p4_nano_lcd_screen_crc(void)
+esp_err_t p4_lcd_screen_crc(void)
 {
     screen_crcs++;
     return ESP_OK;
 }
 static unsigned file_commands;
 static char file_args[200];
-void p4_nano_file_command(const char *args)
+void p4_file_command(const char *args)
 {
     file_commands++;
     snprintf(file_args, sizeof(file_args), "%s", args);
@@ -276,7 +276,7 @@ bool p4_audio_mute(int on, bool *state)
 static bool audio_on = true;
 static int audio_mode = 2;
 static const char *const audio_modes[] = {"off", "rate", "wsola"};
-bool p4_nano_audio_set(int on, int stretch)
+bool p4_audio_set(int on, int stretch)
 {
     if (!speaker)
         return false;
@@ -292,7 +292,7 @@ bool p4_audio_state(bool *on, const char **stretch)
     *stretch = audio_modes[audio_mode];
     return true;
 }
-int p4_nano_audio_stretch(const char *name)
+int p4_audio_stretch(const char *name)
 {
     for (int i = 0; i < 3; i++)
         if (!strcmp(name, audio_modes[i]))
@@ -575,7 +575,7 @@ int main(void)
     assert(p4_console_printf("early\n") == 6);
     assert(!uart_calls);
 
-    p4_nano_console_start();
+    p4_console_start();
     assert(mock_vprintf == console_vprintf);
 
     /* Log lines and screenshot data mark a profiling range. */

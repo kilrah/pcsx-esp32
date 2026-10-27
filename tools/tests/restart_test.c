@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "p4_nano_restart.c"
+#include "p4_restart.c"
 
 uint32_t mock_regs[8];
 int mock_case, mock_stalled, mock_busy, mock_writebacks, mock_stage_action, mock_enables;

@@ -12,8 +12,7 @@
 
 #include "pcsx_control.c"
 #include "pcsx_serial.c"
-#include "p4_nano_board.h"
-#include "p4_nano_lcd.h"
+#include "p4_board.h"
 
 static EventBits_t bits;
 

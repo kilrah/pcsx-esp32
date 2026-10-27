@@ -34,6 +34,10 @@ HEADERS = {
         "uint32_t stack, void *arg, UBaseType_t prio, TaskHandle_t *handle, BaseType_t core);\n"
         "TaskHandle_t xTaskGetCurrentTaskHandle(void);\n"
         "UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t task);\n",
+    "freertos/idf_additions.h": "#define MALLOC_CAP_SPIRAM (1 << 10)\n"
+        "BaseType_t xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, "
+        "uint32_t stack, void *arg, UBaseType_t prio, TaskHandle_t *handle, BaseType_t core, "
+        "UBaseType_t caps);\n",
 }
 
 # (worker core or -1, split): sdkconfig.h

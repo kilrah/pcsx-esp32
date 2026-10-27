@@ -106,7 +106,7 @@ Memory Configuration
                 0x48006000       0x20 esp-idf/esp_stdio/libesp_stdio.a(stdio_vfs.c.obj)
                 0x48006000                console_write
  .text.console_write
-                0x48006020       0x20 esp-idf/p4_nano/libp4_nano.a(p4_nano_console.c.obj)
+                0x48006020       0x20 esp-idf/p4_nano/libp4_nano.a(p4_console.c.obj)
                 0x48006020                console_write
  .text          0x48007000       0x40 esp-idf/pcsx/libpcsx.a(cspace_rgb565_esp_pie.S.obj)
                 0x48007000                cspace_rgb565_pie
@@ -221,7 +221,7 @@ class PcSampleTest(unittest.TestCase):
         parts, functions, labels = pc_profile.summarize(runs[("", 0)], pc_profile.Map(MAP))
         names = sorted(labels[key][0] for key in functions)
         self.assertEqual(names, [".iram1.3@4ff41000 [timer.c.obj]",
-                                 "console_write [p4_nano_console.c.obj]",
+                                 "console_write [p4_console.c.obj]",
                                  "console_write [stdio_vfs.c.obj]",
                                  "do_samples_gauss.constprop.0 [spu.c.obj]",
                                  "write_chain.part.0 [psxbios.c.obj]"])

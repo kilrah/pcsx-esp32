@@ -26,7 +26,7 @@
 
 /* Below the LCD task, which shares CPU1. */
 #define THREAD_PRIO 4
-#define THREAD_STACK (16 * 1024)
+#define THREAD_STACK (6 * 1024)	/* about 2 KB used in game */
 /* The task watchdog needs the idle task of CPU1 to run. */
 #define YIELD_INTERVAL_US 1000000
 #if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1

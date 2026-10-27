@@ -209,7 +209,7 @@ class MemcardTest(unittest.TestCase):
         self.assertLess(start, state)
         stop = frontend.index("pcsx_memcard_stop();")
         self.assertLess(stop, frontend.index("retro_unload_game();", stop))
-        board = (REPO / "boards/p4_nano/p4_nano_board.c").read_text()
+        board = (REPO / "components/p4_shared/p4_board.c").read_text()
         game = board[board.index("void p4_game(const char *folder)"):]
         game = game[:game.index("\n}\n")]
         self.assertLess(game.index("pcsx_memcard_commit() != ESP_OK"),

@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* boards/p4_nano/p4_nano_boot.c: CPU1's start-up wait. Delays on CPU0 and
+/* components/p4_shared/p4_boot.c: CPU1's start-up wait. Delays on CPU0 and
    on CPU1 before its last init are one delay. CPU1's first delay after that
    init stays, reading the scheduler flag every 10 us, until CPU0 runs the
    scheduler, whichever core arrives first; then CPU1's delays are one delay
@@ -13,7 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "p4_nano_boot.c"
+#include "p4_boot.c"
 
 int mock_core, mock_errors;
 void *g_exc_frames[2];
@@ -68,7 +68,7 @@ static void cpu0_init(unsigned held, unsigned expected, esp_err_t result)
 {
     mock_core = 0;
     reset(0, held, 0);
-    assert(mock_init_p4_nano_cpu1_held.fn() == result);
+    assert(mock_init_p4_cpu1_held.fn() == result);
     assert(count == expected && mock_errors == (result != ESP_OK));
     for (unsigned i = 0; i < expected && i < 64; i++)
         assert(delays[i] == 10);
@@ -80,19 +80,19 @@ static void start_up(void)
     atomic_store(&cpu1_held, false);
     port_xSchedulerRunning[0] = 0;
     g_exc_frames[1] = NULL;
-    assert(mock_init_p4_nano_cpu1_waits.fn() == ESP_OK);
+    assert(mock_init_p4_cpu1_waits.fn() == ESP_OK);
 }
 
 int main(void)
 {
     static const uint32_t one[] = {100}, cpu0[] = {7}, held[] = {100, 10, 10, 10, 10};
 
-    assert(!strcmp(mock_init_p4_nano_cpu1_waits.stage, "SECONDARY")
-            && mock_init_p4_nano_cpu1_waits.cores == BIT(1)
-            && mock_init_p4_nano_cpu1_waits.priority == 999);
-    assert(!strcmp(mock_init_p4_nano_cpu1_held.stage, "SECONDARY")
-            && mock_init_p4_nano_cpu1_held.cores == BIT(0)
-            && mock_init_p4_nano_cpu1_held.priority == 999);
+    assert(!strcmp(mock_init_p4_cpu1_waits.stage, "SECONDARY")
+            && mock_init_p4_cpu1_waits.cores == BIT(1)
+            && mock_init_p4_cpu1_waits.priority == 999);
+    assert(!strcmp(mock_init_p4_cpu1_held.stage, "SECONDARY")
+            && mock_init_p4_cpu1_held.cores == BIT(0)
+            && mock_init_p4_cpu1_held.priority == 999);
 
     /* CPU1 during its own init: one delay, not held */
     delay_on(1, 100, 0, one, 1);

@@ -37,13 +37,13 @@ class AudioTest(unittest.TestCase):
 
     def test_player(self):
         self.build_and_run(["tools/tests/audio_play_test.c"],
-                           ["boards/p4_nano", "boards/p4_nano/include"],
+                           ["boards/p4_nano", "components/p4_shared", "components/p4_shared/include"],
                            ["-fsanitize=address,undefined"])
 
     def test_player_threads(self):
         """The writer and the player on two threads, with TSan."""
         self.build_and_run(["tools/tests/audio_play_test.c"],
-                           ["boards/p4_nano", "boards/p4_nano/include"],
+                           ["boards/p4_nano", "components/p4_shared", "components/p4_shared/include"],
                            ["-O1", "-pthread", "-fsanitize=thread"], ["threads"])
 
     def test_pacing(self):
@@ -86,7 +86,7 @@ class AudioTest(unittest.TestCase):
     def test_mute_setting(self):
         """Mute is read from settings.txt at start, saved by upkeep like the volume, and
         reaches only the DAC update: the queue writer and the pacing balance never see it."""
-        speaker = (REPO / "boards/p4_nano/p4_nano_audio.c").read_text()
+        speaker = (REPO / "components/p4_shared/p4_audio.c").read_text()
         self.assertIn('mute_saved = p4_setting_get("mute", text, sizeof(text)) && !strcmp(text, "on");',
                       speaker)
         self.assertIn('save("mute", mute ? "on" : "off");', speaker)
@@ -102,7 +102,7 @@ class AudioTest(unittest.TestCase):
     def test_speaker_off(self):
         """While off, the speaker task keeps the queue empty (test_player) and
         reports no stretch."""
-        speaker = (REPO / "boards/p4_nano/p4_nano_audio.c").read_text()
+        speaker = (REPO / "components/p4_shared/p4_audio.c").read_text()
         off = speaker[speaker.index("        if (!player->on)\n"):]
         off = off[:off.index("continue;")]
         self.assertIn("audio_player_idle(player, &queue);", off)

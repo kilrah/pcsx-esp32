@@ -3,13 +3,22 @@
  */
 
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/task.h"
 #include "pcsx_board.h"
 #include "pcsx_control.h"
 #include "pcsx_frontend.h"
 #include "sdkconfig.h"
 
-void app_main(void)
+/* The emulator runs in its own "main" task with the stack in PSRAM, which
+   leaves internal RAM to the 512 KB L2 cache. CD loading nests several large
+   directory and sector buffers. */
+#define MAIN_STACK (64 * 1024)
+
+static void psram_main(void *arg)
 {
+    (void)arg;
     ESP_ERROR_CHECK(pcsx_control_init());
     ESP_ERROR_CHECK(pcsx_board_init());
 #if CONFIG_PCSX_CORE_CHECK_ONLY
@@ -20,4 +29,13 @@ void app_main(void)
     ESP_ERROR_CHECK(pcsx_board_connect(game_path, sizeof(game_path)));
     ESP_ERROR_CHECK(pcsx_frontend_run(game_path));
 #endif
+    /* Frees the PSRAM stack and the TCB, which vTaskDelete() would not */
+    vTaskDeleteWithCaps(NULL);
+}
+
+void app_main(void)
+{
+    if (xTaskCreatePinnedToCoreWithCaps(psram_main, "main", MAIN_STACK, NULL, uxTaskPriorityGet(NULL), NULL,
+            0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+        abort();
 }

@@ -89,9 +89,9 @@ class MenuTest(unittest.TestCase):
             shutil.which("cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-Wno-unused-parameter", "-fsanitize=address,undefined", "-g",
             "-I" + str(root), *extra,
-            "-I" + str(REPO / "boards/p4_nano"),
+            "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
             "-I" + str(REPO / "components/p4_shared"),
-            "-I" + str(REPO / "boards/p4_nano/include"),
+            "-I" + str(REPO / "components/p4_shared/include"),
             "-I" + str(REPO / "components/p4_shared/include"),
             "-I" + str(REPO / "components/pcsx_platform/include"),
             str(REPO / "tools/tests" / source), *[str(REPO / path) for path in sources],
@@ -103,7 +103,7 @@ class MenuTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_ui(self):
         with tempfile.TemporaryDirectory() as directory:
-            binary = self.build(Path(directory), {}, "ui_test.c")
+            binary = self.build(Path(directory), {"sdkconfig.h": ""}, "ui_test.c")
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("PASS", result.stdout)
@@ -192,6 +192,19 @@ class MenuTest(unittest.TestCase):
             binary = self.build(Path(directory), HEADERS, "menu_test.c")
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_menu_virtual_pad(self):
+        """The same checks with the virtual pad built in, on a board without a
+        working panel, and the menu layers."""
+        headers = {**HEADERS, "sdkconfig.h": HEADERS["sdkconfig.h"]
+                   + "#define CONFIG_PCSX_P4_VIRTUAL_PAD 1\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            binary = self.build(Path(directory), headers, "menu_test.c",
+                                sources=UI_SOURCES + ["tools/tests/p4_no_touch.c"])
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("layers", result.stdout)
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_menu_with_control(self):

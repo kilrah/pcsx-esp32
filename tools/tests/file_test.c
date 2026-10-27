@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* p4_nano_file.c on host files; P4_NANO_FILE_ROOT is a temporary folder. */
+/* p4_file.c on host files; P4_FILE_ROOT is a temporary folder. */
 
 #include <assert.h>
 #include <stdarg.h>
@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "p4_nano_console.h"
+#include "p4_console.h"
 #include "pcsx_control.h"
 
 /* The frontend holds the game when hold_ok; data goes out only while held.
@@ -154,7 +154,7 @@ uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *bytes, uint32_t size)
     return ~crc;
 }
 
-#include "p4_nano_file.c"
+#include "p4_file.c"
 
 static void reset(void)
 {
@@ -174,7 +174,7 @@ static void write_file(const char *name, const uint8_t *bytes, size_t size)
     char full[PATH_BYTES];
     FILE *file;
 
-    snprintf(full, sizeof(full), "%s/%s", P4_NANO_FILE_ROOT, name);
+    snprintf(full, sizeof(full), "%s/%s", P4_FILE_ROOT, name);
     file = fopen(full, "wb");
     assert(file && fwrite(bytes, 1, size, file) == size && !fclose(file));
 }
@@ -183,7 +183,7 @@ static void make_dir(const char *name)
 {
     char full[PATH_BYTES];
 
-    snprintf(full, sizeof(full), "%s/%s", P4_NANO_FILE_ROOT, name);
+    snprintf(full, sizeof(full), "%s/%s", P4_FILE_ROOT, name);
     assert(!mkdir(full, 0755));
 }
 
@@ -207,20 +207,20 @@ int main(void)
 
     /* ls: entries with sizes, folders with a slash; no game stop. */
     reset();
-    p4_nano_file_command("ls");
-    snprintf(line, sizeof(line), "FILE_LS path=%s\n", P4_NANO_FILE_ROOT);
+    p4_file_command("ls");
+    snprintf(line, sizeof(line), "FILE_LS path=%s\n", P4_FILE_ROOT);
     assert(has(line) && has("FL - states/\n") && has("FL 0 empty.bin\n"));
     assert(has("FILE_LS_END count=2\n") && !holds);
     reset();
-    p4_nano_file_command("ls states/ps1/Game A");
+    p4_file_command("ls states/ps1/Game A");
     assert(has("FL 150000 Game A.state1\n") && has("FILE_LS_END count=1\n"));
 
     /* raw get: three chunks with their CRCs, then the whole CRC, while the
        game is held. */
     reset();
-    p4_nano_file_command("raw get states/ps1/Game A/Game A.state1");
+    p4_file_command("raw get states/ps1/Game A/Game A.state1");
     snprintf(line, sizeof(line), "FILE_BEGIN size=150000 chunk=65536 chunks=3 path=%s/%s\n",
-            P4_NANO_FILE_ROOT, "states/ps1/Game A/Game A.state1");
+            P4_FILE_ROOT, "states/ps1/Game A/Game A.state1");
     assert(has(line) && data_size == sizeof(state) && !memcmp(data, state, sizeof(state)));
     for (unsigned i = 0; i < 3; i++)
     {
@@ -241,7 +241,7 @@ int main(void)
        data as read; the last chunk stays as it is. Two chunks and their
        deflated copies. */
     reset();
-    p4_nano_file_command("get states/ps1/Game A/Game A.state1");
+    p4_file_command("get states/ps1/Game A/Game A.state1");
     for (unsigned i = 0; i < 2; i++)
     {
         snprintf(line, sizeof(line), "FILE_CHUNK index=%u offset=%u size=65536 crc=%08x "
@@ -262,14 +262,14 @@ int main(void)
     /* Absolute path; chunks 1 and 2 only; no whole CRC. */
     reset();
     snprintf(line, sizeof(line), "raw part 1 2 %s/states/ps1/Game A/Game A.state1",
-            P4_NANO_FILE_ROOT);
-    p4_nano_file_command(line);
+            P4_FILE_ROOT);
+    p4_file_command(line);
     assert(has("FILE_CHUNK index=1 offset=65536 ") && has("FILE_CHUNK index=2 offset=131072 "));
     assert(!has("index=0 ") && has("FILE_END\n") && !has("FILE_END crc"));
     assert(data_size == sizeof(state) - 65536 && !memcmp(data, state + 65536, data_size));
     assert(!has("deflate=") && !deflates);
     reset();
-    p4_nano_file_command("part 1 1 states/ps1/Game A/Game A.state1");
+    p4_file_command("part 1 1 states/ps1/Game A/Game A.state1");
     assert(has(" size=65536 ") && has(" deflate=32768\n") && !has("index=2 "));
     assert(data_size == 32768 && !memcmp(data, state + 65536, 32768) && deflates == 1);
 
@@ -277,27 +277,27 @@ int main(void)
        is from one 64 KiB buffer; the deflater is stopped (reset checks). */
     no_deflater = true;
     reset();
-    p4_nano_file_command("get states/ps1/Game A/Game A.state1");
+    p4_file_command("get states/ps1/Game A/Game A.state1");
     assert(!has("deflate=") && has("FILE_END crc=") && data_size == sizeof(state));
     assert(largest == 65536);
     no_deflater = false;
     fail_size = 4 * 65536;
     reset();
-    p4_nano_file_command("get states/ps1/Game A/Game A.state1");
+    p4_file_command("get states/ps1/Game A/Game A.state1");
     assert(!has("deflate=") && has("FILE_END crc=") && data_size == sizeof(state) && !deflates);
     fail_size = 0;
 
     /* A read that fails ends the transfer after the chunks before it, which
        were read ahead; the file shrinks once the game is held. */
     char shrunk[PATH_BYTES];
-    snprintf(shrunk, sizeof(shrunk), "%s/shrink.bin", P4_NANO_FILE_ROOT);
+    snprintf(shrunk, sizeof(shrunk), "%s/shrink.bin", P4_FILE_ROOT);
     shrink_name = shrunk;
     shrink = 70000;
     for (unsigned raw = 0; raw < 2; raw++)
     {
         write_file("shrink.bin", state, sizeof(state));
         reset();
-        p4_nano_file_command(raw ? "raw get shrink.bin" : "get shrink.bin");
+        p4_file_command(raw ? "raw get shrink.bin" : "get shrink.bin");
         assert(has("FILE_BEGIN size=150000 ") && has("FILE_CHUNK index=0 ") && !has("index=1 "));
         assert(has(raw ? "FD 65536\nFILE_ERROR read\n" : "FD 32768\nFILE_ERROR read\n"));
         assert(!has("FILE_END") && releases == 1);
@@ -306,7 +306,7 @@ int main(void)
 
     /* An empty file has no chunks. */
     reset();
-    p4_nano_file_command("get empty.bin");
+    p4_file_command("get empty.bin");
     assert(has("FILE_BEGIN size=0 chunk=65536 chunks=0 ") && has("FILE_END crc=00000000\n"));
     assert(holds == 1 && releases == 1);
 
@@ -314,7 +314,7 @@ int main(void)
        time): nothing sent, nothing to release. */
     hold_ok = false;
     reset();
-    p4_nano_file_command("get empty.bin");
+    p4_file_command("get empty.bin");
     assert(!strcmp(out, "FILE_ERROR busy\n") && holds == 1 && !releases);
     hold_ok = true;
 
@@ -326,12 +326,12 @@ int main(void)
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
     {
         reset();
-        p4_nano_file_command(bad[i]);
+        p4_file_command(bad[i]);
         assert(!strcmp(out, "FILE_ERROR path\n"));
     }
     reset();
-    snprintf(line, sizeof(line), "get %sx/empty.bin", P4_NANO_FILE_ROOT);
-    p4_nano_file_command(line);
+    snprintf(line, sizeof(line), "get %sx/empty.bin", P4_FILE_ROOT);
+    p4_file_command(line);
     assert(!strcmp(out, "FILE_ERROR path\n"));
 
     /* Missing files, folders, chunk ranges and usage. */
@@ -345,7 +345,7 @@ int main(void)
     for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]); i++)
     {
         reset();
-        p4_nano_file_command(errors[i][0]);
+        p4_file_command(errors[i][0]);
         assert(!strcmp(out, errors[i][1]));
     }
     const char *const usage[] = {"", "get", "get ", "part 0 0 empty.bin", "part 1 empty.bin",
@@ -353,7 +353,7 @@ int main(void)
     for (unsigned i = 0; i < sizeof(usage) / sizeof(usage[0]); i++)
     {
         reset();
-        p4_nano_file_command(usage[i]);
+        p4_file_command(usage[i]);
         assert(!strncmp(out, "FILE_ERROR use ", 15));
     }
     assert(!holds && !releases);

@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* p4_nano_cache.c under ThreadSanitizer: the GPU thread adds and removes
+/* p4_cache.c under ThreadSanitizer: the GPU thread adds and removes
    VRAM while other tasks check coverage, drop buffers and pause autoload.
    The lock is a mutex and the registers are atomic. MODE 0 checks
    coverage, 1 drops a buffer, 2 nests pauses. */
@@ -11,7 +11,7 @@
 #include <pthread.h>
 #include <stdio.h>
 
-#include "p4_nano_cache.c"
+#include "p4_cache.c"
 
 uint32_t mock_regs[16];
 static int ready, stop;
@@ -42,15 +42,15 @@ static void *task(void *arg)
     while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE))
     {
         if (MODE == 0)
-            assert(!p4_nano_cache_covers(other, 64));
+            assert(!p4_cache_covers(other, 64));
         else if (MODE == 1)
-            assert(p4_nano_cache_settle(ram, 64) == 0);
+            assert(p4_cache_settle(ram, 64) == 0);
         else
         {
-            assert(p4_nano_cache_pause());
-            assert(p4_nano_cache_pause());
-            p4_nano_cache_resume();
-            p4_nano_cache_resume();
+            assert(p4_cache_pause());
+            assert(p4_cache_pause());
+            p4_cache_resume();
+            p4_cache_resume();
         }
     }
     return NULL;

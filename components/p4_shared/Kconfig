@@ -22,4 +22,197 @@ config PCSX_P4_MENU
         over it: resume, state slots, reset, the game list and settings.
         Without it, home answers busy and the buttons go to the game.
 
+config PCSX_P4_VIRTUAL_PAD
+    bool
+    help
+        Touch virtual pad: touch input in the console and the game, the pad
+        menu items and settings, the menu layers and the I2C bus shared with
+        the codec. Boards with a touch panel select it.
+
+config PCSX_P4_GAME_DIR
+    string "Game folder in /sdcard/roms"
+    default ""
+    help
+        Loads the first CUE file in this folder. When empty, loads the
+        first CUE file by path in /sdcard/roms and its folders.
+
+choice PCSX_P4_DCACHE_AUTOLOAD
+    prompt "L1 data cache autoload"
+    default PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
+    help
+        Accesses in the chosen PSRAM areas load the next cache lines.
+        When VRAM is covered, VRAM fills by the PPA pause it. SD reads and
+        screen captures drop lines loaded during the DMA.
+
+config PCSX_P4_DCACHE_AUTOLOAD_OFF
+    bool "Off"
+
+config PCSX_P4_DCACHE_AUTOLOAD_RAM
+    bool "PS1 RAM"
+
+config PCSX_P4_DCACHE_AUTOLOAD_RAM_VRAM
+    bool "PS1 RAM and VRAM"
+
+config PCSX_P4_DCACHE_AUTOLOAD_PSRAM
+    bool "All PSRAM"
+
+config PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
+    bool "PSRAM except VRAM"
+
+endchoice
+
+config PCSX_P4_CONVERT_DMA
+    bool "Convert 15-bit frames with the BitScrambler"
+    depends on PCSX_GPU_THREAD_VOUT
+    default y
+    help
+        The GPU thread converts the rows of 15-bit frames with the
+        BitScrambler (a GDMA loopback) and waits for it, instead of the CPU.
+        Frames with 24-bit color, the 640 or 512 to 320 pick, odd widths or
+        rows that wrap at the right edge of VRAM keep the CPU convert. The
+        first frame runs a check against the CPU convert; a failed check
+        keeps the CPU. Needs IDF v6.1 (private GDMA calls); other versions
+        keep the CPU.
+
+config PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
+    bool "Add VRAM while the GPU limits the frame rate"
+    depends on PCSX_P4_DCACHE_AUTOLOAD_RAM || PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
+    depends on PCSX_GPU_THREAD_VOUT
+    default y
+    help
+        The GPU thread adds VRAM to the autoload areas while the emulator
+        waits for it, and takes it out when the emulator does not wait and
+        CPU1 has idle time again (see the README). VRAM fills by the PPA
+        pause autoload while VRAM is covered.
+
+config PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY
+    bool "Load next lines on misses only"
+    depends on !PCSX_P4_DCACHE_AUTOLOAD_OFF
+    default n
+    help
+        Without it, hits in an autoload area also load the next lines.
+
+choice PCSX_P4_SOURCE_BUFFER
+    prompt "Converted frame buffer size"
+    default PCSX_P4_SOURCE_BUFFER_PS1_MAX
+    help
+        The PSRAM buffers frames are converted into before scaling.
+
+config PCSX_P4_SOURCE_BUFFER_PS1_MAX
+    bool "The largest PS1 frame (640x512)"
+
+config PCSX_P4_SOURCE_BUFFER_PANEL
+    bool "The largest frame for the panel"
+    help
+        368x256 on a 320x240 panel, whose frontend halves hires frames:
+        saves 912 KiB of PSRAM. 640x512 on wider panels. A larger frame is
+        not shown and is logged.
+
+config PCSX_P4_SOURCE_BUFFER_CUSTOM
+    bool "Set the size"
+
+endchoice
+
+config PCSX_P4_SOURCE_BUFFER_WIDTH
+    int "Converted frame buffer width"
+    depends on PCSX_P4_SOURCE_BUFFER_CUSTOM
+    range 320 640
+    default 640
+
+config PCSX_P4_SOURCE_BUFFER_HEIGHT
+    int "Converted frame buffer height"
+    depends on PCSX_P4_SOURCE_BUFFER_CUSTOM
+    range 240 512
+    default 512
+
+config PCSX_P4_PANIC_RECORDS
+    bool "Print error records at a panic"
+    default n
+    help
+        For diagnosis. Before the panic report, prints the L2 memory, TCM,
+        bus, cache access failure and MSPI error records. Uses about 0.5 KiB
+        of IRAM and 0.6 KiB of DRAM.
+
+config PCSX_P4_OUTPUT_NO_DROP
+    bool "Keep every frame converted on CPU1"
+    depends on PCSX_GPU_THREAD_VOUT
+    default n
+    help
+        For checking output. Conversion waits for a free source buffer and
+        a frame waits for the panel to take the previous one, so emulation
+        slows to the panel rate.
+
+config PCSX_P4_AUDIO
+    bool "Play sound on the speaker"
+    default y
+    help
+        ES8311 DAC (I2C0 SDA 7, SCL 8, address 0x18) and NS4150B amplifier
+        (enable GPIO 53) on I2S0 (MCLK 13, BCLK 12, WS 10, DOUT 9), 44100 Hz.
+        Turns on frame pacing by default. Measurement configurations turn it
+        off.
+
+config PCSX_P4_AUDIO_CODEC_OPTIONAL
+    bool "Keep the I2S output without a codec"
+    depends on PCSX_P4_AUDIO
+    default n
+    help
+        When no codec answers on I2C, the player and the I2S output stay
+        enabled without a DAC; mute and volume changes are skipped.
+
+config PCSX_P4_AUDIO_VOLUME_DB
+    int "Speaker volume at first boot (dB)"
+    depends on PCSX_P4_AUDIO
+    range -60 0
+    default -18
+    help
+        The DAC volume until a volume is saved in /sdcard/settings.txt.
+        The core mix is 6 dB lower to avoid clipping.
+
+config PCSX_P4_AUDIO_HIGH_PASS
+    bool "Speaker high-pass filter"
+    depends on PCSX_P4_AUDIO
+    default n
+    help
+        A second-order Butterworth high-pass on the speaker sound. Small
+        speakers distort on notes they cannot play.
+
+config PCSX_P4_AUDIO_HIGH_PASS_HZ
+    int "Speaker high-pass corner (Hz)"
+    depends on PCSX_P4_AUDIO_HIGH_PASS
+    range 100 1000
+    default 300
+
+choice PCSX_P4_AUDIO_STRETCH
+    prompt "When the game cannot keep up"
+    depends on PCSX_P4_AUDIO
+    default PCSX_P4_AUDIO_STRETCH_WSOLA
+    help
+        The stretch at boot until one is saved in /sdcard/settings.txt. The
+        console command "audio stretch" changes it.
+
+config PCSX_P4_AUDIO_STRETCH_WSOLA
+    bool "Play up to 2.5 times longer, same pitch"
+    help
+        When the game runs slower than real time, the player stretches the
+        sound by up to 2.5 times with WSOLA on CPU1, so it keeps the game's
+        speed and pitch with some echo. Fades at each start and shortage.
+
+config PCSX_P4_AUDIO_STRETCH_RATE
+    bool "Play up to 6% slower"
+    help
+        Below 90 ms of queued sound, the player reads up to 6% slower, so
+        pitch falls instead of sound stopping.
+
+config PCSX_P4_AUDIO_STRETCH_OFF
+    bool "Play unchanged"
+    help
+        After a shortage, sound waits until 100 ms are queued again.
+
+endchoice
+
+config PCSX_SD_LDO_CHAN
+    int "On-chip LDO channel for SD power (-1 for none)"
+    range -1 4
+    default 4
+
 endmenu

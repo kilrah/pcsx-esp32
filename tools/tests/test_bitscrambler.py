@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Midworld Kim
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""boards/p4_nano/bgr555_rgb565.bsasm against to_rgb565() of
+"""components/p4_shared/bgr555_rgb565.bsasm against to_rgb565() of
 components/pcsx/cspace/cspace_rgb565.c, for every 16-bit value in both
 halves of a word: as its set lines read, and as IDF's bsasm.py assembles it
 when IDF_PATH is set."""
@@ -16,7 +16,7 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[2]
-PROGRAM = REPO / "boards/p4_nano/bgr555_rgb565.bsasm"
+PROGRAM = REPO / "components/p4_shared/bgr555_rgb565.bsasm"
 
 
 def to_rgb565(word):

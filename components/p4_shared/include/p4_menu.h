@@ -21,16 +21,20 @@ bool p4_menu_input(uint16_t buttons);
 void p4_menu_close(void);
 /* True while open; then p4_menu_tick() runs about every 20 ms. */
 bool p4_menu_active(void);
+/* With CONFIG_PCSX_P4_VIRTUAL_PAD, any task: true from opening until the
+   touch pad was cancelled at close. */
+bool p4_menu_touch_blocked(void);
 /* Key repeat, scrolling names and save or load results */
 void p4_menu_tick(void);
 /* Logs "Menu open, page=NAME item=NAME slot=N" while open. */
 void p4_menu_status(void);
 
-/* The main task at boot, before the console: reads the frameskip and the
-   stall choice from /sdcard/settings.txt (only from a mounted card). */
+/* The main task at boot, before the console: reads the frameskip, the
+   stall choice and, with touch, the virtual pad choices from
+   /sdcard/settings.txt (only from a mounted card). */
 void p4_menu_init(void);
-/* The frontend task between frames: saves a changed frameskip or stall
-   choice, outside measured ranges. */
+/* The frontend task between frames: saves a changed frameskip, stall or
+   virtual pad choice, outside measured ranges. */
 void p4_menu_upkeep(void);
 
 #endif

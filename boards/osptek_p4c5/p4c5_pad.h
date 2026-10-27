@@ -1,0 +1,36 @@
+/* Copyright (C) 2026 Midworld Kim
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#ifndef P4C5_PAD_H
+#define P4C5_PAD_H
+
+#include <stdint.h>
+#include "esp_err.h"
+
+/* Before the first draw; the LCD task and the scale's caller share the pad. */
+void p4c5_pad_init(void);
+/* The game picture in the shown panel (in pixels) and the source block that
+   fills it; scales in 1/16 steps. */
+struct p4c5_pad_map
+{
+    unsigned in_x, in_y, in_w, in_h;
+    unsigned out_x, out_y, scale_x, scale_y;
+};
+/* Blends the pad parts over the game into the RGB565 source frame
+   (pic_w x pic_h, bytes long) before its scale, at the source size; pictures
+   per map are kept until the pad changes. */
+esp_err_t p4c5_pad_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
+        const struct p4c5_pad_map *map, uint32_t state, unsigned opacity);
+/* Blends inside the native rectangle [x0, x1) x [y0, y1); pixels outside
+   remain untouched. */
+esp_err_t p4c5_pad_draw(uint16_t *frame, uint32_t state, unsigned opacity,
+        unsigned x0, unsigned x1, unsigned y0, unsigned y1);
+void p4c5_pad_shutdown(void);
+/* PSRAM the pad allocates at its first draw */
+size_t p4c5_pad_bytes(void);
+/* 25, 50 or 100 percent; other values are ignored. A change calls changed. */
+unsigned p4c5_pad_opacity(void);
+void p4c5_pad_set_opacity(unsigned percent, void (*changed)(void));
+
+#endif

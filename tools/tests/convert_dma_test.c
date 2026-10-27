@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* p4_nano_convert.c with mock GDMA and BitScrambler calls: the loopback
+/* p4_convert.c with mock GDMA and BitScrambler calls: the loopback
    converts the mounted TX rows into the mounted RX rows with the C convert
    when the BitScrambler starts. esp_cache_msync() keeps the IDF v6.1 rules
    (M2C on whole cache lines, no UNALIGNED with M2C) and records the order:
@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "p4_nano_convert.c"
+#include "p4_convert.c"
 
 #define LINE 64
 
@@ -63,7 +63,7 @@ size_t esp_cache_get_line_size_by_addr(const void *addr)
 }
 
 /* As if autoload covers the output: the drop with autoload paused */
-esp_err_t p4_nano_cache_settle(void *addr, size_t size)
+esp_err_t p4_cache_settle(void *addr, size_t size)
 {
     return esp_cache_msync(addr, size, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
 }

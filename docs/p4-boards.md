@@ -2,7 +2,7 @@
 
 - Details of the P4 board builds, devices, menu, console and host tools.
 
-- Build with `PCSX_BOARD=p4_nano`. The default board is `espemu`.
+- P4 Nano: build with `PCSX_BOARD=p4_nano`. The default board is `espemu`.
   - Other boards keep their configuration in `<build dir>/sdkconfig`.
   - Defaults: `sdkconfig.defaults` and `sdkconfig.p4_nano.defaults`.
 
@@ -22,12 +22,29 @@ idf.py -B build-wt9234 -D PCSX_BOARD=p4_nano \
 ```
 
 - For faster flashing, add `-b 2000000` after `-p PORT`.
-- The P4 Nano uses a 4 MiB app partition in `partitions_p4_nano.csv`.
+- The L2 cache is 512 KB with 128-byte lines (`sdkconfig.p4_nano.defaults`).
+  - The bootloader sets the same size. After a change of the L2 size, flash
+    the bootloader, the partition table and the app together. `idf.py flash`
+    does. With built files only:
 
-- SD card: FAT, SDMMC slot 0, powered by on-chip LDO channel 4 through a
-  switch on GPIO45 (high: off).
-  - A card init failure (timeout, bad response or CRC) turns the card off
-    for 500 ms with its pins low, then tries again; three attempts in all.
+```sh
+esptool --chip esp32p4 -p PORT write-flash \
+  0x2000 build-p4/bootloader/bootloader.bin \
+  0x8000 build-p4/partition_table/partition-table.bin \
+  0x10000 build-p4/pcsx_esp32.bin
+```
+
+  - Internal RAM keeps static data, the hottest code and the heap. The
+    emulator task's 64 KiB stack, cold emulator data and the LCD, output and
+    MDEC task stacks are in PSRAM.
+- The P4 boards use a 4 MiB app partition in `partitions_p4_nano.csv`.
+
+- SD card: FAT, SDMMC slot 0. On the P4 Nano it is powered
+  by on-chip LDO channel 4 through a switch on GPIO45 (high: off); on the
+  P4C5 by the carrier's 3.3 V rail.
+  - A card init failure (timeout, bad response or CRC) holds the card pins
+    low during the retry. There are three attempts in all. On the P4 Nano
+    the card is off for 500 ms before each retry.
   - Without a mounted card the LCD shows `SD card unavailable`. The console
     command `sd retry` tries again and then starts the game. Settings are
     read and saved only on a mounted card, so after a later mount the
@@ -46,7 +63,8 @@ idf.py -B build-wt9234 -D PCSX_BOARD=p4_nano \
   - Files opened for reading keep a map of their clusters (1 KiB each), so a
     far seek in a disc image reads no FAT sectors. A file in more than 127
     fragments seeks as before.
-- LCD: ST7789 320x240 on SPI2 (SCLK 20, MOSI 21, CS 5, DC 26, RST 25, BL 32).
+- P4 Nano LCD: ST7789 320x240 on SPI2 (SCLK 20, MOSI 21, CS 5, DC 26, RST 25,
+  BL 32).
   - SPI clock, color order, inversion, and rotation are under
     "PCSX P4 Nano" in menuconfig. The SPI clock defaults to 80 MHz.
   - The core outputs RGB565 and halves 512/640-pixel-wide and interlaced frames.
@@ -64,8 +82,8 @@ idf.py -B build-wt9234 -D PCSX_BOARD=p4_nano \
     finish before reusing the buffer.
   - Three panel buffers rotate. A task on CPU1 sends the newest frame,
     so emulation does not wait for the SPI.
-- Speaker: ES8311 DAC and NS4150B amplifier (`CONFIG_PCSX_P4_AUDIO`, default
-  on).
+- Speaker (P4 Nano and P4C5, same pins): ES8311 DAC and NS4150B amplifier
+  (`CONFIG_PCSX_P4_AUDIO`, default on).
   - I2C0 SDA 7, SCL 8 (address 0x18); I2S0 MCLK 13, BCLK 12, WS 10, DOUT 9;
     amplifier enable GPIO 53.
   - 44100 Hz, the SPU's rate, with MCLK from the APLL. The boot log prints
@@ -187,7 +205,8 @@ idf.py -B build-wt9234 -D PCSX_BOARD=p4_nano \
     time, in request order.
   - Disable `CONFIG_PCSX_P4_OSD_BLEND` to use black bars instead.
   - Disable `CONFIG_PCSX_P4_OSD` to measure without the overlay.
-- Serial commands: send one command per line at 2000000 baud by default.
+- Serial commands: send one command per line. The UART console on the
+  P4 Nano and P4C5 runs at 2000000 baud by default.
   - ROM output stays at 115200. Second-stage output uses the flashed
     bootloader's rate; app-only flashing leaves that rate unchanged.
   - `stop`: finish the current frame and pending GPU work, then sleep
@@ -311,9 +330,15 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     Volume in 3 dB steps and Mute On or Off (A or Left/Right; with a speaker).
     CPU Stalls On (default) or Off:
     Off skips CPU and GTE waits and can change game timing. Interlace, for
-    480-line frames: Progressive (line pairs averaged into the 240 lines),
-    Discard (the even field, default) or Bob (the field just drawn, at its
-    own position); `interlace=progressive|discard|bob`.
+    480-line frames: Progressive (both fields each frame, 480 lines),
+    Discard (the even field as 240 lines), Bob (the field just drawn as 240
+    lines at its own position) or Weave (VRAM as it is, 480 lines); the P4
+    Nano has Progressive (line pairs averaged into its 240 lines), Discard
+    (default) and Bob, the OSPTEK P4C5 all four (Bob by default);
+    `interlace=progressive|discard|bob|weave`. Virtual Pad
+    On or Off (default) and Pad Opacity 25% (default), 50% or 100%, with a
+    touch panel (OSPTEK P4C5); `virtual_pad=off|on`,
+    `virtual_pad_opacity=25|50|100`.
     Changes apply at once.
     `/sdcard/settings.txt` keeps `frameskip=off|auto|1-9`,
     `frameskip_threshold=N` and `stalls=on|off`, saved between frames after

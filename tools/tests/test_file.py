@@ -33,9 +33,9 @@ class FileTest(unittest.TestCase):
             build = subprocess.run([
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-parameter", "-fsanitize=address,undefined", "-g",
-                f'-DP4_NANO_FILE_ROOT="{sd}"', "-I" + str(root),
-                "-I" + str(REPO / "boards/p4_nano"),
-                "-I" + str(REPO / "boards/p4_nano/include"),
+                f'-DP4_FILE_ROOT="{sd}"', "-I" + str(root),
+                "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
+                "-I" + str(REPO / "components/p4_shared/include"),
                 "-I" + str(REPO / "components/p4_shared/include"),
                 "-I" + str(REPO / "components/pcsx_platform/include"),
                 str(REPO / "tools/tests/file_test.c"), "-o", str(binary),

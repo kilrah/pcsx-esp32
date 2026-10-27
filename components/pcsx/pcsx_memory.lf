@@ -44,12 +44,12 @@ entries:
         rv32rec:rec_t1_count (pcsx_extram_bss)
         rv32rec:rec_t1_no (pcsx_extram_bss)
 
-# Hot CPU0 C functions in internal RAM.
+# Hot CPU0 C functions in internal RAM: the most sampled time per byte. With
+# a 512 KB L2 cache, internal RAM keeps little room for code.
 # Local copies (names with a suffix) need their section names.
 [sections:pcsx_hot_iram_local]
 entries:
     .text.do_samples_simple.constprop.0
-    .text.FeedXA.part.0
 
 [scheme:pcsx_hot_iram_local]
 entries:
@@ -59,77 +59,69 @@ entries:
 archive: libpcsx.a
 entries:
     gpu_async:gpu_async_dma_chain (noflash_text)
-    rv32rec_gte:rtps_lm0 (noflash_text)
-    rv32rec_gte:rtpt_lm0 (noflash_text)
-    spu:do_samples (noflash_text)
     spu (pcsx_hot_iram_local)
-    rv32rec_gte:mvmva_0110 (noflash_text)
-    rv32rec_gte:mvmva_1110 (noflash_text)
-    rv32rec_gte:mvmva_0100 (noflash_text)
-    rv32rec_gte:mvmva_1010 (noflash_text)
-    gte:gteNCLIP (noflash_text)
     rv32rec:irq_check (noflash_text)
     rv32rec:find_block (noflash_text)
-    spu:decode_block (noflash_text)
     spu:do_decode_bufs (noflash_text)
     rv32rec:mem_done (noflash_text)
-    rv32rec:load_lhu (noflash_text)
     rv32rec:budget_set (noflash_text)
-    psxdma:psxDma6 (noflash_text)
-    psxmem:psxMemRead16 (noflash_text)
     rv32rec:enter (noflash_text)
     rv32rec:walk_links (noflash_text)
     psxevents:irq_test (noflash_text)
-    rv32rec:rec_execute (noflash_text)
-    r3000a:psxBranchTest (noflash_text)
-    psxmem:psxMemRead32 (noflash_text)
-    psxinterpreter:execIOne (noflash_text)
-    rv32rec:cop2_mtc2 (noflash_text)
-    gte:gteDPCS_sf1lm0 (noflash_text)
-    psxhw:psxHwRead16 (noflash_text)
-    gte:gteGPF_sf1lm0 (noflash_text)
-    rv32rec:run_units (noflash_text)
-    rv32rec:run_code (noflash_text)
-    rv32rec:run_step (noflash_text)
-    psxinterpreter:psxHLE (noflash_text)
-    psxcounters:psxRcntUpdate (noflash_text)
-    rv32rec_gte:ncct_lm1 (noflash_text)
-    rv32rec_gen:emit_jump (noflash_text)
-    rv32rec_gen:emit_op13 (noflash_text)
-    psxbios:DeliverEvent (noflash_text)
-    rv32rec:block_at (noflash_text)
-    psxhw:psxHwWrite16 (noflash_text)
-    decode_xa:xa_decode_data (noflash_text)
-    psxbios:psxBiosException (noflash_text)
+    if PCSX_IRAM_MORE_HOT = y:
+        rv32rec_gte:mvmva_0110 (noflash_text)
+        spu:decode_block (noflash_text)
 
-# Hot CPU1 GPU code in internal RAM.
+# Hot CPU1 GPU code in internal RAM, as above.
 [mapping:pcsx_gpu_iram]
 archive: libpcsx.a
 entries:
     unai_poly_rows (noflash_text)
-    unai_poly_gt (noflash_text)
-    unai_poly_rows_il (noflash_text)
-    unai_poly_gt_il (noflash_text)
     unai_poly_esp_pie (noflash_text)
     unai_poly:unai_poly_fill (noflash_text)
-    unai_poly:span_blend (noflash_text)
-    gpulib_if:_Z13gpuDrawPolyFTILb0EEv8PtrUnionPFvRK10gpu_unai_tP6le16_tmlEm8PolyType (noflash_text)
-    gpulib_if:_Z13gpuDrawPolyFTILb1EEv8PtrUnionPFvRK10gpu_unai_tP6le16_tmlEm8PolyType (noflash_text)
-    gpulib_if:_Z13gpuPolySpanFnILi32EEvRK10gpu_unai_tP6le16_tml (noflash_text)
-    gpulib_if:_Z13gpuPolySpanFnILi577EEvRK10gpu_unai_tP6le16_tml (noflash_text)
-    gpulib_if:_Z12gpuDrawPolyFILb0EEv8PtrUnionPFvRK10gpu_unai_tP6le16_tmlEm8PolyType (noflash_text)
-    gpulib_if:_Z12gpuDrawPolyFILb1EEv8PtrUnionPFvRK10gpu_unai_tP6le16_tmlEm8PolyType (noflash_text)
-    gpulib_if:_Z13gpuPolySpanFnILi34EEvRK10gpu_unai_tP6le16_tml (noflash_text)
-    gpulib_if:_ZL20polyInitVertexBufferP10PolyVertex8PtrUnion8PolyTypem (noflash_text)
     unai_poly:lit_use_table (noflash_text)
-    gpulib_if:_Z13gpuSetTexturet (noflash_text)
-    gpulib_if:_Z17gpuSpriteDriverFnILi33EEvP6le16_tmPKhRK16gpu_unai_inner_t (noflash_text)
-    gpulib_if:_ZL15polyUseTrianglePK10PolyVertexiPS1_RlS3_ (noflash_text)
     unai_poly:unai_poly_ft (noflash_text)
     unai_poly:unai_poly_ft_lit (noflash_text)
+    gpulib_if:_Z13gpuPolySpanFnILi577EEvRK10gpu_unai_tP6le16_tml (noflash_text)
+    gpulib_if:_Z17gpuSpriteDriverFnILi33EEvP6le16_tmPKhRK16gpu_unai_inner_t (noflash_text)
     gpulib_if:_Z12PolySpanPortILi555EEvRK10gpu_unai_tP6le16_tml (noflash_text)
+    gpulib_if:_ZL20polyInitVertexBufferP10PolyVertex8PtrUnion8PolyTypem (noflash_text)
     gpulib_if:_Z13gpuPolySpanFnILi659EEvRK10gpu_unai_tP6le16_tml (noflash_text)
-    unai_poly:unai_poly_gt (noflash_text)
-    gpulib_if:_ZL12logicalReadsllll (noflash_text)
-    unai_poly:gouraud_pie (noflash_text)
-    unai_poly:unai_poly_gouraud_d (noflash_text)
+    gpulib_if:_Z13gpuSetTexturet (noflash_text)
+    if PCSX_IRAM_MORE_HOT = y:
+        unai_poly_gt (noflash_text)
+        unai_poly:span_blend (noflash_text)
+        gpulib_if:_ZL15polyUseTrianglePK10PolyVertexiPS1_RlS3_ (noflash_text)
+
+# Data used rarely or outside the frame loop in PSRAM: CD state and buffers,
+# frontend and interpreter data, the MDEC boot check buffers.
+[mapping:pcsx_cold_bss]
+archive: libpcsx.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        cdrom (pcsx_extram_bss)
+        cdriso (pcsx_extram_bss)
+        libretro (pcsx_extram_bss)
+        psxinterpreter (pcsx_extram_bss)
+        mdec_rgb24 (pcsx_extram_bss)
+
+# State file paths and buffers.
+[mapping:pcsx_state_bss]
+archive: libmain.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        pcsx_state (pcsx_extram_bss)
+
+# HLE BIOS data: used at every exception, internal when there is room.
+[mapping:pcsx_bios_bss]
+archive: libpcsx.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y && PCSX_IRAM_MORE_HOT = n:
+        psxbios (pcsx_extram_bss)
+
+# Profile tables (diagnostics).
+[mapping:pcsx_profile_bss]
+archive: libpcsx_platform.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        pcsx_profile (pcsx_extram_bss)
