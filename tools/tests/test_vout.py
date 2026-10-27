@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[2]
 HEADERS = {
     "sdkconfig.h": "#define CONFIG_PCSX_GPU_THREAD 1\n#define CONFIG_PCSX_GPU_THREAD_VOUT 1\n#define CONFIG_PCSX_VIDEO_RGB565 1\n"
         "#define CONFIG_PCSX_VIDEO_OUTPUT 1\n",
-    "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n",
+    "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_ERR_INVALID_ARG 0x102\n",
     "esp_cpu.h": "",
     "esp_log.h": "#define ESP_LOGI(...) ((void)0)\n",
     "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",

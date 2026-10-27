@@ -20,7 +20,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "libretro.h"
+#include "pcsx_board.h"
 #include "pcsx_memcard.h"
+#include "pcsx_png.h"
 #include "pcsx_sleep.h"
 
 #define CHUNK_BYTES 65536
@@ -319,10 +321,11 @@ static esp_err_t slot_path(unsigned slot, char *path, size_t capacity)
 {
     if (!base_path[0])
         return ESP_ERR_NOT_SUPPORTED;
-    if (slot > 9)
+    if (slot > PCSX_STATE_AUTO_SLOT)
         return ESP_ERR_INVALID_ARG;
-    int n = slot ? snprintf(path, capacity, "%s%u", base_path, slot)
-                 : snprintf(path, capacity, "%s", base_path);
+    int n = slot == PCSX_STATE_AUTO_SLOT ? snprintf(path, capacity, "%s.auto", base_path)
+            : slot ? snprintf(path, capacity, "%s%u", base_path, slot)
+                   : snprintf(path, capacity, "%s", base_path);
     return n > 0 && (size_t)n < capacity ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
@@ -353,7 +356,59 @@ esp_err_t pcsx_state_init(const char *game, const char *base)
     return ESP_OK;
 }
 
-esp_err_t pcsx_state_save(unsigned slot)
+/* <state>.png for the state of checksum crc, in place only once complete:
+   .tmp, then the old picture to .bak. Read as the state: the file, else
+   its .bak. A picture that fails removes the old one, which names an older
+   state. */
+static void save_picture(const char *path, uint32_t crc, const uint8_t *rgb)
+{
+    char picture[PCSX_STATE_PATH_BYTES + 4], temp[PCSX_STATE_PATH_BYTES + 8];
+    char backup[PCSX_STATE_PATH_BYTES + 8];
+    /* rows, deflated rows, file */
+    uint8_t *buffer = rgb ? heap_caps_malloc(2 * PCSX_PNG_RAW_BYTES + PCSX_PNG_FILE_MAX,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
+    bool valid = buffer != NULL;
+
+    snprintf(picture, sizeof(picture), "%s.png", path);
+    snprintf(temp, sizeof(temp), "%s.tmp", picture);
+    snprintf(backup, sizeof(backup), "%s.bak", picture);
+    if (valid)
+    {
+        uint8_t *raw = buffer, *deflated = buffer + PCSX_PNG_RAW_BYTES;
+        uint8_t *out = deflated + PCSX_PNG_RAW_BYTES;
+
+        pcsx_png_rows(rgb, raw);
+        size_t deflated_size = pcsx_board_deflate(raw, PCSX_PNG_RAW_BYTES, deflated);
+        size_t size = pcsx_png_encode(raw, deflated, deflated_size, crc, out);
+        FILE *file = fopen(temp, "wb");
+        valid = file && fwrite(out, 1, size, file) == size && fflush(file) == 0
+                && fsync(fileno(file)) == 0;
+        if (file && fclose(file) != 0)
+            valid = false;
+        heap_caps_free(buffer);
+    }
+    if (valid && exists(picture))
+    {
+        if (exists(backup) && remove(backup) != 0)
+            valid = false;
+        if (valid)
+            valid = rename(picture, backup) == 0;
+    }
+    if (valid)
+        valid = rename(temp, picture) == 0;
+    remove(backup);
+    if (valid)
+        ESP_LOGI(TAG, "State picture saved: %s", picture);
+    else
+    {
+        remove(temp);
+        remove(picture);
+        if (rgb)
+            ESP_LOGW(TAG, "State picture not saved: %s", picture);
+    }
+}
+
+esp_err_t pcsx_state_save(unsigned slot, const uint8_t *picture)
 {
     char path[PCSX_STATE_PATH_BYTES], temp[PCSX_STATE_PATH_BYTES + 4];
     char backup[PCSX_STATE_PATH_BYTES + 4];
@@ -408,6 +463,9 @@ esp_err_t pcsx_state_save(unsigned slot)
     {
         remove(backup);
         ESP_LOGI(TAG, "State saved: %s", path);
+        /* The old picture stays with the old state until this one is in
+           place: it names that state's checksum. */
+        save_picture(path, s.crc, picture);
     }
     else
         remove(temp);

@@ -108,4 +108,12 @@ config PCSX_STATE_LOAD_SLOT
         Requires board state storage. A missing or invalid slot is logged
         and the game starts normally.
 
+config PCSX_STATE_AUTO
+    bool "Automatic state save and load"
+    default y
+    help
+        With the board settings on, saves the auto state slot when the game
+        is changed and loads it at boot. PCSX_STATE_LOAD_SLOT wins over the
+        boot load. Off: neither runs, whatever the settings say.
+
 endmenu

@@ -5,7 +5,8 @@
 /* components/p4_shared/p4_settings.c on a host file (SETTINGS_PATH): a new
    file, a changed key with other lines kept, CRLF lines, a last line
    without a line break, long lines, values that do not fit, a failed
-   write that keeps the old file, and no access without a mounted card. */
+   write that keeps the old file, no access without a mounted card, and
+   several keys in one write (the Wi-Fi network). */
 
 #include <assert.h>
 #include <stdio.h>
@@ -113,6 +114,34 @@ int main(void)
     /* A value that does not fit is not returned cut. */
     put("volume=-123456789012345678\n");
     assert(!get("volume"));
+
+    /* Several keys in one write: present ones in place, missing ones last */
+    put("wifi_password=old\r\nvolume=-3\r\n");
+    const struct p4_setting both[] = {{"wifi_ssid", "Home Net"}, {"wifi_password", "pa=ss"}};
+    assert(p4_settings_set(both, 2));
+    expect("wifi_password=pa=ss\r\nvolume=-3\r\nwifi_ssid=Home Net\r\n");
+    put("a=1");
+    assert(p4_settings_set(both, 2));
+    expect("a=1\nwifi_ssid=Home Net\nwifi_password=pa=ss\n");
+    assert(!p4_settings_set(both, 0) && !p4_settings_set(both, P4_SETTINGS_MAX + 1));
+
+    /* The Wi-Fi network: a key must be 64 characters; empty values clear. */
+    struct p4_settings_wifi wifi = {"Cafe", "", ""}, read;
+    memset(wifi.psk, 'a', 64);
+    put("volume=-3\n");
+    assert(p4_settings_set_wifi(&wifi));
+    expect("volume=-3\nwifi_ssid=Cafe\nwifi_password=\nwifi_psk="
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+    p4_settings_wifi(&read);
+    assert(!strcmp(read.ssid, "Cafe") && !read.password[0] && !strcmp(read.psk, wifi.psk));
+    put("wifi_ssid=Cafe\nwifi_psk=abc\n");
+    p4_settings_wifi(&read);
+    assert(!strcmp(read.ssid, "Cafe") && !read.password[0] && !read.psk[0]);
+    memset(&wifi, 0, sizeof(wifi));
+    assert(p4_settings_set_wifi(&wifi));
+    expect("wifi_ssid=\nwifi_psk=\nwifi_password=\n");
+    p4_settings_wifi(&read);
+    assert(!read.ssid[0] && !read.password[0] && !read.psk[0]);
 
     /* A temporary file that cannot be made keeps the old file. */
     put("volume=-3\n");

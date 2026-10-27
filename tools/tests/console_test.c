@@ -215,7 +215,7 @@ void p4_file_command(const char *args)
     snprintf(file_args, sizeof(file_args), "%s", args);
 }
 /* The menu opens and closes with toggle and takes buttons while open. */
-static bool menu_open, menu_busy;
+static bool menu_open, menu_busy, menu_screen;
 static unsigned menu_closes, menu_statuses;
 static uint16_t menu_buttons;
 bool p4_menu_toggle(uint16_t buttons)
@@ -240,6 +240,10 @@ void p4_menu_close(void)
 bool p4_menu_active(void)
 {
     return menu_open;
+}
+bool p4_menu_screen_active(void)
+{
+    return menu_screen;
 }
 void p4_menu_tick(void)
 {
@@ -385,9 +389,14 @@ static void test_serial(void)
     receive(4, 0, PCSX_SERIAL_COMMAND_LOAD_STATE | 9 << 8);
     assert(!strcmp(logs, "I SERIAL seq=4 command=load slot=9 result=queued\n"));
     assert(state_load && state_slot == 9 && !pcsx_serial_buttons());
-    receive(5, 0, PCSX_SERIAL_COMMAND_LOAD_STATE | 10 << 8);
-    assert(!strcmp(logs, "I SERIAL seq=5 command=load slot=10 result=invalid\n"));
+    receive(5, 0, PCSX_SERIAL_COMMAND_LOAD_STATE | 11 << 8);
+    assert(!strcmp(logs, "I SERIAL seq=5 command=load slot=11 result=invalid\n"));
     assert(state_requests == requests + 2);
+    /* Slot 10 is the auto slot. */
+    receive(5, 0, PCSX_SERIAL_COMMAND_SAVE_STATE | 10 << 8);
+    assert(!strcmp(logs, "I SERIAL seq=5 command=save slot=10 result=queued\n"));
+    assert(state_requests == requests + 3 && !state_load && state_slot == 10);
+    requests++;
 
     /* Save, load and reset share one pending request. */
     state_busy = true;
@@ -534,7 +543,7 @@ static void test_card(void)
             "W SD card unavailable\nW SD card unavailable\nW SD card unavailable\n"));
     assert(file_commands == files && games == game_count && state_requests == requests);
     receive_text("save 10\n");
-    assert(!strcmp(logs, "W Use save [0-9] or load [0-9]\n"));
+    assert(!strcmp(logs, "W Use save [0-9|auto] or load [0-9|auto]\n"));
     receive(40, 0, PCSX_SERIAL_COMMAND_LOAD_STATE | 2 << 8);
     assert(!strcmp(logs, "I SERIAL seq=40 command=load slot=2 result=busy\n"));
     receive(41, 0, PCSX_SERIAL_COMMAND_SAVE_STATE);
@@ -564,12 +573,14 @@ int main(void)
     assert(state_command("save") && state_requests == 1 && !state_load && state_slot == 0);
     assert(state_command("load 9") && state_requests == 2 && state_load && state_slot == 9);
     assert(state_command("save 0") && state_requests == 3 && !state_load && state_slot == 0);
+    assert(state_command("load auto") && state_requests == 4 && state_load && state_slot == 10);
     assert(!state_command("status"));
-    const char *invalid[] = {"save ", "save 10", "load -1", "load 1x", "save2", "load  0"};
+    const char *invalid[] = {"save ", "save 10", "load -1", "load 1x", "save2", "load  0",
+        "save Auto", "load auto ", "saveauto", "load  auto"};
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
-        assert(state_command(invalid[i]) && state_requests == 3);
+        assert(state_command(invalid[i]) && state_requests == 4);
     state_busy = true;
-    assert(state_command("load") && state_requests == 3);
+    assert(state_command("load") && state_requests == 4);
 
     /* Before start, output goes through stdio. */
     assert(p4_console_printf("early\n") == 6);
@@ -697,6 +708,13 @@ int main(void)
     command_line("game GT2");
     assert(games == 4 && strstr(logs, "W Game busy\n"));
     hold_busy = false;
+    /* While a menu screen runs, only the list works. */
+    menu_screen = true;
+    command_line("game T3");
+    assert(games == 4 && holds == 3 && strstr(logs, "Game change busy: a menu screen is open"));
+    command_line("game");
+    assert(games == 5);
+    menu_screen = false;
     command_line("info");
     assert(infos == 1);
 

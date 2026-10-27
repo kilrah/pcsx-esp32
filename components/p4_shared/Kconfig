@@ -215,4 +215,12 @@ config PCSX_SD_LDO_CHAN
     range -1 4
     default 4
 
+config PCSX_SD_SINGLE_BLOCK_WRITES
+    bool "Write the SD card one block at a time"
+    default n
+    help
+        Card writes use single-block commands from boot, without the stop
+        command of multi-block writes. Otherwise this starts after the first
+        timed-out multi-block write and lasts until a restart.
+
 endmenu

@@ -13,7 +13,7 @@ REPO = Path(__file__).resolve().parents[2]
 HEADERS = {
     "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_FAIL -1\n"
         "#define ESP_ERR_NO_MEM 0x101\n#define ESP_ERR_INVALID_STATE 0x103\n"
-        "#define ESP_ERR_NOT_FOUND 0x105\n"
+        "#define ESP_ERR_NOT_FOUND 0x105\n#define ESP_ERR_INVALID_ARG 0x102\n"
         "static inline const char *esp_err_to_name(esp_err_t e) { (void)e; return \"\"; }\n",
     "esp_log.h": "void mock_log(const char *format, ...);\n"
         "#define ESP_LOGI(tag, ...) ((void)(tag), mock_log(__VA_ARGS__))\n"
@@ -21,7 +21,7 @@ HEADERS = {
     "esp_timer.h": "#include <stdint.h>\nint64_t esp_timer_get_time(void);\n",
     "esp_heap_caps.h": "#include <stddef.h>\n#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\n"
         "void *heap_caps_malloc(size_t size, unsigned caps);\nvoid heap_caps_free(void *p);\n",
-    "sdkconfig.h": "#define CONFIG_PCSX_P4_MENU 1\n",
+    "sdkconfig.h": "#define CONFIG_PCSX_P4_MENU 1\n#define CONFIG_PCSX_STATE_AUTO 1\n",
 }
 
 # For menu_control_test.c: the real request queue and console parser.
@@ -197,7 +197,9 @@ class MenuTest(unittest.TestCase):
     def test_menu_virtual_pad(self):
         """The same checks with the virtual pad built in, on a board without a
         working panel, and the menu layers."""
-        headers = {**HEADERS, "sdkconfig.h": HEADERS["sdkconfig.h"]
+        # Also without CONFIG_PCSX_STATE_AUTO
+        headers = {**HEADERS, "sdkconfig.h": HEADERS["sdkconfig.h"].replace(
+                   "#define CONFIG_PCSX_STATE_AUTO 1\n", "")
                    + "#define CONFIG_PCSX_P4_VIRTUAL_PAD 1\n"}
         with tempfile.TemporaryDirectory() as directory:
             binary = self.build(Path(directory), headers, "menu_test.c",

@@ -8,3 +8,5 @@ CONFIG_PCSX_LCD_PIN_DC=23
 CONFIG_PCSX_LCD_PIN_RESET=-1
 # No codec on I2C 7/8; keep the audio player and I2S output enabled.
 CONFIG_PCSX_P4_AUDIO_CODEC_OPTIONAL=y
+# Its Wi-Fi co-processor is not known here: no Wi-Fi menu items.
+# CONFIG_PCSX_P4_WIFI is not set

@@ -47,12 +47,16 @@ void p4_ui_set_layer(const uint16_t *pixels, uint32_t *layer);
 void p4_ui_fill(uint16_t *pixels, int x, int y, int w, int h, uint16_t color);
 /* Blends a rectangle half way to the color. */
 void p4_ui_tint(uint16_t *pixels, int x, int y, int w, int h, uint16_t color);
+/* An RGB565 picture of w x h pixels at x, y, cut to the UI size */
+void p4_ui_image(uint16_t *pixels, int x, int y, int w, int h, const uint16_t *image);
 /* A one-pixel frame inside the rectangle */
 void p4_ui_frame(uint16_t *pixels, int x, int y, int w, int h, uint16_t color);
 /* The see-through panel with its border */
 void p4_ui_panel(uint16_t *pixels);
 /* The picture dimmed by half */
 void p4_ui_dim(uint16_t *pixels);
+/* The saved screen dimmed by half, or black without one */
+void p4_ui_backdrop(uint16_t *pixels, const uint16_t *saved);
 
 /* Text, at most max_chars characters; longer text ends in "...".
    Characters outside printable ASCII show as '?', one per UTF-8 sequence. */
@@ -84,5 +88,18 @@ void p4_ui_marquee_reset(struct p4_ui_marquee *marquee, int64_t now_us);
 /* Moves the text on; true when the offset changed and it needs drawing. */
 bool p4_ui_marquee_step(struct p4_ui_marquee *marquee, int text_width,
         int box_width, int64_t now_us);
+
+/* How a screen opened from the menu ended */
+enum p4_ui_exit
+{
+    /* It got its answer. */
+    P4_UI_DONE,
+    /* Back to the page that opened it */
+    P4_UI_BACK,
+    /* Home: leave the menu for the game. */
+    P4_UI_RESUME,
+    /* The console closed the menu. */
+    P4_UI_QUIT,
+};
 
 #endif

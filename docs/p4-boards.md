@@ -52,6 +52,10 @@ esptool --chip esp32p4 -p PORT write-flash \
   - `sd retry` works after a card init failure or a failed FAT mount. After
     other failures, such as no memory, the card may stay registered, so the
     LCD and the console ask for a restart instead.
+  - A card read or write that times out resets the SDMMC controller and
+    initializes the card again, then runs once more. A second failure is
+    an SD error as before. When the card does not initialize again, or is
+    another card, the SD card is unavailable until a restart.
   - Place each CUE and its BIN files in `/sdcard/roms/` or one folder below,
     such as `/sdcard/roms/Game Name/Game Name.cue`.
   - The first CUE by path name starts. Names starting with `.` are skipped.
@@ -223,8 +227,10 @@ esptool --chip esp32p4 -p PORT write-flash \
   - `game FOLDER`: restart with the game in `/sdcard/roms/FOLDER` for the
     next boot only (`/sdcard/game.txt`, removed when read). `game keep
     FOLDER` keeps it for every boot; `game -` removes it, so
-    `CONFIG_PCSX_P4_GAME_DIR` applies again. `game` prints the saved folder
-    and the folders. The boot log prints `Game source:`.
+    `CONFIG_PCSX_P4_GAME_DIR` applies again. Before the restart the card is
+    stored, then the auto state slot with Auto Save on, then changed menu
+    choices. `game` prints the
+    saved folder and the folders. The boot log prints `Game source:`.
   - `info`: print the build version, the ELF SHA256 prefix, the app
     partition, and the `Game:` and `Game source:` lines of this boot.
   - `sd`: print the SD card state. `sd retry`: mount the card again while
@@ -236,7 +242,8 @@ esptool --chip esp32p4 -p PORT write-flash \
   - `audio`, `audio on`, `audio off`, `audio stretch wsola|rate|off`: print
     or change the speaker state and the stretch, as `Audio: on, stretch
     wsola`. A change drops queued sound.
-  - `save [0-9]`, `load [0-9]`: save or load a state slot; the default is 0.
+  - `save [0-9|auto]`, `load [0-9|auto]`: save or load a state slot; the
+    default is 0.
     Requests run between frames, including while stopped. Loading while
     stopped keeps the game stopped; the picture updates after `resume`.
   - The game still starts automatically at boot. Stopping does not turn off
@@ -247,7 +254,7 @@ esptool --chip esp32p4 -p PORT write-flash \
   - Format: `components/pcsx_platform/include/pcsx_serial_protocol.h`.
     Each message replaces the held buttons (RetroPad bits) and may carry one
     command. Buttons are released 500 ms after the last message.
-  - Commands: save and load with a slot, status, home, screenshot, stop,
+  - Commands: save and load with a slot (10: auto), status, home, screenshot, stop,
     resume, reset, and volume down and up. Each prints `SERIAL seq=N
     command=NAME slot=N result=R`; save, load and reset also report
     completion. Without a speaker, volume commands are `unsupported`.
@@ -306,15 +313,19 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     (A) runs an item or opens its page; CROSS (B) goes back a page, or
     closes the menu on the main page; LEFT and RIGHT change a value. The
     game gets no buttons while the menu is open.
-  - Main page: Resume, Slot (0-9; LEFT and RIGHT also on Save State and
-    Load State), Save State, Load State, Reset Game, Game List, Settings. A
-    box shows whether the slot holds a state, and its size.
+  - Main page: Resume, Slot (Auto, 0-9; LEFT and RIGHT also on Save State
+    and Load State), Save State, Load State, Reset Game, Game List, File
+    Transfer (with Wi-Fi), Settings. A 120x90 box shows the state's picture
+    at 3/4, or `Empty`, or `No picture` and the state size. The picture is
+    read when the slot changes or a save ends.
   - Save keeps the menu open and shows the result in the bottom line. Load
     closes the menu and resumes after a successful load; an empty slot or a
     failure is shown. Reset closes the menu and resumes, so the reset runs.
   - Game List: the folders in `/sdcard/roms/` that hold a CUE; `*` marks
     this boot's game; long names scroll. CIRCLE saves the folder for every
-    boot, as `game keep FOLDER`, and restarts. LEFT and RIGHT turn a page.
+    boot, as `game keep FOLDER`, and restarts. A failed auto save shows
+    `Auto save failed` for 2 s; the change goes on. LEFT and RIGHT turn a
+    page.
   - Settings: Frameskip Off, Auto or 1-9 frames skipped after each drawn
     one; Threshold (with Auto, 10-90% in 10% steps, 50% at first): Auto
     skips a frame while its level is below the threshold, at most 3 in a
@@ -338,13 +349,63 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     `interlace=progressive|discard|bob|weave`. Virtual Pad
     On or Off (default) and Pad Opacity 25% (default), 50% or 100%, with a
     touch panel (OSPTEK P4C5); `virtual_pad=off|on`,
-    `virtual_pad_opacity=25|50|100`.
+    `virtual_pad_opacity=25|50|100`. Auto Save On (default) or Off and
+    Auto Load Off (default) or On (with `CONFIG_PCSX_STATE_AUTO`);
+    `state_auto_save=on|off`, `state_auto_load=on|off`. Wi-Fi opens its
+    page (with Wi-Fi).
     Changes apply at once.
     `/sdcard/settings.txt` keeps `frameskip=off|auto|1-9`,
-    `frameskip_threshold=N` and `stalls=on|off`, saved between frames after
-    the menu closes. Measured ranges run without frameskip; `measure` says
+    `frameskip_threshold=N`, `stalls=on|off` and the menu slot
+    `state_slot=auto|0-9`, saved between frames after the menu closes. Measured ranges run without frameskip; `measure` says
     so when it is on. Stalls stay as chosen; `measure` says when they are
     off.
+  - Wi-Fi (`CONFIG_PCSX_P4_WIFI`, on by default; off for WT9234): an
+    ESP32-C5 by ESP-Hosted on SDMMC slot 1 (P4 Nano and P4C5). Wi-Fi is
+    off at boot. It runs only while the Wi-Fi page or File Transfer is
+    open.
+    - Wi-Fi page: Network scans and lists networks with signal and lock;
+      SQUARE (Y) scans again; "Other network..." types a hidden name.
+      Password opens the keyboard. Connect joins (15 s, 3 tries) and shows
+      the IPv4 address. Forget clears the saved network. Opening the page
+      joins a saved network.
+    - A network that joins is saved in `/sdcard/settings.txt` as
+      `wifi_ssid`, `wifi_password` and `wifi_psk`. After a WPA2 join only
+      the key (`wifi_psk`, 64 hex digits) stays.
+    - Keyboard: CIRCLE types the key; CROSS deletes; L and R change the
+      page (lower, upper, symbols); TRIANGLE (X) shows a password; START or
+      OK ends; SELECT cancels. Shift, Sym, Space, Del and OK are on the
+      bottom row. At most 64 characters.
+    - File Transfer: joins the saved network, or opens an access point
+      `PCSX-XXXX` (WPA2, a new 8-character password each time). The screen
+      shows the address `http://ADDRESS/`, the transfer in progress and
+      the counts. CROSS stops Wi-Fi.
+    - The page lists folders and files of the card, and downloads,
+      uploads (drop or choose files), renames and deletes files. Changes
+      need the `X-PCSX` header, which the page sends.
+    - An upload goes to `/sdcard/.pcsx-upload/part` first; the old file
+      stays as a backup until the new one is in place. A cut upload is
+      undone when File Transfer starts and after the next mount.
+    - File Transfer holds the game (as the `file` command does): state
+      requests, `file` and `game FOLDER` answer busy until it ends. Without
+      a running game the hold is not answered and File Transfer shows
+      `Busy`.
+    - The running game's files are its disc folder and the files its CUE
+      names elsewhere: they can be replaced but not renamed or deleted.
+      When they cannot all be read (a CUE line over 255 bytes, more than
+      8 files elsewhere, a path over 299 bytes), no file can be changed.
+    - When files of the running game (disc or states) change, closing File
+      Transfer restarts the same game: kept for every boot if it was, else
+      for the next boot. No auto state is saved: changed files stay as
+      they are. The game stays held until then; if the choice cannot be
+      saved, the menu says so and the game stays held.
+    - A replace whose old file cannot be put back (card error) stays
+      pending: changes answer 500 and the server does not start again. The
+      next mount undoes it.
+    - When such a replace stays pending, or the server does not stop,
+      closing File Transfer keeps the game held ("Card not settled: restart
+      the board").
+    - `home` during a keyboard, list or File Transfer leaves the menu;
+      `resume` and `measure` end the screen first.
   - Closing with CROSS or `home` restores the state from before opening;
     `resume` and `measure` close the menu first. The status bars stay.
   - `status` adds `Menu open, page=NAME item=NAME slot=N` while it is open.
@@ -352,9 +413,11 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
 - Save states on SD:
   - `/sdcard/roms/Game/Game.cue` uses
     `/sdcard/states/ps1/Game/Game.state` for slot 0, `.state1` to `.state9`
-    for the other slots. Folders are created on save.
+    for the other slots and `.state.auto` for the auto slot. Folders are
+    created on save.
   - Files contain a checked container and the core state. Loads require
-    the same CUE path, matching state size and an intact checksum.
+    the same CUE path, container format and state size, and an intact
+    checksum. A state of another build with the same format can load.
   - Writes use a temporary file. The previous slot remains in `.bak`
     during replacement and can be loaded if replacement was interrupted.
   - Saves stream the core state into the temporary file and write its
@@ -370,6 +433,21 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     then skips the `CONFIG_PCSX_STATE_LOAD_SLOT` load once and logs why.
   - `CONFIG_PCSX_STATE_LOAD_SLOT` selects a slot to load at boot; `-1`
     disables it. Missing or invalid files are logged and normal boot continues.
+  - Pictures: each save also writes `<state file>.png`, 160x120 RGB, from
+    the display area in video RAM as the GPU registers set it (crop, wrap,
+    15/24-bit; 480-line frames: the rows the Interlace mode shows). It is
+    written after the state file is in place, through `.png.tmp` and
+    `.png.bak`. Its `pcsx-state` text holds the state's checksum; the menu
+    shows it only for the state file a load reads (the slot file, else its
+    `.bak`). A failed save keeps the old picture; a picture that fails
+    removes it. Pictures over 64 KiB or in another form are not shown.
+  - Auto slot (`CONFIG_PCSX_STATE_AUTO`, on; off in measurement images):
+    with Auto Save on, a game change from the Game List or `game FOLDER`
+    stores the card, then saves the auto slot, then restarts. With Auto
+    Load on, the boot loads the auto slot when no
+    `CONFIG_PCSX_STATE_LOAD_SLOT` is set, with the same restart guard.
+    The boot log prints `State auto: save on|off, load on|off (Kconfig
+    on|off)`.
   - Boot loads precede profiling. Range frame numbers then count frames
     executed after loading. Leave a warm-up interval for JIT compilation.
     Manual save/load interrupts the active profiling interval; executed
@@ -409,6 +487,20 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     save failed`). A restart during the restore loses no card change.
   - Log: `pcsx_mcd: Card saved: generation N, ...` with the write time and
     the longest core wait.
+  - File Transfer stores the card first (`Memory card not saved` stops it)
+    and stores nothing while the server runs. In `/sdcard/saves/ps1` a
+    `.mcd` file is a card; its `.mcd.*` files (`.bak`, `.tmp`, `.cut`,
+    `.bad-N`, `.old-N`, markers) cannot be changed on the web. Before a card file is
+    replaced, deleted or renamed, its files are made normal as a load would
+    (the card a load picks becomes the file; a card left only in `.bak`
+    takes the name back, so a rename onto it is refused), then its markers
+    are removed, the card's own last; if any step fails the change is
+    refused. A card that would not load as an import (no `MC` at its start)
+    keeps its markers and refuses the change. Its next load is then an
+    import of the new file. The running game's card counts as a game file:
+    the game restarts after a change.
+  - An upload cut by a reset is undone or finished before a card is read;
+    while it cannot be, the card is not used and a game change is refused.
 - SD files over the console (read only):
   - `file ls [DIR]` lists a folder; `file get PATH` sends a file in 64 KiB
     base64 chunks with chunk and file CRC32 checks.

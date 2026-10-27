@@ -198,20 +198,40 @@ class MemcardTest(unittest.TestCase):
             for name in ("SaveMcd", "Mcd1Data", "Mcd2Data", "LoadMcd"):
                 self.assertNotIn(name, body)
 
+    def test_card_files_settled_first(self):
+        """An upload cut by a reset is settled before a card is read; while it
+        cannot be, the card is refused (no load, no store, no game change)."""
+        board = (REPO / "components/p4_shared/p4_board.c").read_text()
+        path = board[board.index("esp_err_t pcsx_board_card_path("):]
+        path = path[:path.index("\n}\n")]
+        self.assertLess(path.index("p4_transfer_recover() != ESP_OK"),
+                        path.index("return game_file_path("))
+        self.assertIn("return ESP_ERR_INVALID_STATE;", path)
+        frontend = (REPO / "main/pcsx_frontend.c").read_text()
+        self.assertIn("else if (card_result == ESP_ERR_INVALID_STATE)\n"
+                      "                pcsx_memcard_refuse();", frontend)
+
     def test_frontend_order(self):
         """The card loads after the game and before a boot state load; it is
         stored before the game unloads and before a game change."""
         frontend = (REPO / "main/pcsx_frontend.c").read_text()
         load = frontend.index("if (!retro_load_game(&game))")
         start = frontend.index("pcsx_memcard_start(card_path")
-        state = frontend.index("pcsx_state_load(CONFIG_PCSX_STATE_LOAD_SLOT)")
+        state = frontend.index("state_result = pcsx_state_load(load_slot);")
         self.assertLess(load, start)
         self.assertLess(start, state)
         stop = frontend.index("pcsx_memcard_stop();")
         self.assertLess(stop, frontend.index("retro_unload_game();", stop))
         board = (REPO / "components/p4_shared/p4_board.c").read_text()
-        game = board[board.index("void p4_game(const char *folder)"):]
+        game = board[board.index("static void game_change(const char *folder"):]
         game = game[:game.index("\n}\n")]
+        # Card, then the auto slot, then the game choice and the restart
+        self.assertLess(game.index("pcsx_memcard_commit() != ESP_OK"),
+                        game.index("pcsx_control_held_state(false,"))
+        self.assertLess(game.index("pcsx_control_held_state(false,"),
+                        game.index("p4_menu_settings_save()"))
+        self.assertLess(game.index("p4_menu_settings_save()"),
+                        game.index("fopen(SD_GAME_FILE"))
         self.assertLess(game.index("pcsx_memcard_commit() != ESP_OK"),
                         game.index("fopen(SD_GAME_FILE"))
         self.assertLess(game.index("pcsx_memcard_commit() != ESP_OK"),

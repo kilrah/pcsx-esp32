@@ -50,7 +50,8 @@ enum pcsx_serial_button
 };
 
 /* One-shot command: ID in the low byte, argument in the high byte. The
-   argument is the slot (0-9) for save and load and zero otherwise. */
+   argument is the slot (0-9, 10 for the auto slot) for save and load and
+   zero otherwise. */
 enum pcsx_serial_command
 {
     PCSX_SERIAL_COMMAND_NONE = 0,

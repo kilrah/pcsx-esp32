@@ -73,11 +73,13 @@ static bool state_command(const char *line)
     if (!load && strncmp(line, "save", 4) != 0)
         return false;
     unsigned slot = 0;
-    if (line[4])
+    if (!strcmp(line + 4, " auto"))
+        slot = PCSX_CONTROL_AUTO_SLOT;
+    else if (line[4])
     {
         if (line[4] != ' ' || line[5] < '0' || line[5] > '9' || line[6])
         {
-            ESP_LOGW(TAG, "Use save [0-9] or load [0-9]");
+            ESP_LOGW(TAG, "Use save [0-9|auto] or load [0-9|auto]");
             return true;
         }
         slot = line[5] - '0';
@@ -274,6 +276,9 @@ static void command_line(const char *line)
             return;
         if (!line[4])
             p4_game(NULL);
+        /* A menu screen may be changing files on the card. */
+        else if (p4_menu_screen_active())
+            ESP_LOGW(TAG, "Game change busy: a menu screen is open");
         /* The game stops while its card is stored before the restart. */
         else if (pcsx_control_hold(GAME_HOLD_MS))
         {
@@ -318,7 +323,7 @@ static void serial_command(const struct pcsx_serial_input *input)
     {
     case PCSX_SERIAL_COMMAND_SAVE_STATE:
     case PCSX_SERIAL_COMMAND_LOAD_STATE:
-        if (arg > 9)
+        if (arg > PCSX_CONTROL_AUTO_SLOT)
             result = "invalid";
         else if (!p4_sd_ready()
                 || !pcsx_control_request_state(id == PCSX_SERIAL_COMMAND_LOAD_STATE, arg, false))

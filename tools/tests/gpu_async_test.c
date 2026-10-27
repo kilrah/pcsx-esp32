@@ -695,7 +695,7 @@ static void test_stop(void)
     assert(pcsx_control_running());
     assert(!pcsx_control_wait(drain, NULL, NULL));
     /* Each accepted request has its own ticket and result. */
-    assert(!pcsx_control_request_state(false, 10, false));
+    assert(!pcsx_control_request_state(false, 11, false));
     uint32_t save = pcsx_control_request_state(false, 9, false);
     assert(save && !pcsx_control_request_state(true, 1, false));
     esp_err_t result = 0;

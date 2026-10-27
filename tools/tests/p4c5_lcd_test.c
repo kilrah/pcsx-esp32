@@ -278,7 +278,8 @@ int ppa_do_scale_rotate_mirror(ppa_client_handle_t client, const ppa_srm_oper_co
     if (client == &pad_client)
     {
         if (config->mode != PPA_TRANS_MODE_BLOCKING || config->scale_x != 2.0f ||
-                config->out.pic_w * config->out.pic_h * 4 != config->out.buffer_size ||
+                P4C5_PAD_BYTES(config->out.pic_w * config->out.pic_h * 4) != config->out.buffer_size ||
+                config->out.buffer_size % P4C5_PAD_ALIGN ||
                 config->in.block_w * 2 != config->out.pic_h || config->in.block_h * 2 != config->out.pic_w)
             FAIL("pad scale %ux%u -> %ux%u", (unsigned)config->in.block_w, (unsigned)config->in.block_h,
                     (unsigned)config->out.pic_w, (unsigned)config->out.pic_h);

@@ -5,8 +5,14 @@
 #ifndef P4C5_PAD_H
 #define P4C5_PAD_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
+
+/* PPA buffers of the pad start and end on a cache line (128 B with the
+   512 KB L2 cache). */
+#define P4C5_PAD_ALIGN 128
+#define P4C5_PAD_BYTES(n) (((size_t)(n) + P4C5_PAD_ALIGN - 1) & ~(size_t)(P4C5_PAD_ALIGN - 1))
 
 /* Before the first draw; the LCD task and the scale's caller share the pad. */
 void p4c5_pad_init(void);

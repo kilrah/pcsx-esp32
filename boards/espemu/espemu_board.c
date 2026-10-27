@@ -18,6 +18,16 @@ esp_err_t pcsx_board_card_path(const char *game_path, char *path, size_t capacit
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+void pcsx_board_state_auto(bool *save, bool *load)
+{
+    *save = *load = false;
+}
+
+size_t pcsx_board_deflate(const uint8_t *data, size_t size, uint8_t *out)
+{
+    return 0;
+}
+
 /* The host window shows whole frames. */
 void pcsx_board_panel_info(struct pcsx_panel *panel)
 {

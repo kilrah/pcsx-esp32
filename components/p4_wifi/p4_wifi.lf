@@ -1,0 +1,16 @@
+# Copyright (C) 2026 Midworld Kim
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Network state in PSRAM. ESP-Hosted's stays internal (its interrupt handler
+# uses it).
+[mapping:p4_wifi_lwip_bss]
+archive: liblwip.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        * (pcsx_extram_bss)
+
+[mapping:p4_wifi_netif_bss]
+archive: libesp_netif.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        * (pcsx_extram_bss)

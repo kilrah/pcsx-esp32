@@ -13,6 +13,10 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 CORE = REPO / "components/pcsx/core"
+MINIZ = CORE / "deps/libchdr/deps/miniz-3.1.2"
+# As in the ROM build; the rest leaves out what the test does not use.
+MINIZ_DEFINES = ["-DTDEFL_LESS_MEMORY=1", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_ARCHIVE_APIS",
+                 "-DMINIZ_NO_TIME"]
 HEADERS = {
     "esp_err.h": """
 #include <assert.h>
@@ -67,7 +71,7 @@ class StateTest(unittest.TestCase):
     def test_boot_load_after_a_state_restart(self):
         """The frontend's boot load with pcsx_state_restarted() (state_boot_test.c)."""
         frontend = (REPO / "main/pcsx_frontend.c").read_text()
-        start = frontend.index("            /* A boot load that restarted the board")
+        start = frontend.index("            /* The configured slot, else the auto slot")
         end = frontend.index("            retro_get_system_av_info(&av);", start)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -126,6 +130,7 @@ class StateTest(unittest.TestCase):
         self.assertEqual(device.written, b"\nload 0\n")
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    @unittest.skipUnless((MINIZ / "miniz.c").exists(), "libchdr submodule required")
     def test_state_files_and_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -138,19 +143,30 @@ class StateTest(unittest.TestCase):
             defines = "\n".join(line for line in source.splitlines()
                                 if line.startswith(("#define SD_MOUNT_PATH", "#define SD_GAME_DIR",
                                                     "#define SD_STATE_DIR", "#define SD_SAVE_DIR")))
-            (root / "board_path.h").write_text(defines + "\n" + source[start:end])
+            board = defines + "\n" + source[start:end]
+            # The slot files and pictures as the menu reads them
+            start = source.index("/* The slot file: slots 1 to 9")
+            end = source.index("\n}\n", source.index("const uint8_t *p4_state_picture(")) + 3
+            (root / "board_path.h").write_text(board + "\n" + source[start:end])
             source = (CORE / "frontend/libretro.c").read_text()
             start = source.index("size_t retro_serialize_size(void)")
             end = source.index("bool retro_serialize(void *", start)
             (root / "core_save.inc").write_text(source[start:end])
             for flags in (("-fsanitize=address,undefined", "-g"), ("-O2",)):
                 binary = root / "state_test"
+                miniz = root / "miniz.o"
+                build = subprocess.run([
+                    shutil.which("cc"), "-std=gnu11", *flags, *MINIZ_DEFINES, "-I" + str(MINIZ),
+                    "-c", str(MINIZ / "miniz.c"), "-o", str(miniz),
+                ], capture_output=True, text=True)
+                self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
                 build = subprocess.run([
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-unused-variable", *flags, "-I" + str(root),
-                    "-I" + str(REPO / "main"),
+                    "-Wno-unused-variable", *flags, *MINIZ_DEFINES, "-I" + str(root),
+                    "-I" + str(REPO / "main"), "-I" + str(MINIZ),
                     "-I" + str(REPO / "components/pcsx_platform/include"),
                     str(REPO / "tools/tests/state_test.c"),
+                    str(REPO / "components/pcsx_platform/pcsx_png.c"), str(miniz),
                     "-o", str(binary),
                 ], capture_output=True, text=True)
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)

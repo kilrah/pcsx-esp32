@@ -72,13 +72,24 @@ bool p4_setting_get(const char *key, char *value, size_t size)
     return found;
 }
 
-/* Copies the settings with key set; a missing key goes last. Other lines
-   keep their text and line ending. */
-static bool copy(FILE *in, FILE *out, const char *key, const char *value)
+/* The setting a line sets, or -1 */
+static int line_setting(const char *text, const struct p4_setting *settings, int count)
 {
-    size_t length = strlen(key);
+    for (int i = 0; i < count; i++)
+    {
+        size_t length = strlen(settings[i].key);
+        if (!strncmp(text, settings[i].key, length) && text[length] == '=')
+            return i;
+    }
+    return -1;
+}
+
+/* Copies the settings with the keys set; missing keys go last. Other lines
+   keep their text and line ending. */
+static bool copy(FILE *in, FILE *out, const struct p4_setting *settings, int count)
+{
     char line[LINE_BYTES];
-    bool done = false, long_line;
+    bool done[P4_SETTINGS_MAX] = {false}, long_line;
     const char *ending = "\n";
     int last = '\n';
 
@@ -106,34 +117,45 @@ static bool copy(FILE *in, FILE *out, const char *key, const char *value)
             ending = "\r\n";
         while (isspace((unsigned char)*text))
             text++;
-        if (strncmp(text, key, length) || text[length] != '=')
+        int i = line_setting(text, settings, count);
+        if (i < 0)
         {
             fputs(line, out);
             last = read ? line[read - 1] : last;
             continue;
         }
-        fprintf(out, "%s=%s%s", key, value, crlf ? "\r\n"
+        fprintf(out, "%s=%s%s", settings[i].key, settings[i].value, crlf ? "\r\n"
                 : read && line[read - 1] == '\n' ? "\n" : "");
         last = read && line[read - 1] == '\n' ? '\n' : 0;
-        done = true;
+        done[i] = true;
     }
-    if (!done)
+    for (int i = 0; i < count; i++)
     {
+        if (done[i])
+            continue;
         if (last != '\n')
             fputs(ending, out);
-        fprintf(out, "%s=%s%s", key, value, ending);
+        fprintf(out, "%s=%s%s", settings[i].key, settings[i].value, ending);
+        last = '\n';
     }
     return !ferror(out) && (!in || !ferror(in));
 }
 
 bool p4_setting_set(const char *key, const char *value)
 {
-    if (!p4_sd_ready())
+    const struct p4_setting setting = {key, value};
+
+    return p4_settings_set(&setting, 1);
+}
+
+bool p4_settings_set(const struct p4_setting *settings, int count)
+{
+    if (!p4_sd_ready() || count < 1 || count > P4_SETTINGS_MAX)
         return false;
     FILE *in = fopen(SETTINGS_PATH, "r");
     bool had_file = in != NULL;
     FILE *out = fopen(SETTINGS_TEMP, "w");
-    bool valid = out && copy(in, out, key, value);
+    bool valid = out && copy(in, out, settings, count);
 
     if (in)
         fclose(in);
@@ -160,4 +182,29 @@ bool p4_setting_set(const char *key, const char *value)
         ESP_LOGE(TAG, "Writing " SETTINGS_PATH " failed");
     }
     return valid;
+}
+
+void p4_settings_wifi(struct p4_settings_wifi *wifi)
+{
+    if (!p4_setting_get("wifi_ssid", wifi->ssid, sizeof(wifi->ssid)))
+        wifi->ssid[0] = '\0';
+    if (!p4_setting_get("wifi_password", wifi->password, sizeof(wifi->password)))
+        wifi->password[0] = '\0';
+    if (!p4_setting_get("wifi_psk", wifi->psk, sizeof(wifi->psk)) || strlen(wifi->psk) != 64)
+        wifi->psk[0] = '\0';
+}
+
+bool p4_settings_set_wifi(const struct p4_settings_wifi *wifi)
+{
+    const struct p4_setting settings[] = {
+        {"wifi_ssid", wifi->ssid},
+        {"wifi_password", wifi->password},
+        {"wifi_psk", wifi->psk},
+    };
+    bool saved = p4_settings_set(settings, 3);
+
+    if (saved)
+        ESP_LOGI(TAG, "Wi-Fi saved: %s", !wifi->ssid[0] ? "none"
+                : wifi->psk[0] ? "WPA2 key" : wifi->password[0] ? "password" : "open network");
+    return saved;
 }

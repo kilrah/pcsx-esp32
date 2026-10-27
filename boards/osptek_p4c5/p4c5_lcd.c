@@ -39,6 +39,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "sdkconfig.h"
 
 /* The panel is 480x800 and shown as 800x480: frames are rotated into its
@@ -411,7 +412,7 @@ esp_err_t p4c5_lcd_pad_scale(const uint32_t *small, unsigned small_w, unsigned s
         },
         .out = {
             .buffer = strip,
-            .buffer_size = (size_t)r->width * r->height * sizeof(uint32_t),
+            .buffer_size = P4C5_PAD_BYTES((size_t)r->width * r->height * sizeof(uint32_t)),
             .pic_w = r->height, .pic_h = r->width,
             .srm_cm = PPA_SRM_COLOR_MODE_ARGB8888,
         },
@@ -1719,14 +1720,14 @@ esp_err_t p4_lcd_init(void)
     }
 
     p4_osd_init(LCD_WIDTH, ui_scale());
-    if (xTaskCreatePinnedToCore(lcd_task, "pcsx_lcd", 3072, NULL,
-            tskIDLE_PRIORITY + 5, &task, LCD_TASK_CORE) != pdPASS)
+    if (xTaskCreatePinnedToCoreWithCaps(lcd_task, "pcsx_lcd", 3072, NULL,
+            tskIDLE_PRIORITY + 5, &task, LCD_TASK_CORE, MALLOC_CAP_SPIRAM) != pdPASS)
         return ESP_ERR_NO_MEM;
 #if CONFIG_PCSX_GPU_THREAD_VOUT
     /* Converted frames come from CPU1, which also renders. Their scales start
        on CPU1 when the PPA is idle, else in this task on CPU0. */
-    if (xTaskCreatePinnedToCore(output_main, "pcsx_output", 3072, NULL,
-            tskIDLE_PRIORITY + 5, &output_task, OUTPUT_TASK_CORE) != pdPASS)
+    if (xTaskCreatePinnedToCoreWithCaps(output_main, "pcsx_output", 3072, NULL,
+            tskIDLE_PRIORITY + 5, &output_task, OUTPUT_TASK_CORE, MALLOC_CAP_SPIRAM) != pdPASS)
         return ESP_ERR_NO_MEM;
 #endif
 

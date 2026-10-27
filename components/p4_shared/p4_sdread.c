@@ -5,7 +5,9 @@
 /* FatFs disk functions for the SD card with a read cache. FatFs reads at
    most one cluster per call; a read that continues an earlier one loads
    the whole aligned block that holds it in one card read, and a task on
-   CPU0 reads the next block ahead. */
+   CPU0 reads the next block ahead. A foreground card access that times out
+   runs the recovery function once and is tried again; after a failed
+   recovery the card is unavailable until a restart. */
 
 #include "p4_sdread.h"
 
@@ -34,6 +36,15 @@
 
 static const char *TAG = "p4_nano_sdread";
 static sdmmc_card_t *card;
+static p4_sdread_recover_t recover;
+/* With card_lock: set by a failed recovery */
+static bool card_failed;
+/* With card_lock: multi-block writes are not used */
+#if CONFIG_PCSX_SD_SINGLE_BLOCK_WRITES
+static bool single_writes = true;
+#else
+static bool single_writes;
+#endif
 /* card_lock: card access, taken before state_lock; state_lock: blocks and streams */
 static SemaphoreHandle_t card_lock, state_lock;
 static TaskHandle_t ahead_task;
@@ -59,6 +70,52 @@ static DSTATUS sd_status(BYTE pdrv)
 {
     (void)pdrv;
     return 0;
+}
+
+/* With card_lock: a card read into dst, or a write from src. With
+   may_recover, again after a recovery when it timed out. */
+static esp_err_t card_access(void *dst, const void *src, uint32_t sector, uint32_t count,
+        bool may_recover)
+{
+    bool write = src != NULL;
+
+    for (int attempt = 0;; attempt++)
+    {
+        if (card_failed)
+            return ESP_ERR_INVALID_STATE;
+        esp_err_t result = ESP_OK;
+
+        /* One block at a time (CMD24, no stop command): when configured, or
+           after a timed-out multi-block write until a restart */
+        if (write && single_writes && count > 1)
+            for (uint32_t i = 0; i < count && result == ESP_OK; i++)
+                result = sdmmc_write_sectors(card, (const uint8_t *)src + i * SECTOR_BYTES, sector + i, 1);
+        else
+            result = write ? sdmmc_write_sectors(card, src, sector, count)
+                    : sdmmc_read_sectors(card, dst, sector, count);
+        if (result != ESP_ERR_TIMEOUT || attempt || !recover || !may_recover)
+            return result;
+        esp_err_t recovered = recover(card);
+        if (recovered != ESP_OK)
+        {
+            /* The card may be another one or half initialized: no card
+               access and no cached data from now on. */
+            card_failed = true;
+            xSemaphoreTake(state_lock, portMAX_DELAY);
+            for (int i = 0; i < BLOCKS; i++)
+                blocks[i].valid = false;
+            xSemaphoreGive(state_lock);
+            ESP_LOGE(TAG, "SD recovery failed: %s; card unavailable until restart",
+                    esp_err_to_name(recovered));
+            return result;
+        }
+        ESP_LOGW(TAG, "SD %s timed out; card initialized again", write ? "write" : "read");
+        if (write && count > 1 && !single_writes)
+        {
+            single_writes = true;
+            ESP_LOGW(TAG, "SD writes one block at a time until a restart");
+        }
+    }
 }
 
 static int find_block(uint32_t sector)
@@ -96,8 +153,8 @@ static uint32_t copy_cached(BYTE **buff, uint32_t sector, uint32_t end)
 }
 
 /* With card_lock: reads the block that holds sector into the least
-   recently used slot. */
-static int load_block(uint32_t sector)
+   recently used slot; the read-ahead task does not recover the card. */
+static int load_block(uint32_t sector, bool may_recover)
 {
     uint32_t first = sector & ~(uint32_t)(BLOCK_SECTORS - 1);
     esp_err_t result;
@@ -110,7 +167,7 @@ static int load_block(uint32_t sector)
     blocks[b].valid = false;
     xSemaphoreGive(state_lock);
     /* The last block of the card may be short; such reads go direct. */
-    result = sdmmc_read_sectors(card, blocks[b].data, first, BLOCK_SECTORS);
+    result = card_access(blocks[b].data, NULL, first, BLOCK_SECTORS, may_recover);
     xSemaphoreTake(state_lock, portMAX_DELAY);
     blocks[b].first = first;
     blocks[b].valid = result == ESP_OK;
@@ -128,7 +185,7 @@ static void read_ahead(void)
     bool needed = sector != NO_SECTOR && find_block(sector) < 0;
     xSemaphoreGive(state_lock);
     if (needed)
-        load_block(sector);
+        load_block(sector, false);
     xSemaphoreGive(card_lock);
 }
 
@@ -173,11 +230,11 @@ static DRESULT sd_read(BYTE pdrv, BYTE *buff, uint32_t sector, UINT count)
         xSemaphoreTake(state_lock, portMAX_DELAY);
         sector = copy_cached(&buff, sector, end);
         xSemaphoreGive(state_lock);
-        if (sector < end && load_block(sector) < 0)
+        if (sector < end && load_block(sector, true) < 0)
             break;
     }
     if (sector < end)
-        result = sdmmc_read_sectors(card, buff, sector, end - sector);
+        result = card_access(buff, NULL, sector, end - sector, true);
     xSemaphoreGive(card_lock);
     if (result != ESP_OK)
     {
@@ -198,7 +255,7 @@ static DRESULT sd_write(BYTE pdrv, const BYTE *buff, uint32_t sector, UINT count
         if (blocks[i].first < sector + count && sector < blocks[i].first + BLOCK_SECTORS)
             blocks[i].valid = false;
     xSemaphoreGive(state_lock);
-    result = sdmmc_write_sectors(card, buff, sector, count);
+    result = card_access(NULL, buff, sector, count, true);
     xSemaphoreGive(card_lock);
     if (result != ESP_OK)
     {
@@ -226,7 +283,7 @@ static DRESULT sd_ioctl(BYTE pdrv, BYTE cmd, void *buff)
     return RES_ERROR;
 }
 
-esp_err_t p4_sdread_init(sdmmc_card_t *sd_card)
+esp_err_t p4_sdread_init(sdmmc_card_t *sd_card, p4_sdread_recover_t recover_card)
 {
     static const ff_diskio_impl_t impl = {
         .init = sd_init,
@@ -267,6 +324,7 @@ esp_err_t p4_sdread_init(sdmmc_card_t *sd_card)
     for (int i = 0; i < STREAMS; i++)
         streams[i].next = NO_SECTOR;
     card = sd_card;
+    recover = recover_card;
     /* Stack in PSRAM; the task makes no flash calls. Without it, reads
        load blocks themselves. */
     if (xTaskCreatePinnedToCoreWithCaps(ahead_main, "pcsx_sdread", 3072, NULL,

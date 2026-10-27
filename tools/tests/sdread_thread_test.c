@@ -198,7 +198,7 @@ int main(void)
 
     for (size_t i = 0; i < sizeof(disk); i++)
         disk[i] = model[i] = (uint8_t)next();
-    assert(p4_sdread_init(&test_card) == ESP_OK && ahead_task);
+    assert(p4_sdread_init(&test_card, NULL) == ESP_OK && ahead_task);
     /* Mostly streams, a jump every 11th, a write every 13th, a failed block
        read every 71st */
     for (unsigned i = 0; i < OPERATIONS; i++)

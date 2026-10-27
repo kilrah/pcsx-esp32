@@ -1,0 +1,40 @@
+menu "PCSX P4 Wi-Fi"
+
+config PCSX_P4_WIFI
+    bool "Wi-Fi in the menu"
+    depends on PCSX_P4_MENU
+    default y
+    help
+        Settings > Wi-Fi joins a network, and File Transfer serves the SD
+        card over HTTP. Needs an ESP-Hosted co-processor. Wi-Fi starts only
+        from these menu items.
+
+config PCSX_P4_WIFI_PREFER_5GHZ
+    bool "Prefer 5 GHz Wi-Fi"
+    depends on PCSX_P4_WIFI && SLAVE_SOC_WIFI_SUPPORT_5G
+    default y
+    help
+        Scan all channels and pick a 5 GHz access point for the network
+        unless it is much weaker than a 2.4 GHz one.
+
+config PCSX_P4_WIFI_5GHZ_RSSI_BONUS
+    int "5 GHz RSSI bonus (dB)"
+    depends on PCSX_P4_WIFI_PREFER_5GHZ
+    range 0 60
+    default 20
+    help
+        A 5 GHz access point wins while its RSSI is within this many dB
+        of the best 2.4 GHz one.
+
+config PCSX_P4_WIFI_MEMORY_LOG
+    bool "Log internal memory around Wi-Fi"
+    depends on PCSX_P4_WIFI
+    default n
+    help
+        Logs internal free, minimum and largest block and the largest DMA block,
+        for measurements: "before open"; "opened" or "open failed" for a first
+        start; "radio on" or "radio failed" when a kept driver starts again;
+        "closed" or "close failed"; and "transfer" every 2 s during File
+        Transfer.
+
+endmenu

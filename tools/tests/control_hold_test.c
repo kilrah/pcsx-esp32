@@ -133,8 +133,9 @@ void pcsx_profile_interrupted(void)
     interruptions++;
 }
 
-static bool holding, quit, in_range;
-static unsigned frames, states, resets, stops;
+static bool holding, quit, in_range, held_call;
+static unsigned frames, states, resets, stops, last_slot;
+static bool last_load;
 
 bool pcsx_profile_quiet(void)
 {
@@ -146,11 +147,15 @@ static void quiesce(void)
     __atomic_add_fetch(&stops, 1, __ATOMIC_SEQ_CST);
 }
 
+/* Saves succeed and loads fail, so the result shows which ran. */
 static esp_err_t state(bool load, unsigned slot)
 {
-    assert(!__atomic_load_n(&holding, __ATOMIC_SEQ_CST));
+    assert(!__atomic_load_n(&holding, __ATOMIC_SEQ_CST)
+            || __atomic_load_n(&held_call, __ATOMIC_SEQ_CST));
+    last_load = load;
+    last_slot = slot;
     __atomic_add_fetch(&states, 1, __ATOMIC_SEQ_CST);
-    return ESP_OK;
+    return load ? ESP_FAIL : ESP_OK;
 }
 
 static void reset(void)
@@ -203,6 +208,18 @@ static bool hold_still(void)
     pcsx_control_set_running(rand() & 1);
     assert(!pcsx_control_request_state(true, 0, false) && !pcsx_control_request_reset());
     assert(!pcsx_control_hold(10));
+    /* The holder's save or load runs on the frontend thread, then nothing. */
+    if (rand() & 1)
+    {
+        bool load = rand() & 1;
+        unsigned slot = rand() % 2 ? PCSX_CONTROL_AUTO_SLOT : (unsigned)rand() % 10;
+        __atomic_store_n(&held_call, true, __ATOMIC_SEQ_CST);
+        assert(pcsx_control_held_state(load, slot) == (load ? ESP_FAIL : ESP_OK));
+        __atomic_store_n(&held_call, false, __ATOMIC_SEQ_CST);
+        assert(count(&states) == s + 1 && last_load == load && last_slot == slot);
+        s++;
+    }
+    assert(pcsx_control_held_state(false, PCSX_CONTROL_AUTO_SLOT + 1) == ESP_ERR_INVALID_ARG);
     usleep(2000);
     assert(count(&frames) == f && count(&states) == s && count(&resets) == r);
     __atomic_store_n(&holding, false, __ATOMIC_SEQ_CST);
@@ -279,7 +296,14 @@ int main(void)
         usleep(100);
     assert(count(&states) == s + 1);
     assert(hold_still());
-    /* The queue is free again at once. */
+    /* The queue is free again at once; the auto slot is the last one. */
+    assert(!pcsx_control_request_state(false, PCSX_CONTROL_AUTO_SLOT + 1, false));
+    ticket = pcsx_control_request_state(false, PCSX_CONTROL_AUTO_SLOT, false);
+    assert(ticket);
+    pcsx_control_set_running(true);
+    while (!pcsx_control_result(ticket, &result))
+        usleep(100);
+    assert(result == ESP_OK && !last_load && last_slot == PCSX_CONTROL_AUTO_SLOT);
     ticket = pcsx_control_request_state(false, 1, false);
     assert(ticket);
     pcsx_control_set_running(true);
@@ -330,7 +354,7 @@ int main(void)
             break;
         case 1:
             if (rand() & 1)
-                pcsx_control_request_state(rand() & 1, rand() % 10, false);
+                pcsx_control_request_state(rand() & 1, rand() % 11, false);
             else
                 pcsx_control_request_reset();
             break;

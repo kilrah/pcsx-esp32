@@ -10,6 +10,9 @@
 
 #include "esp_err.h"
 
+/* The automatic state slot */
+#define PCSX_CONTROL_AUTO_SLOT 10
+
 esp_err_t pcsx_control_init(void);
 void pcsx_control_set_running(bool running);
 /* True while a resume is requested (the game runs or will). */
@@ -20,8 +23,12 @@ bool pcsx_control_running(void);
    While held, save/load/reset and further holds are busy. */
 bool pcsx_control_hold(uint32_t timeout_ms);
 void pcsx_control_release(void);
+/* The holder only: a save or load run by the frontend task during the hold;
+   returns its result. */
+esp_err_t pcsx_control_held_state(bool load, unsigned slot);
 void pcsx_control_status(void);
-/* Returns a ticket, or 0 if busy or invalid. Requests also run while stopped.
+/* Slots 0-9 and PCSX_CONTROL_AUTO_SLOT. Returns a ticket, or 0 if busy or
+   invalid. Requests also run while stopped.
    A single owner uses keep; its result stays until the next kept completion. */
 uint32_t pcsx_control_request_state(bool load, unsigned slot, bool keep);
 /* Shares the state queue; stays busy until reset has run in a resumed frame. */

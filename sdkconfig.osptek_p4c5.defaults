@@ -3,7 +3,17 @@ CONFIG_SPIRAM_MODE_HEX=y
 # PSRAM at its 250 MHz maximum (datasheet v0.7); chip revision v3.x only.
 CONFIG_SPIRAM_SPEED_250M=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
-CONFIG_CACHE_L2_CACHE_256KB=y
+# A 512 KB L2 cache (128 B lines) holds most hot code and data from PSRAM. The
+# bootloader takes the same setting: flash it with the app.
+CONFIG_CACHE_L2_CACHE_512KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+# Internal RAM left for static data and heap is small with this cache.
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
+# Internal DMA memory kept from other allocations; the status bars and the
+# SD bounce buffer are in PSRAM, so drivers need less.
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=16384
+# Wi-Fi, the 800x480 LCD and touch leave no room for the extra hot code.
+# CONFIG_PCSX_IRAM_MORE_HOT is not set
 CONFIG_FREERTOS_HZ=250
 # Disc images use long file names.
 CONFIG_FATFS_LFN_HEAP=y
@@ -37,3 +47,44 @@ CONFIG_PCSX_P4_AUDIO_HIGH_PASS_HZ=300
 CONFIG_ESP32P4_REV_MIN_301=y
 # The card takes the carrier's 3.3 V rail.
 CONFIG_PCSX_SD_LDO_CHAN=-1
+# Multi-block card writes time out now and then on this board.
+CONFIG_PCSX_SD_SINGLE_BLOCK_WRITES=y
+# Wi-Fi for the menu: an ESP32-C5 by ESP-Hosted on SDMMC slot 1 (the SD card
+# uses slot 0). It starts only from the Wi-Fi page or File Transfer.
+CONFIG_SLAVE_IDF_TARGET_ESP32C5=y
+CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
+CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
+CONFIG_ESP_HOSTED_SDIO_4_BIT_BUS=y
+CONFIG_ESP_HOSTED_SDIO_CLOCK_FREQ_KHZ=40000
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=19
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=18
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=14
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=15
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=16
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=17
+CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
+# Internal RAM is short: Wi-Fi, LWIP and ESP-Hosted buffers prefer PSRAM.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM=y
+# Kept after Wi-Fi opens, so also in PSRAM: the ESP-Hosted task stacks and the
+# default event loop; received packets are copied into PSRAM pbufs at once.
+CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y
+CONFIG_ESP_EVENT_LOOP_IN_EXT_RAM=y
+CONFIG_LWIP_L2_TO_L3_COPY=y
+# File Transfer throughput
+CONFIG_WIFI_RMT_DYNAMIC_TX_BUFFER_NUM=64
+CONFIG_WIFI_RMT_TX_BA_WIN=32
+CONFIG_WIFI_RMT_RX_BA_WIN=16
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=41760
+CONFIG_LWIP_TCP_WND_DEFAULT=65535
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=48
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=48
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=48
+CONFIG_LWIP_TCP_SACK_OUT=y
+# Long file names in File Transfer requests
+CONFIG_HTTPD_MAX_URI_LEN=1024
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+# TLS buffers in PSRAM (internal DMA RAM is short with the 512 KB L2 cache)
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+# Wi-Fi power saving runs on the co-processor: no host sleep code in IRAM.
+# CONFIG_WIFI_RMT_SLP_IRAM_OPT is not set

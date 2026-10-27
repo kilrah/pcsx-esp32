@@ -15,6 +15,7 @@
 
 #include "p4_board.h"
 #include "pcsx_control.h"
+#include "pcsx_png.h"
 #include "pcsx_profile.h"
 
 static bool running = true, quiet, state_busy, last_load, last_keep;
@@ -79,6 +80,27 @@ bool pcsx_control_result(uint32_t ticket, esp_err_t *result)
     return false;
 }
 
+/* The game hold (MENU_HOLD_MS): one holder; refused when hold_busy */
+static bool hold_busy, game_held;
+static unsigned holds, releases;
+
+bool pcsx_control_hold(uint32_t timeout_ms)
+{
+    assert(timeout_ms == 2000);
+    if (hold_busy || game_held)
+        return false;
+    game_held = true;
+    holds++;
+    return true;
+}
+
+void pcsx_control_release(void)
+{
+    assert(game_held);
+    game_held = false;
+    releases++;
+}
+
 bool pcsx_profile_quiet(void)
 {
     return quiet;
@@ -91,16 +113,27 @@ void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
     disturbs++;
 }
 
-/* The settings file: frameskip, frameskip_threshold and stalls */
+/* The settings file: frameskip, frameskip_threshold, stalls, interlace and
+   the state choices */
 static char setting_frameskip[16], setting_threshold[16], setting_stalls[16],
-        setting_interlace[16];
+        setting_interlace[16], setting_slot[16], setting_auto_save[16], setting_auto_load[16];
 static unsigned setting_writes;
-bool p4_setting_get(const char *key, char *value, size_t size)
+static bool setting_fails;
+
+static char *setting(const char *key)
 {
-    const char *text = !strcmp(key, "frameskip") ? setting_frameskip
+    return !strcmp(key, "frameskip") ? setting_frameskip
             : !strcmp(key, "frameskip_threshold") ? setting_threshold
             : !strcmp(key, "stalls") ? setting_stalls
-            : !strcmp(key, "interlace") ? setting_interlace : "";
+            : !strcmp(key, "interlace") ? setting_interlace
+            : !strcmp(key, "state_slot") ? setting_slot
+            : !strcmp(key, "state_auto_save") ? setting_auto_save
+            : !strcmp(key, "state_auto_load") ? setting_auto_load : NULL;
+}
+
+bool p4_setting_get(const char *key, char *value, size_t size)
+{
+    const char *text = setting(key) ? setting(key) : "";
     if (!text[0] || strlen(text) >= size)
         return false;
     strcpy(value, text);
@@ -109,11 +142,10 @@ bool p4_setting_get(const char *key, char *value, size_t size)
 
 bool p4_setting_set(const char *key, const char *value)
 {
-    char *text = !strcmp(key, "frameskip") ? setting_frameskip
-            : !strcmp(key, "frameskip_threshold") ? setting_threshold
-            : !strcmp(key, "stalls") ? setting_stalls
-            : !strcmp(key, "interlace") ? setting_interlace : NULL;
+    char *text = setting(key);
     assert(text && strlen(value) < sizeof(setting_frameskip));
+    if (setting_fails)
+        return false;
     strcpy(text, value);
     setting_writes++;
     return true;
@@ -134,10 +166,11 @@ int64_t esp_timer_get_time(void)
     return now_us;
 }
 
-static bool no_memory;
+/* no_pictures: only the picture buffers fail. */
+static bool no_memory, no_pictures;
 void *heap_caps_malloc(size_t size, unsigned caps)
 {
-    return no_memory ? NULL : malloc(size);
+    return no_memory || (no_pictures && size == 120 * 90 * 2) ? NULL : malloc(size);
 }
 
 void heap_caps_free(void *p)
@@ -210,8 +243,11 @@ bool p4_sd_ready(void)
     return card_ready;
 }
 static const char *game_path = "/sdcard/roms/Mr. Driller (USA)/Mr. Driller (USA).cue";
-static long sizes[10] = {-1, 2167850, -1, -1, -1, -1, -1, -1, -1, 300};
+static long sizes[11] = {-1, 2167850, -1, -1, -1, -1, -1, -1, -1, 300, -1};
 static char started[200];
+/* Slots with a picture, as rows of one color each, and the reads */
+static unsigned pictures, picture_reads;
+static uint8_t picture_rows[PCSX_PNG_RAW_BYTES];
 
 int p4_game_folders(char (*names)[P4_GAME_NAME], int max)
 {
@@ -231,13 +267,41 @@ const char *p4_game_path(void)
 
 long p4_state_size(unsigned slot)
 {
-    assert(slot < 10);
+    assert(slot <= 10);
     return sizes[slot];
 }
 
-void p4_game(const char *folder)
+size_t p4_state_picture_bytes(void)
 {
+    return 1000;
+}
+
+/* Slot n: red n * 20 + row, green 0x80 + column / 2, blue 0xff */
+const uint8_t *p4_state_picture(unsigned slot, uint8_t *work)
+{
+    assert(slot <= 10 && work && sizes[slot] >= 0);
+    picture_reads++;
+    if (!(pictures >> slot & 1))
+        return NULL;
+    for (int y = 0; y < PCSX_PNG_HEIGHT; y++)
+        for (int x = 0; x < PCSX_PNG_WIDTH; x++)
+        {
+            uint8_t *p = picture_rows + y * PCSX_PNG_ROW_BYTES + 1 + x * 3;
+            p[0] = slot * 20 + y;
+            p[1] = 0x80 + x / 2;
+            p[2] = 0xff;
+        }
+    return picture_rows;
+}
+
+/* The game change: the folder, and an auto save failure to show */
+static bool auto_save_fails;
+void p4_game_change(const char *folder, void (*notice)(const char *message))
+{
+    assert(game_held);
     snprintf(started, sizeof(started), "%s", folder);
+    if (auto_save_fails)
+        notice("Auto save failed");
 }
 
 /* The LCD: what the panel shows and the menu mode */
@@ -278,6 +342,9 @@ void p4_lcd_menu_close(const uint16_t *saved)
 }
 
 #include "p4_menu.c"
+
+/* Auto Save and Auto Load on the settings page with CONFIG_PCSX_STATE_AUTO */
+#define AUTO_ROWS (STATE_AUTO ? 2 : 0)
 
 static uint16_t pixel(int x, int y)
 {
@@ -434,14 +501,45 @@ static void test_slot_save_load_reset(void)
 {
     open();
     go_to(ITEM_SLOT);
-    /* Left from 0 wraps to 9; Right goes back; the box reads each slot. */
+    /* Auto comes before 0: Left from 0 gives Auto, then 9; Right goes back.
+       The box reads each slot: Empty, its picture, or No picture and the
+       size. */
+    pictures = 1u << 1;
     press(PCSX_SERIAL_LEFT);
-    assert(menu.slot == 9 && menu.slot_size == 300);
+    assert(menu.slot == MENU_AUTO_SLOT && menu.slot_size == -1 && !menu.slot_picture);
+    assert(text_at(MENU_LIST_RIGHT - 8 * 7, MENU_LIST_Y + 16, "< Auto >", P4_UI_COLOR_TEXT));
+    assert(text_at(MENU_BOX_X, MENU_LIST_Y - 2 + MENU_BOX_H + 4, "Slot Auto",
+            P4_UI_COLOR_DIM));
+    assert(line_has(MENU_LIST_Y - 2 + (MENU_BOX_H - 13) / 2, MENU_BOX_X, MENU_BOX_X + 120,
+            P4_UI_COLOR_DIM));
+    press(PCSX_SERIAL_LEFT);
+    assert(menu.slot == 9 && menu.slot_size == 300 && !menu.slot_picture);
     assert(text_at(MENU_LIST_RIGHT - 5 * 7, MENU_LIST_Y + 16, "< 9 >", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_BOX_X, MENU_LIST_Y - 2 + MENU_BOX_H + 4, "Slot 9", P4_UI_COLOR_DIM));
+    int text_x = MENU_BOX_X + (MENU_BOX_W - p4_ui_text_width("No picture")) / 2;
+    int text_y = MENU_LIST_Y - 2 + (MENU_BOX_H - P4_FONT_HEIGHT) / 2 - P4_UI_LINE / 2;
+    assert(text_at(text_x, text_y, "No picture", P4_UI_COLOR_DIM));
+    text_x = MENU_BOX_X + (MENU_BOX_W - p4_ui_text_width("1 KiB")) / 2;
+    assert(text_at(text_x, text_y + P4_UI_LINE, "1 KiB", P4_UI_COLOR_DIM));
     press(PCSX_SERIAL_RIGHT);
+    assert(menu.slot == MENU_AUTO_SLOT);
     press(PCSX_SERIAL_RIGHT);
-    assert(menu.slot == 1 && menu.slot_size == 2167850);
+    assert(menu.slot == 0);
+    unsigned reads = picture_reads;
+    press(PCSX_SERIAL_RIGHT);
+    assert(menu.slot == 1 && menu.slot_size == 2167850 && menu.slot_picture);
+    assert(picture_reads == reads + 1);
+    /* The picture at 3/4 fills the box: box pixel x, y from picture pixel
+       x * 4 / 3, y * 4 / 3 */
+    for (int y = 0; y < MENU_BOX_H; y++)
+        for (int x = 0; x < MENU_BOX_W; x++)
+        {
+            unsigned red = 20 + y * 4 / 3, green = 0x80 + x * 4 / 3 / 2;
+            uint16_t color = (red >> 3) << 11 | (green >> 2) << 5 | 0xff >> 3;
+            assert(pixel(MENU_BOX_X + x, MENU_LIST_Y - 2 + y) == color);
+        }
+    assert(pixel(MENU_BOX_X - 1, MENU_LIST_Y - 3) == P4_UI_COLOR_BORDER);
+    assert(pixel(MENU_BOX_X + MENU_BOX_W, MENU_LIST_Y - 2 + MENU_BOX_H) == P4_UI_COLOR_BORDER);
     /* The slot also changes on Save State and Load State. */
     go_to(ITEM_SAVE);
     press(PCSX_SERIAL_RIGHT);
@@ -459,10 +557,11 @@ static void test_slot_save_load_reset(void)
     p4_menu_tick();
     assert(menu.pending == PENDING_SAVE);
     sizes[2] = 1000;
+    pictures |= 1u << 2;
     complete(tickets, ESP_OK);
     p4_menu_tick();
     assert(menu.pending == PENDING_NONE && !strcmp(menu.message, "Saved slot 2"));
-    assert(menu.slot_size == 1000 && menu.open);
+    assert(menu.slot_size == 1000 && menu.slot_picture && menu.open);
     /* A full queue answers Busy; a failed save is reported. */
     state_busy = true;
     press(PCSX_SERIAL_A);
@@ -514,8 +613,191 @@ static void test_slot_save_load_reset(void)
     assert(!menu.open && running && resumes == resumes0 + 1);
     /* The slot is kept for the next opening. */
     open();
-    assert(menu.slot == 2 && menu.cursor == 0);
+    assert(menu.slot == 2 && menu.cursor == 0 && menu.slot_picture);
+    /* The picture buffers live while the menu is open. */
+    assert(menu.thumb && menu.picture_work);
     p4_menu_close();
+    assert(!menu.thumb && !menu.picture_work);
+    /* Without memory for them the box has no picture. */
+    no_pictures = true;
+    open();
+    assert(menu.slot == 2 && !menu.slot_picture && !menu.thumb && !menu.picture_work);
+    p4_menu_close();
+    no_pictures = false;
+
+    /* The auto slot: saved and loaded as the others */
+    open();
+    go_to(ITEM_SAVE);
+    press(PCSX_SERIAL_LEFT);
+    press(PCSX_SERIAL_LEFT);
+    press(PCSX_SERIAL_LEFT);
+    assert(menu.slot == MENU_AUTO_SLOT);
+    press(PCSX_SERIAL_A);
+    assert(!last_load && last_slot == MENU_AUTO_SLOT && !strcmp(menu.message, "Saving slot Auto..."));
+    sizes[MENU_AUTO_SLOT] = 4000;
+    complete(tickets, ESP_OK);
+    p4_menu_tick();
+    assert(!strcmp(menu.message, "Saved slot Auto") && menu.slot_size == 4000);
+    go_to(ITEM_LOAD);
+    press(PCSX_SERIAL_A);
+    assert(last_load && last_slot == MENU_AUTO_SLOT && !strcmp(menu.message, "Loading slot Auto..."));
+    complete(tickets, -1);
+    p4_menu_tick();
+    assert(!strcmp(menu.message, "Load slot Auto failed"));
+    /* The slot choice is saved between frames: "auto" or the digit */
+    p4_menu_close();
+    p4_menu_upkeep();
+    assert(!strcmp(setting_slot, "auto"));
+    open();
+    go_to(ITEM_SLOT);
+    press(PCSX_SERIAL_RIGHT);
+    press(PCSX_SERIAL_RIGHT);
+    press(PCSX_SERIAL_RIGHT);
+    assert(menu.slot == 2);
+    p4_menu_close();
+    quiet = true;
+    p4_menu_upkeep();
+    assert(!strcmp(setting_slot, "auto"));
+    quiet = false;
+    p4_menu_upkeep();
+    assert(!strcmp(setting_slot, "2"));
+    /* Read at boot */
+    strcpy(setting_slot, "auto");
+    p4_menu_init();
+    open();
+    assert(menu.slot == MENU_AUTO_SLOT);
+    p4_menu_close();
+    for (int i = 0; i < 4; i++)
+    {
+        static const char *const bad[] = {"10", "-1", "Auto", "2x"};
+        strcpy(setting_slot, bad[i]);
+        p4_menu_init();
+        open();
+        assert(menu.slot == 0);
+        p4_menu_close();
+    }
+    strcpy(setting_slot, "2");
+    p4_menu_init();
+    open();
+    assert(menu.slot == 2);
+    p4_menu_close();
+    setting_writes = 0;
+}
+
+/* Auto Save (on at first) and Auto Load (off), saved between frames; with
+   CONFIG_PCSX_STATE_AUTO off neither shows nor runs. */
+static void test_state_auto(void)
+{
+    bool save, load;
+
+    p4_menu_init();
+    pcsx_board_state_auto(&save, &load);
+    assert(save == STATE_AUTO && !load);
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    bool shown = false;
+    for (int i = 0; i < menu.rows; i++)
+        shown |= menu.items[i] == ITEM_AUTO_SAVE || menu.items[i] == ITEM_AUTO_LOAD;
+    assert(shown == STATE_AUTO);
+    if (STATE_AUTO)
+    {
+        go_to(ITEM_AUTO_SAVE);
+        int y = MENU_LIST_Y + menu.cursor * 16;
+        assert(text_at(MENU_TEXT_X, y, "Auto Save", P4_UI_COLOR_TEXT));
+        assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< On >", P4_UI_COLOR_TEXT));
+        press(PCSX_SERIAL_RIGHT);
+        assert(text_at(MENU_WIDE_RIGHT - 7 * 7, y, "< Off >", P4_UI_COLOR_TEXT));
+        go_to(ITEM_AUTO_LOAD);
+        y = MENU_LIST_Y + menu.cursor * 16;
+        assert(text_at(MENU_TEXT_X, y, "Auto Load", P4_UI_COLOR_TEXT));
+        assert(text_at(MENU_WIDE_RIGHT - 7 * 7, y, "< Off >", P4_UI_COLOR_TEXT));
+        press(PCSX_SERIAL_LEFT);
+        assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< On >", P4_UI_COLOR_TEXT));
+        pcsx_board_state_auto(&save, &load);
+        assert(!save && load);
+    }
+    p4_menu_close();
+    p4_menu_upkeep();
+    if (STATE_AUTO)
+        assert(!strcmp(setting_auto_save, "off") && !strcmp(setting_auto_load, "on")
+                && setting_writes == 2);
+    else
+        assert(!setting_writes);
+    /* Read at boot; other values give the defaults. */
+    strcpy(setting_auto_save, "off");
+    strcpy(setting_auto_load, "on");
+    p4_menu_init();
+    pcsx_board_state_auto(&save, &load);
+    assert(!save && load == STATE_AUTO);
+    strcpy(setting_auto_save, "no");
+    strcpy(setting_auto_load, "yes");
+    p4_menu_init();
+    pcsx_board_state_auto(&save, &load);
+    assert(save == STATE_AUTO && !load);
+    p4_menu_upkeep();
+    setting_slot[0] = setting_auto_save[0] = setting_auto_load[0] = '\0';
+    p4_menu_init();
+
+    /* Before a game change, with no frame run: the choices are written at
+       once; a failed write is reported. */
+    open();
+    go_to(ITEM_SLOT);
+    press(PCSX_SERIAL_LEFT);
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    if (STATE_AUTO)
+    {
+        go_to(ITEM_AUTO_SAVE);
+        press(PCSX_SERIAL_RIGHT);
+        go_to(ITEM_AUTO_LOAD);
+        press(PCSX_SERIAL_RIGHT);
+    }
+    assert(p4_menu_settings_save());
+    p4_menu_close();
+    p4_menu_init();
+    pcsx_board_state_auto(&save, &load);
+    assert(!save && load == STATE_AUTO);
+    open();
+    assert(menu.slot == MENU_AUTO_SLOT);
+    /* Nothing changed: nothing written */
+    unsigned writes = setting_writes;
+    assert(p4_menu_settings_save() && setting_writes == writes);
+    /* A failed held save is reported; the next one writes the choice. */
+    go_to(ITEM_SLOT);
+    press(PCSX_SERIAL_RIGHT);
+    setting_fails = true;
+    assert(!p4_menu_settings_save() && !strcmp(setting_slot, "auto"));
+    setting_fails = false;
+    assert(p4_menu_settings_save() && !strcmp(setting_slot, "0"));
+    p4_menu_close();
+    /* A write that failed between frames is not tried again there, but
+       the held save before a restart writes it; the next boot reads it. */
+    if (STATE_AUTO)
+    {
+        open();
+        go_to(ITEM_SETTINGS);
+        press(PCSX_SERIAL_A);
+        go_to(ITEM_AUTO_LOAD);
+        press(PCSX_SERIAL_RIGHT);
+        p4_menu_close();
+        setting_fails = true;
+        p4_menu_upkeep();
+        setting_fails = false;
+        writes = setting_writes;
+        p4_menu_upkeep();
+        assert(setting_writes == writes && !strcmp(setting_auto_load, "on"));
+        assert(p4_menu_settings_save() && !strcmp(setting_auto_load, "off"));
+        assert(setting_writes == writes + 1);
+        p4_menu_init();
+        pcsx_board_state_auto(&save, &load);
+        assert(!load);
+    }
+    /* The slot of the earlier tests */
+    strcpy(setting_slot, "2");
+    setting_auto_save[0] = setting_auto_load[0] = '\0';
+    p4_menu_init();
+    setting_writes = 0;
 }
 
 static void test_settings(void)
@@ -523,7 +805,7 @@ static void test_settings(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(menu.page == PAGE_SETTINGS && menu.rows == 5 && item() == ITEM_FRAMESKIP);
+    assert(menu.page == PAGE_SETTINGS && menu.rows == 5 + AUTO_ROWS && item() == ITEM_FRAMESKIP);
     assert(text_at(MENU_TEXT_X, MENU_TITLE_Y + 16, "Settings", P4_UI_COLOR_DIM));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y, "< Off >", P4_UI_COLOR_TEXT));
     press(PCSX_SERIAL_DOWN);
@@ -566,11 +848,11 @@ static void test_frameskip(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(item() == ITEM_FRAMESKIP && menu.rows == 5);
+    assert(item() == ITEM_FRAMESKIP && menu.rows == 5 + AUTO_ROWS);
     /* Right: Auto, which brings Threshold; Right again: 1 */
     press(PCSX_SERIAL_RIGHT);
     assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes != before);
-    assert(menu.rows == 6 && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
+    assert(menu.rows == 6 + AUTO_ROWS && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
     assert(text_at(MENU_WIDE_RIGHT - 8 * 7, MENU_LIST_Y, "< Auto >", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y + 16, "< 50% >", P4_UI_COLOR_TEXT));
     /* Threshold in 10% steps, 10% to 90%; each step is a change for the core. */
@@ -588,7 +870,7 @@ static void test_frameskip(void)
     press(PCSX_SERIAL_RIGHT);
     press(PCSX_SERIAL_UP);
     press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 5);
+    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 5 + AUTO_ROWS);
     assert(text_at(MENU_WIDE_RIGHT - 5 * 7, MENU_LIST_Y, "< 1 >", P4_UI_COLOR_TEXT));
     /* Up to 9, then Off; Left from Off wraps to 9 */
     for (int i = 0; i < 8; i++)
@@ -706,10 +988,9 @@ static void test_stalls(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    press(PCSX_SERIAL_UP);
-    press(PCSX_SERIAL_UP);
-    assert(item() == ITEM_STALLS && menu.items[menu.rows - 2] == ITEM_STALLS);
-    int y = MENU_LIST_Y + (menu.rows - 2) * 16;
+    go_to(ITEM_STALLS);
+    assert(menu.items[menu.rows - 2 - AUTO_ROWS] == ITEM_STALLS);
+    int y = MENU_LIST_Y + menu.cursor * 16;
     assert(text_at(MENU_TEXT_X, y, "CPU Stalls", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< On >", P4_UI_COLOR_TEXT));
     /* Left and Right both toggle. */
@@ -770,9 +1051,9 @@ static void test_interlace(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    press(PCSX_SERIAL_UP);
-    assert(item() == ITEM_INTERLACE && menu.items[menu.rows - 1] == ITEM_INTERLACE);
-    int y = MENU_LIST_Y + (menu.rows - 1) * 16;
+    go_to(ITEM_INTERLACE);
+    assert(menu.items[menu.rows - 1 - AUTO_ROWS] == ITEM_INTERLACE);
+    int y = MENU_LIST_Y + menu.cursor * 16;
     assert(text_at(MENU_TEXT_X, y, "Interlace", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 11 * 7, y, "< Discard >", P4_UI_COLOR_TEXT));
     press(PCSX_SERIAL_RIGHT);
@@ -802,7 +1083,7 @@ static void test_interlace(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    press(PCSX_SERIAL_UP);
+    go_to(ITEM_INTERLACE);
     press(PCSX_SERIAL_RIGHT);
     assert(pcsx_board_interlace() == PCSX_INTERLACE_PROGRESSIVE);
     press(PCSX_SERIAL_LEFT);
@@ -900,10 +1181,22 @@ static void test_game_list(void)
     now_us += 30000;
     p4_menu_tick();
     assert(menu.marquee.offset == 2);
-    /* A moves to the game for every boot; the board restarts. */
+    /* A moves to the game for every boot, with the game held for its card
+       and auto state; the board restarts. A busy hold changes nothing. */
+    hold_busy = true;
+    press(PCSX_SERIAL_A);
+    assert(!started[0] && !strcmp(menu.message, "Busy"));
+    hold_busy = false;
+    unsigned holds0 = holds;
     press(PCSX_SERIAL_A);
     assert(!strcmp(started, "keep Gran Turismo 2 - Arcade Mode [NTSC-U] [SCUS-94455]"));
-    assert(!strcmp(menu.message, "Cannot start this game"));
+    assert(!strcmp(menu.message, "Cannot start this game") && holds == holds0 + 1 && !game_held);
+    /* An auto save failure is shown before the restart. */
+    auto_save_fails = true;
+    unsigned presents1 = presents;
+    press(PCSX_SERIAL_A);
+    assert(presents > presents1 + 1 && !game_held);
+    auto_save_fails = false;
     press(PCSX_SERIAL_B);
     assert(menu.page == PAGE_MAIN && item() == ITEM_GAME_LIST);
     p4_menu_close();
@@ -1092,12 +1385,15 @@ static void test_layers(void)
 }
 #endif
 
+/* menu_wifi_test.c takes the fakes above with its own tests. */
+#ifndef MENU_TEST_NO_MAIN
 int main(void)
 {
     test_no_memory();
     test_open_and_rows();
     test_cursor_and_repeat();
     test_slot_save_load_reset();
+    test_state_auto();
     test_settings();
     test_frameskip();
     test_mute();
@@ -1117,3 +1413,4 @@ int main(void)
 #endif
     return 0;
 }
+#endif

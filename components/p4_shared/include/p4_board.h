@@ -15,6 +15,8 @@
 
 /* True once the SD card is mounted. Commands that use the card wait for it. */
 bool p4_sd_ready(void);
+/* The FatFs drive number of the mounted card, or 0xff */
+uint8_t p4_sd_drive(void);
 
 /* Bytes of a game folder name in p4_game_folders() */
 #define P4_GAME_NAME 128
@@ -22,15 +24,32 @@ bool p4_sd_ready(void);
 /* Without a folder, logs the saved game folder and the folders in
    /sdcard/roms. With one, saves it in /sdcard/game.txt for the next boot
    ("keep FOLDER": every boot) and restarts; "-" removes the file, which
-   returns to CONFIG_PCSX_P4_GAME_DIR. */
+   returns to CONFIG_PCSX_P4_GAME_DIR. Before that, with the game held
+   (pcsx_control_hold()): the memory card is stored (a failure keeps the
+   game), then the auto state slot if chosen (a failure is logged). */
 void p4_game(const char *folder);
+/* p4_game() that also shows an auto save failure with notice, 2 s before
+   the restart. */
+void p4_game_change(const char *folder, void (*notice)(const char *message));
 /* The folders of /sdcard/roms that hold a CUE file, in name order; returns
    how many, at most max. Longer names are left out. */
 int p4_game_folders(char (*names)[P4_GAME_NAME], int max);
+/* Restarts with the game of this boot: kept for every boot if it was, else
+   for the next boot; no auto state is saved. Returns only when that choice
+   cannot be saved. */
+void p4_game_restart(void);
 /* The CUE file of this boot, or "" */
 const char *p4_game_path(void);
-/* The size of this game's state file in a slot, or -1 without one */
+/* The size of this game's state file in a slot (0-9, 10 auto), or -1
+   without one. The file is the one a load reads: the slot file, else its
+   .bak. */
 long p4_state_size(unsigned slot);
+/* Bytes of work for p4_state_picture() */
+size_t p4_state_picture_bytes(void);
+/* The picture of that state file: <slot file>.png, else its .bak, when its
+   tag names that file's checksum. Returns its rows in work (see
+   pcsx_png_decode()), or NULL. */
+const uint8_t *p4_state_picture(unsigned slot, uint8_t *work);
 
 /* Moves the DAC volume by steps of 3 dB, between -60 and 0 dB; 0 steps
    reads it. False without a speaker. The volume is saved 2 s after the

@@ -183,10 +183,11 @@ static void pad_build(unsigned region, uint32_t mask)
 /* The small picture and the strips */
 size_t p4c5_pad_bytes(void)
 {
-    size_t bytes = (size_t)SMALL_W * SMALL_H * sizeof(uint32_t);
+    size_t bytes = P4C5_PAD_BYTES((size_t)SMALL_W * SMALL_H * sizeof(uint32_t));
 
     for (unsigned i = 0; i < STRIPS; i++)
-        bytes += (size_t)s_strip_rects[i].width * s_strip_rects[i].height * sizeof(uint32_t);
+        bytes += P4C5_PAD_BYTES((size_t)s_strip_rects[i].width * s_strip_rects[i].height
+                * sizeof(uint32_t));
     return bytes;
 }
 
@@ -194,7 +195,8 @@ static esp_err_t pad_prepare(void)
 {
     size_t small = (size_t)SMALL_W * SMALL_H * sizeof(uint32_t);
 
-    s_small = heap_caps_aligned_alloc(64, small, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    s_small = heap_caps_aligned_alloc(P4C5_PAD_ALIGN, P4C5_PAD_BYTES(small),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
     if (!s_small)
         return ESP_ERR_NO_MEM;
     /* Transparent between the regions */
@@ -202,7 +204,8 @@ static esp_err_t pad_prepare(void)
     for (unsigned i = 0; i < STRIPS; i++)
     {
         size_t bytes = (size_t)s_strip_rects[i].width * s_strip_rects[i].height * sizeof(uint32_t);
-        s_strips[i] = heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        s_strips[i] = heap_caps_aligned_alloc(P4C5_PAD_ALIGN, P4C5_PAD_BYTES(bytes),
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
         if (!s_strips[i])
             return ESP_ERR_NO_MEM;
     }
@@ -358,7 +361,8 @@ static esp_err_t source_build(struct source_entry *e, const struct p4c5_pad_map 
             sy1 = m->in_y + m->in_h;
         p->w = sx1 - p->x;
         p->h = sy1 - p->y;
-        p->pixels = heap_caps_aligned_alloc(64, (size_t)p->w * p->h * sizeof(uint32_t),
+        p->pixels = heap_caps_aligned_alloc(P4C5_PAD_ALIGN,
+                P4C5_PAD_BYTES((size_t)p->w * p->h * sizeof(uint32_t)),
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
         if (!p->pixels)
         {

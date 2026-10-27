@@ -67,7 +67,7 @@ class SdReadTest(unittest.TestCase):
             text = board[board.index(signature):]
             return text[:text.index("\n}\n")]
 
-        self.assertIn("p4_sdread_init(card)", body("static esp_err_t sd_mount(void)"))
+        self.assertIn("p4_sdread_init(card, sd_recover)", body("static esp_err_t sd_mount(void)"))
         start = body("static esp_err_t sd_start(void)")
         self.assertGreater(start.index("atomic_store_explicit(&sd_ready, true, memory_order_release);"),
                            start.index("p4_sd_mount(&ops);"))
@@ -136,6 +136,26 @@ class SdReadTest(unittest.TestCase):
                 "-I" + str(root), "-I" + str(REPO / "components/p4_shared/include"),
                 str(REPO / "tools/tests/sdwait_test.c"),
                 str(REPO / "components/p4_shared/p4_sdmount.c"), "-o", str(binary),
+            ], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS", result.stdout)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_recover(self):
+        # The board's sd_recover(), cut out by name, on a fake IDF host
+        board = (REPO / "components/p4_shared/p4_board.c").read_text()
+        text = board[board.index("static esp_err_t sd_recover(sdmmc_card_t *sd_card)"):]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sdrecover_board.c").write_text(text[:text.index("\n}\n") + 3])
+            binary = root / "sdrecover_test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-function", "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all", "-g", "-I" + str(root),
+                str(REPO / "tools/tests/sdrecover_test.c"), "-o", str(binary),
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)

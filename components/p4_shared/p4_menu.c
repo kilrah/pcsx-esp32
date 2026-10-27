@@ -10,6 +10,7 @@
 #include "pcsx_board.h"
 #include "pcsx_control.h"
 #include "pcsx_memcard.h"
+#include "pcsx_png.h"
 #include "pcsx_profile.h"
 #include "pcsx_serial.h"
 #include "pcsx_serial_protocol.h"
@@ -32,6 +33,43 @@ static enum pcsx_interlace interlace_default(void)
     pcsx_board_panel(&width, &height);
     return pcsx_interlace_default(height);
 }
+#if CONFIG_PCSX_P4_WIFI
+#include "esp_attr.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "p4_keyboard.h"
+#include "p4_transfer.h"
+#include "p4_transfer_ui.h"
+#include "p4_wifi.h"
+#include "p4_wifi_ui.h"
+#endif
+
+#if CONFIG_PCSX_STATE_AUTO
+#define STATE_AUTO 1
+#else
+#define STATE_AUTO 0
+#endif
+
+/* Automatic states: the settings, changed by the console task and read by
+   any task */
+static atomic_bool state_auto_save = true, state_auto_load;
+
+static void state_auto_init(void)
+{
+    char text[8];
+
+    atomic_store(&state_auto_save, !p4_setting_get("state_auto_save", text, sizeof(text))
+            || strcmp(text, "off"));
+    atomic_store(&state_auto_load, p4_setting_get("state_auto_load", text, sizeof(text))
+            && !strcmp(text, "on"));
+}
+
+void pcsx_board_state_auto(bool *save, bool *load)
+{
+    *save = STATE_AUTO && atomic_load(&state_auto_save);
+    *load = STATE_AUTO && atomic_load(&state_auto_load);
+}
 
 #if CONFIG_PCSX_P4_MENU
 
@@ -49,7 +87,7 @@ static enum pcsx_interlace interlace_default(void)
 #define MENU_WIDE_RIGHT (P4_UI_PANEL_X + P4_UI_PANEL_W - 10)
 #define MENU_BOX_X (P4_UI_PANEL_X + 150)
 #define MENU_BOX_W 120
-#define MENU_BOX_H 80
+#define MENU_BOX_H 90
 #define MENU_BOX_CHARS (MENU_BOX_W / P4_FONT_WIDTH)
 #define MENU_NAME_LINES 4
 #define MENU_FOOTER_Y (P4_UI_PANEL_Y + P4_UI_PANEL_H - 8 - P4_FONT_HEIGHT)
@@ -57,18 +95,23 @@ static enum pcsx_interlace interlace_default(void)
 #define MENU_DIRECTIONS (PCSX_SERIAL_UP | PCSX_SERIAL_DOWN | PCSX_SERIAL_LEFT | PCSX_SERIAL_RIGHT)
 #define MENU_OPEN_KEYS (PCSX_SERIAL_SELECT | PCSX_SERIAL_START)
 #define MENU_GAMES 128
-#define MENU_SLOTS 10
+#define MENU_AUTO_SLOT PCSX_CONTROL_AUTO_SLOT
 #define FRAMESKIP_MAX 9
 #define THRESHOLD_MIN 10
 #define THRESHOLD_MAX 90
 #define THRESHOLD_STEP 10
 #define THRESHOLD_DEFAULT 50
+/* The task that runs the keyboard, the network list and File Transfer */
+#define SCREEN_STACK 6144
+/* How long a stopped game may take to answer a hold */
+#define MENU_HOLD_MS 2000
 
 enum page
 {
     PAGE_MAIN,
     PAGE_SETTINGS,
     PAGE_GAMES,
+    PAGE_WIFI,
 };
 
 enum item
@@ -79,6 +122,7 @@ enum item
     ITEM_LOAD,
     ITEM_RESET,
     ITEM_GAME_LIST,
+    ITEM_TRANSFER,
     ITEM_SETTINGS,
     ITEM_FRAMESKIP,
     ITEM_THRESHOLD,
@@ -86,10 +130,17 @@ enum item
     ITEM_MUTE,
     ITEM_STALLS,
     ITEM_INTERLACE,
+    ITEM_AUTO_SAVE,
+    ITEM_AUTO_LOAD,
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     ITEM_VIRTUAL_PAD,
     ITEM_PAD_OPACITY,
 #endif
+    ITEM_WIFI,
+    ITEM_WIFI_NETWORK,
+    ITEM_WIFI_PASSWORD,
+    ITEM_WIFI_CONNECT,
+    ITEM_WIFI_FORGET,
     ITEMS
 };
 
@@ -101,13 +152,15 @@ enum pending
 };
 
 static const char *TAG = "p4_nano";
-static const char *const page_names[] = {"Main", "Settings", "Game List"};
+static const char *const page_names[] = {"Main", "Settings", "Game List", "Settings > Wi-Fi"};
 static const char *const item_names[ITEMS] = {
-    "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "Settings",
-    "Frameskip", "Threshold", "Volume", "Mute", "CPU Stalls", "Interlace",
+    "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "File Transfer",
+    "Settings", "Frameskip", "Threshold", "Volume", "Mute", "CPU Stalls", "Interlace",
+    "Auto Save", "Auto Load",
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     "Virtual Pad", "Pad Opacity",
 #endif
+    "Wi-Fi", "Network", "Password", "Connect", "Forget",
 };
 static const enum page item_pages[ITEMS] = {
     [ITEM_FRAMESKIP] = PAGE_SETTINGS,
@@ -116,10 +169,17 @@ static const enum page item_pages[ITEMS] = {
     [ITEM_MUTE] = PAGE_SETTINGS,
     [ITEM_STALLS] = PAGE_SETTINGS,
     [ITEM_INTERLACE] = PAGE_SETTINGS,
+    [ITEM_AUTO_SAVE] = PAGE_SETTINGS,
+    [ITEM_AUTO_LOAD] = PAGE_SETTINGS,
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     [ITEM_VIRTUAL_PAD] = PAGE_SETTINGS,
     [ITEM_PAD_OPACITY] = PAGE_SETTINGS,
 #endif
+    [ITEM_WIFI] = PAGE_SETTINGS,
+    [ITEM_WIFI_NETWORK] = PAGE_WIFI,
+    [ITEM_WIFI_PASSWORD] = PAGE_WIFI,
+    [ITEM_WIFI_CONNECT] = PAGE_WIFI,
+    [ITEM_WIFI_FORGET] = PAGE_WIFI,
 };
 /* The frameskip, changed by the console task and read by the frontend task:
    0 off, PCSX_BOARD_FRAMESKIP_AUTO, or frames skipped after each drawn one */
@@ -144,6 +204,12 @@ static const char *const interlace_keys[PCSX_INTERLACE_MODES] = {
 static const char *const interlace_names[PCSX_INTERLACE_MODES] = {
     "Progressive", "Discard", "Bob", "Weave",
 };
+/* The menu's state slot (0-9 or MENU_AUTO_SLOT), set by the console task
+   and read by the frontend task */
+static atomic_uint state_slot;
+/* As in the settings file; frontend task only */
+static unsigned state_slot_saved;
+static bool auto_save_saved = true, auto_load_saved;
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
 /* As in the settings file; frontend task only */
 static bool pad_saved;
@@ -168,8 +234,13 @@ static struct
     enum item items[ITEMS];
     int rows, cursor, top;
     unsigned slot;
-    /* The size of the selected slot's file, or -1 */
+    /* The size of the selected slot's file, or -1, and its picture at 3/4
+       (RGB565) when slot_picture is set */
     long slot_size;
+    bool slot_picture;
+    uint16_t *thumb;
+    /* For p4_state_picture(), while open; NULL without memory */
+    uint8_t *picture_work;
     enum pending pending;
     uint32_t ticket;
     unsigned request_slot;
@@ -187,6 +258,70 @@ static struct
 } menu;
 /* Buttons held while closed, for Select and Start */
 static uint16_t closed_held;
+
+#if CONFIG_PCSX_P4_WIFI
+enum screen_state
+{
+    SCREEN_IDLE,
+    SCREEN_RUNNING,
+    SCREEN_ENDED
+};
+
+/* A screen runs in its own task. From start_screen() until it sets
+   SCREEN_ENDED, the task owns the menu, its pictures and the Wi-Fi state;
+   the console task then touches only screen.held, home and quit, and the
+   button fields of p4_menu_input(). After SCREEN_ENDED the console applies
+   how it ended. */
+static struct
+{
+    atomic_int state;
+    enum item item;
+    enum p4_ui_exit exit;
+    /* File Transfer: the game is held, files of it changed, and the card is
+       not settled (a cut replace not undone, the server not stopped, or old
+       memory card files left); the memory card stored first */
+    bool hold, changed, unsettled, card_saved;
+    /* Buttons held; home and the console closing the menu */
+    atomic_uint held;
+    atomic_bool home, quit;
+    /* Reads of the input while home waits */
+    atomic_uint home_reads;
+} screen;
+/* The game stays held after a failed restart (its files changed under it)
+   or a File Transfer that did not settle the card. */
+static bool card_held;
+
+/* Wi-Fi runs only while its page or File Transfer is open. The page edits
+   a network and password; the settings get them only once they connect.
+   Internal RAM is short: plain Wi-Fi data lives in PSRAM. */
+static bool wifi_on;
+static EXT_RAM_BSS_ATTR struct p4_settings_wifi wifi, wifi_saved;
+static EXT_RAM_BSS_ATTR char wifi_status[24];
+
+/* A connection runs in its own task, so the menu keeps working. */
+enum wifi_job
+{
+    WIFI_IDLE,
+    WIFI_BUSY,
+    WIFI_DONE,
+};
+
+static atomic_int wifi_job;
+/* Set when the page closes during a join: the join is dropped. */
+static atomic_bool wifi_cancel;
+static esp_err_t wifi_result;
+static EXT_RAM_BSS_ATTR struct p4_settings_wifi wifi_try;
+static EXT_RAM_BSS_ATTR char wifi_psk[65];
+static EXT_RAM_BSS_ATTR char wifi_address[16];
+
+static bool screen_running(void)
+{
+    return atomic_load(&screen.state) != SCREEN_IDLE;
+}
+
+static void wifi_connect(void);
+static void wifi_close(void);
+#endif
 
 static bool speaker(void)
 {
@@ -208,11 +343,17 @@ static bool item_shown(enum item item)
         return menu.game_count > 0;
     if (item == ITEM_THRESHOLD)
         return atomic_load(&frameskip_frames) == PCSX_BOARD_FRAMESKIP_AUTO;
+    if (item == ITEM_AUTO_SAVE || item == ITEM_AUTO_LOAD)
+        return STATE_AUTO;
     if (item == ITEM_VOLUME || item == ITEM_MUTE)
         return speaker();
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     if (item == ITEM_VIRTUAL_PAD || item == ITEM_PAD_OPACITY)
         return p4_board_virtual_pad_available();
+#endif
+#if !CONFIG_PCSX_P4_WIFI
+    if (item == ITEM_TRANSFER || item == ITEM_WIFI)
+        return false;
 #endif
     return true;
 }
@@ -266,8 +407,14 @@ static bool item_value(enum item item, char *value, size_t size)
     int frames = atomic_load(&frameskip_frames), db;
     bool muted;
 
-    if (item == ITEM_SLOT)
+    if (item == ITEM_SLOT && menu.slot == MENU_AUTO_SLOT)
+        snprintf(value, size, "< Auto >");
+    else if (item == ITEM_SLOT)
         snprintf(value, size, "< %u >", menu.slot);
+    else if (item == ITEM_AUTO_SAVE)
+        snprintf(value, size, "< %s >", atomic_load(&state_auto_save) ? "On" : "Off");
+    else if (item == ITEM_AUTO_LOAD)
+        snprintf(value, size, "< %s >", atomic_load(&state_auto_load) ? "On" : "Off");
     else if (item == ITEM_FRAMESKIP && frames == PCSX_BOARD_FRAMESKIP_AUTO)
         snprintf(value, size, "< Auto >");
     else if (item == ITEM_FRAMESKIP && frames)
@@ -290,39 +437,59 @@ static bool item_value(enum item item, char *value, size_t size)
     else if (item == ITEM_PAD_OPACITY)
         snprintf(value, size, "< %u%% >", p4_board_virtual_pad_opacity());
 #endif
-    else if (item == ITEM_GAME_LIST || item == ITEM_SETTINGS)
+    else if (item == ITEM_GAME_LIST || item == ITEM_SETTINGS || item == ITEM_WIFI)
         snprintf(value, size, ">");
+#if CONFIG_PCSX_P4_WIFI
+    else if (item == ITEM_WIFI_NETWORK)
+        snprintf(value, size, "%s", wifi.ssid[0] ? wifi.ssid : "(none)");
+    else if (item == ITEM_WIFI_PASSWORD)
+        /* A kept key does not tell the password's length. */
+        snprintf(value, size, "%s", wifi.password[0] || wifi.psk[0] ? "********" : "(none)");
+    else if (item == ITEM_WIFI_CONNECT && wifi_status[0])
+        snprintf(value, size, "%s", wifi_status);
+#endif
     else
         return false;
     return true;
 }
 
-/* The slot box: whether the slot holds a state, and its size */
+/* "Auto" or the slot number */
+static const char *slot_name(unsigned slot)
+{
+    static const char *const names[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "Auto"};
+
+    return names[slot <= MENU_AUTO_SLOT ? slot : MENU_AUTO_SLOT];
+}
+
+/* The slot box: the state's picture, or whether the slot holds a state and
+   its size */
 static void draw_slot(uint16_t *pixels)
 {
     const int y0 = MENU_LIST_Y - 2;
     char text[24];
 
-    p4_ui_fill(pixels, MENU_BOX_X, y0, MENU_BOX_W, MENU_BOX_H, P4_UI_COLOR_EMPTY);
-    if (menu.slot_size < 0)
-        snprintf(text, sizeof(text), "Empty");
+    if (menu.slot_picture)
+        p4_ui_image(pixels, MENU_BOX_X, y0, MENU_BOX_W, MENU_BOX_H, menu.thumb);
     else
-        snprintf(text, sizeof(text), "Saved");
-    int x = MENU_BOX_X + (MENU_BOX_W - p4_ui_text_width(text)) / 2;
-    int y = y0 + (MENU_BOX_H - P4_FONT_HEIGHT) / 2;
-    if (menu.slot_size >= 0)
-        y -= P4_UI_LINE / 2;
-    p4_ui_text(pixels, x, y, text, MENU_BOX_CHARS, P4_UI_COLOR_DIM);
-    if (menu.slot_size >= 0)
     {
-        snprintf(text, sizeof(text), "%ld KiB", (menu.slot_size + 1023) / 1024);
-        x = MENU_BOX_X + (MENU_BOX_W - p4_ui_text_width(text)) / 2;
-        p4_ui_text(pixels, x, y + P4_UI_LINE, text, MENU_BOX_CHARS,
-                P4_UI_COLOR_DIM);
+        p4_ui_fill(pixels, MENU_BOX_X, y0, MENU_BOX_W, MENU_BOX_H, P4_UI_COLOR_EMPTY);
+        snprintf(text, sizeof(text), menu.slot_size < 0 ? "Empty" : "No picture");
+        int x = MENU_BOX_X + (MENU_BOX_W - p4_ui_text_width(text)) / 2;
+        int y = y0 + (MENU_BOX_H - P4_FONT_HEIGHT) / 2;
+        if (menu.slot_size >= 0)
+            y -= P4_UI_LINE / 2;
+        p4_ui_text(pixels, x, y, text, MENU_BOX_CHARS, P4_UI_COLOR_DIM);
+        if (menu.slot_size >= 0)
+        {
+            snprintf(text, sizeof(text), "%ld KiB", (menu.slot_size + 1023) / 1024);
+            x = MENU_BOX_X + (MENU_BOX_W - p4_ui_text_width(text)) / 2;
+            p4_ui_text(pixels, x, y + P4_UI_LINE, text, MENU_BOX_CHARS,
+                    P4_UI_COLOR_DIM);
+        }
     }
     p4_ui_frame(pixels, MENU_BOX_X - 1, y0 - 1, MENU_BOX_W + 2, MENU_BOX_H + 2,
             P4_UI_COLOR_BORDER);
-    snprintf(text, sizeof(text), "Slot %u", menu.slot);
+    snprintf(text, sizeof(text), "Slot %s", slot_name(menu.slot));
     p4_ui_text(pixels, MENU_BOX_X, y0 + MENU_BOX_H + 4, text, MENU_BOX_CHARS,
             P4_UI_COLOR_DIM);
 }
@@ -368,18 +535,12 @@ static void draw_game_name(uint16_t *pixels)
     }
 }
 
-static void compose(uint16_t *pixels)
+/* Over the dimmed screen in pixels: with the touch pad, the board's
+   background gets it and its layer starts empty; the drawing goes to both
+   until layers_end(). */
+static void layers_begin(uint16_t *pixels)
 {
-    const bool games = menu.page == PAGE_GAMES;
-    const int right = menu.page == PAGE_SETTINGS ? MENU_WIDE_RIGHT : MENU_LIST_RIGHT;
-    const int y0 = list_y(), rows = MENU_ROWS(y0);
-    char text[48];
-    int y = MENU_TITLE_Y;
-
-    memcpy(pixels, menu.saved, MENU_BYTES);
-    p4_ui_dim(pixels);
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
-    /* The board shows the touch pad between the dimmed screen and the menu. */
     uint16_t *background;
     uint32_t *layer = p4_lcd_menu_layer(&background);
     if (layer)
@@ -389,6 +550,27 @@ static void compose(uint16_t *pixels)
     }
     p4_ui_set_layer(pixels, layer);
 #endif
+}
+
+static void layers_end(void)
+{
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    p4_ui_set_layer(NULL, NULL);
+#endif
+}
+
+static void compose(uint16_t *pixels)
+{
+    const bool games = menu.page == PAGE_GAMES;
+    const int right = menu.page == PAGE_SETTINGS || menu.page == PAGE_WIFI ? MENU_WIDE_RIGHT
+            : MENU_LIST_RIGHT;
+    const int y0 = list_y(), rows = MENU_ROWS(y0);
+    char text[48];
+    int y = MENU_TITLE_Y;
+
+    p4_ui_backdrop(pixels, menu.saved);
+    /* The board shows the touch pad between the dimmed screen and the menu. */
+    layers_begin(pixels);
     p4_ui_panel(pixels);
     if (games)
         snprintf(text, sizeof(text), "Game List (%d)", menu.game_count);
@@ -423,11 +605,17 @@ static void compose(uint16_t *pixels)
                     P4_UI_COLOR_TEXT);
             continue;
         }
-        p4_ui_text(pixels, MENU_TEXT_X, y, item_names[menu.items[i]], MENU_TEXT_CHARS,
-                P4_UI_COLOR_TEXT);
+        const char *name = item_names[menu.items[i]];
+        p4_ui_text(pixels, MENU_TEXT_X, y, name, MENU_TEXT_CHARS, P4_UI_COLOR_TEXT);
         if (item_value(menu.items[i], text, sizeof(text)))
-            p4_ui_text(pixels, right - p4_ui_text_width(text), y, text,
-                    MENU_TEXT_CHARS, P4_UI_COLOR_TEXT);
+        {
+            /* A long value ends in "..." before the name. */
+            int chars = (right - MENU_TEXT_X) / P4_FONT_WIDTH - (int)strlen(name) - 1;
+            int width = p4_ui_text_width(text);
+            if (width > chars * P4_FONT_WIDTH)
+                width = chars * P4_FONT_WIDTH;
+            p4_ui_text(pixels, right - width, y, text, chars, P4_UI_COLOR_TEXT);
+        }
     }
     if (games && !menu.rows)
         p4_ui_text(pixels, MENU_TEXT_X, y0, "No games on the card", MENU_TEXT_CHARS,
@@ -450,9 +638,7 @@ static void compose(uint16_t *pixels)
         p4_ui_text(pixels, MENU_TEXT_X, MENU_FOOTER_Y,
                 games ? "A: Play  B: Back" : "A: OK  B: Back  Left/Right: Change",
                 MENU_TEXT_CHARS, P4_UI_COLOR_DIM);
-#if CONFIG_PCSX_P4_VIRTUAL_PAD
-    p4_ui_set_layer(NULL, NULL);
-#endif
+    layers_end();
 }
 
 static void redraw(void)
@@ -469,9 +655,46 @@ static void show(const char *message)
     redraw();
 }
 
+/* The slot's size and its picture, scaled to 3/4 (each 4 x 4 block of the
+   160 x 120 rows gives 3 x 3 pixels) */
 static void read_slot(void)
 {
+    const uint8_t *rows = NULL;
+
     menu.slot_size = p4_state_size(menu.slot);
+    if (menu.slot_size >= 0 && menu.picture_work)
+        rows = p4_state_picture(menu.slot, menu.picture_work);
+    menu.slot_picture = rows != NULL;
+    for (int y = 0; rows && y < MENU_BOX_H; y++)
+    {
+        const uint8_t *row = rows + y * 4 / 3 * PCSX_PNG_ROW_BYTES + 1;
+        for (int x = 0; x < MENU_BOX_W; x++)
+        {
+            const uint8_t *p = row + x * 4 / 3 * 3;
+            menu.thumb[y * MENU_BOX_W + x] = (p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3;
+        }
+    }
+}
+
+/* Picture buffers, only while the menu is open; without them the box shows
+   no picture. */
+static void picture_buffers(bool open)
+{
+    if (open)
+    {
+        menu.thumb = heap_caps_malloc(MENU_BOX_W * MENU_BOX_H * 2,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        menu.picture_work = heap_caps_malloc(p4_state_picture_bytes(),
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (menu.thumb && menu.picture_work)
+            return;
+        ESP_LOGW(TAG, "No memory for state pictures");
+    }
+    heap_caps_free(menu.thumb);
+    heap_caps_free(menu.picture_work);
+    menu.thumb = NULL;
+    menu.picture_work = NULL;
+    menu.slot_picture = false;
 }
 
 /* The marquee follows the main page's game name or the list's cursor name. */
@@ -500,8 +723,21 @@ static void open_page(enum page page)
         if (menu.rows > rows && menu.top > menu.rows - rows)
             menu.top = menu.rows - rows;
     }
+#if CONFIG_PCSX_P4_WIFI
+    if (page == PAGE_WIFI)
+    {
+        p4_settings_wifi(&wifi_saved);
+        wifi = wifi_saved;
+        wifi_status[0] = '\0';
+    }
+#endif
     reset_marquee();
     redraw();
+#if CONFIG_PCSX_P4_WIFI
+    /* A saved network is joined right away. */
+    if (page == PAGE_WIFI && wifi.ssid[0])
+        wifi_connect();
+#endif
 }
 
 /* False on the main page: Back then closes the menu. */
@@ -509,6 +745,10 @@ static bool close_page(void)
 {
     if (!menu.depth)
         return false;
+#if CONFIG_PCSX_P4_WIFI
+    if (menu.page == PAGE_WIFI)
+        wifi_close();
+#endif
     menu.depth--;
     menu.page = menu.stack[menu.depth].page;
     menu.cursor = menu.stack[menu.depth].cursor;
@@ -522,9 +762,13 @@ static bool close_page(void)
 
 static void close_menu(bool restore)
 {
+#if CONFIG_PCSX_P4_WIFI
+    wifi_close();
+#endif
     menu.open = false;
     menu.pending = PENDING_NONE;
     p4_lcd_menu_close(menu.saved);
+    picture_buffers(false);
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     /* Contacts held now do not reach the resumed game. */
     p4_board_virtual_pad_cancel();
@@ -651,6 +895,10 @@ static void direction(uint16_t buttons)
         atomic_store(&stalls_on, !atomic_load(&stalls_on));
     else if (menu.items[menu.cursor] == ITEM_INTERLACE)
         step_interlace(right ? 1 : -1);
+    else if (menu.items[menu.cursor] == ITEM_AUTO_SAVE)
+        atomic_store(&state_auto_save, !atomic_load(&state_auto_save));
+    else if (menu.items[menu.cursor] == ITEM_AUTO_LOAD)
+        atomic_store(&state_auto_load, !atomic_load(&state_auto_load));
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     else if (menu.items[menu.cursor] == ITEM_VIRTUAL_PAD)
         p4_board_set_virtual_pad(!p4_board_virtual_pad_enabled());
@@ -662,7 +910,14 @@ static void direction(uint16_t buttons)
     {
         if (menu.pending != PENDING_NONE)
             return;
-        menu.slot = (menu.slot + (right ? 1 : MENU_SLOTS - 1)) % MENU_SLOTS;
+        /* Auto, then 0 to 9 */
+        if (right)
+            menu.slot = menu.slot == MENU_AUTO_SLOT ? 0 : menu.slot == 9 ? MENU_AUTO_SLOT
+                    : menu.slot + 1;
+        else
+            menu.slot = menu.slot == MENU_AUTO_SLOT ? 9 : menu.slot == 0 ? MENU_AUTO_SLOT
+                    : menu.slot - 1;
+        atomic_store(&state_slot, menu.slot);
         menu.message[0] = '\0';
         read_slot();
     }
@@ -689,9 +944,291 @@ static void request_state(bool load)
     }
     menu.pending = load ? PENDING_LOAD : PENDING_SAVE;
     menu.request_slot = menu.slot;
-    snprintf(text, sizeof(text), "%s slot %u...", load ? "Loading" : "Saving", menu.slot);
+    snprintf(text, sizeof(text), "%s slot %s...", load ? "Loading" : "Saving",
+            slot_name(menu.slot));
     show(text);
 }
+
+#if CONFIG_PCSX_P4_WIFI
+/* The game writes the settings file between frames: it is held for the
+   write. */
+static bool save_wifi(const struct p4_settings_wifi *value)
+{
+    if (!pcsx_control_hold(MENU_HOLD_MS))
+        return false;
+    bool saved = p4_settings_set_wifi(value);
+    pcsx_control_release();
+    return saved;
+}
+
+/* Waits for a connection in progress, then stops Wi-Fi. */
+static void wifi_close(void)
+{
+    if (atomic_load(&wifi_job) == WIFI_BUSY)
+    {
+        /* Startup and any RPC in flight must finish before the radio stops. */
+        atomic_store(&wifi_cancel, true);
+        show("Stopping Wi-Fi...");
+        while (atomic_load(&wifi_job) == WIFI_BUSY)
+        {
+            p4_wifi_cancel();
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    atomic_store(&wifi_job, WIFI_IDLE);
+    if (wifi_on)
+    {
+        p4_wifi_close();
+        wifi_on = false;
+    }
+}
+
+/* Wi-Fi starts on the first action that needs it. */
+static bool wifi_start(void)
+{
+    if (wifi_on)
+        return true;
+    show("Starting Wi-Fi...");
+    wifi_on = p4_wifi_open() == ESP_OK;
+    if (!wifi_on)
+        show("Wi-Fi did not start");
+    return wifi_on;
+}
+
+static void wifi_task(void *arg)
+{
+    esp_err_t result = ESP_OK;
+
+    (void)arg;
+    if (!wifi_on)
+    {
+        result = p4_wifi_open();
+        wifi_on = result == ESP_OK;
+    }
+    if (result == ESP_OK && atomic_load(&wifi_cancel))
+        result = ESP_ERR_INVALID_STATE;
+    if (result == ESP_OK)
+        /* A typed password comes before a kept key. */
+        result = p4_wifi_connect(wifi_try.ssid,
+                wifi_try.password[0] ? wifi_try.password : wifi_try.psk,
+                wifi_address, sizeof(wifi_address), wifi_psk, sizeof(wifi_psk));
+    wifi_result = result;
+    atomic_store(&wifi_job, WIFI_DONE);
+    vTaskDeleteWithCaps(NULL);
+}
+
+static void wifi_connect(void)
+{
+    if (!wifi.ssid[0])
+    {
+        show("Choose a network first");
+        return;
+    }
+    wifi_try = wifi;
+    snprintf(wifi_status, sizeof(wifi_status), "...");
+    atomic_store(&wifi_cancel, false);
+    atomic_store(&wifi_job, WIFI_BUSY);
+    /* Stacks of the Wi-Fi tasks are in PSRAM: they use no flash. */
+    if (xTaskCreatePinnedToCoreWithCaps(wifi_task, "pcsx_wifi", 4096, NULL, tskIDLE_PRIORITY + 2,
+            NULL, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS)
+    {
+        atomic_store(&wifi_job, WIFI_IDLE);
+        wifi_status[0] = '\0';
+        show("Wi-Fi did not start");
+        return;
+    }
+    show(wifi_on ? "Connecting..." : "Starting Wi-Fi, connecting...");
+}
+
+/* Shows how a connection ended; a network that joins is saved. */
+static void wifi_poll(void)
+{
+    char message[sizeof(menu.message)];
+
+    if (atomic_load(&wifi_job) != WIFI_DONE)
+        return;
+    atomic_store(&wifi_job, WIFI_IDLE);
+    if (wifi_result == ESP_OK)
+    {
+        snprintf(wifi_status, sizeof(wifi_status), "%s", wifi_address);
+        snprintf(message, sizeof(message), "Connected, IPv4 %s", wifi_address);
+        /* A WPA2 passphrase that joined is kept as its key only. */
+        if (wifi_psk[0])
+        {
+            wifi_try.password[0] = '\0';
+            memcpy(wifi_try.psk, wifi_psk, sizeof(wifi_try.psk));
+        }
+        else if (wifi_try.password[0])
+            wifi_try.psk[0] = '\0';
+        memset(wifi_psk, 0, sizeof(wifi_psk));
+        wifi = wifi_try;
+        if (strcmp(wifi_try.ssid, wifi_saved.ssid)
+                || strcmp(wifi_try.password, wifi_saved.password)
+                || strcmp(wifi_try.psk, wifi_saved.psk))
+        {
+            if (save_wifi(&wifi_try))
+                wifi_saved = wifi_try;
+            else
+                snprintf(message, sizeof(message), "Connected, not saved");
+        }
+    }
+    else
+    {
+        const char *status = "Failed";
+        const char *reason = "Not connected";
+
+        if (!wifi_on)
+        {
+            status = "Off";
+            reason = "Wi-Fi did not start";
+        }
+        else if (wifi_result == ESP_ERR_NOT_FOUND)
+        {
+            status = "Not found";
+            reason = "Network not found";
+        }
+        else if (wifi_result == ESP_ERR_INVALID_ARG)
+        {
+            status = "Refused";
+            reason = "Not connected: check the password";
+        }
+        else if (wifi_result == ESP_ERR_TIMEOUT)
+        {
+            status = "No answer";
+            reason = "Not connected: no answer";
+        }
+        snprintf(wifi_status, sizeof(wifi_status), "%s", status);
+        snprintf(message, sizeof(message), "%s", reason);
+    }
+    show(message);
+}
+
+/* Runs in the screen task. Returns how the screen it opened ended; Home
+   and the console leave the menu. */
+static enum p4_ui_exit wifi_action(enum item item)
+{
+    enum p4_ui_exit exit = P4_UI_DONE;
+    char title[48];
+
+    if (atomic_load(&wifi_job) == WIFI_BUSY)
+    {
+        show("Connecting, please wait");
+        return P4_UI_BACK;
+    }
+    /* Once not busy, the worker cannot publish another result. */
+    wifi_poll();
+    switch (item)
+    {
+    case ITEM_WIFI_NETWORK:
+    {
+        char ssid[sizeof(wifi.ssid)];
+
+        if (!wifi_start())
+            return P4_UI_BACK;
+        exit = p4_wifi_ui_choose(menu.picture, menu.saved, ssid, sizeof(ssid));
+        if (exit == P4_UI_DONE && strcmp(ssid, wifi.ssid))
+        {
+            /* Another network needs its own password. */
+            memcpy(wifi.ssid, ssid, sizeof(wifi.ssid));
+            wifi.password[0] = '\0';
+            wifi.psk[0] = '\0';
+            wifi_status[0] = '\0';
+        }
+        break;
+    }
+    case ITEM_WIFI_PASSWORD:
+        snprintf(title, sizeof(title), "Password for %s",
+                wifi.ssid[0] ? wifi.ssid : "the network");
+        /* A kept key cannot be shown: typing starts over. */
+        exit = p4_keyboard_run(menu.picture, menu.saved, title, wifi.password,
+                sizeof(wifi.password), true);
+        if (exit == P4_UI_DONE)
+            wifi_status[0] = '\0';
+        break;
+    case ITEM_WIFI_CONNECT:
+        wifi_connect();
+        return P4_UI_DONE;
+    case ITEM_WIFI_FORGET:
+        /* Forgetting is saved at once, and leaves the network. */
+        if (wifi_on)
+        {
+            p4_wifi_close();
+            wifi_on = false;
+        }
+        memset(&wifi, 0, sizeof(wifi));
+        wifi_status[0] = '\0';
+        if (!save_wifi(&wifi))
+        {
+            show("Not saved");
+            return P4_UI_DONE;
+        }
+        wifi_saved = wifi;
+        break;
+    default:
+        return P4_UI_BACK;
+    }
+    if (exit == P4_UI_RESUME || exit == P4_UI_QUIT)
+        return exit;
+    menu.message[0] = '\0';
+    redraw();
+    return exit;
+}
+
+static void screen_task(void *arg)
+{
+    (void)arg;
+    if (screen.item == ITEM_TRANSFER)
+    {
+        /* The game stops between frames, and its state requests and other
+           holds are busy, until the console releases it. */
+        screen.hold = card_held || pcsx_control_hold(MENU_HOLD_MS);
+        /* The memory card is stored first, and its files are left alone
+           while the server runs. A game still held from an earlier session
+           has not run since (an unsettled card stays suspended). */
+        screen.card_saved = screen.hold && (card_held || pcsx_memcard_commit() == ESP_OK);
+        if (screen.card_saved)
+        {
+            struct p4_transfer_status status;
+
+            pcsx_memcard_suspend();
+            screen.exit = p4_transfer_ui_run(menu.picture, menu.saved, &screen.changed,
+                    &screen.unsettled);
+            /* Unsettled: the card stays suspended with the game held. */
+            p4_transfer_status(&status);
+            if (!screen.unsettled)
+                pcsx_memcard_resume(status.card_changed);
+        }
+        else
+            screen.exit = P4_UI_BACK;
+    }
+    else
+        screen.exit = wifi_action(screen.item);
+    atomic_store(&screen.state, SCREEN_ENDED);
+    vTaskDeleteWithCaps(NULL);
+}
+
+static void start_screen(enum item item)
+{
+    screen.item = item;
+    screen.exit = P4_UI_BACK;
+    screen.hold = screen.changed = screen.unsettled = screen.card_saved = false;
+    /* Buttons held now are not presses on the screen. */
+    atomic_store(&screen.held, menu.held);
+    atomic_store(&screen.home, false);
+    atomic_store(&screen.home_reads, 0);
+    atomic_store(&screen.quit, false);
+    atomic_store(&screen.state, SCREEN_RUNNING);
+    menu.repeat = 0;
+    /* Stack in PSRAM: the screens draw, use files on the SD card and the Wi-Fi API, no
+       flash. */
+    if (xTaskCreatePinnedToCoreWithCaps(screen_task, "pcsx_menu_ui", SCREEN_STACK, NULL,
+            tskIDLE_PRIORITY + 1, NULL, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS)
+    {
+        atomic_store(&screen.state, SCREEN_IDLE);
+        show("Not enough memory");
+    }
+}
+#endif
 
 /* A on the cursor row */
 static void activate(void)
@@ -702,10 +1239,17 @@ static void activate(void)
     {
         char folder[P4_GAME_NAME + 8];
 
-        /* Saved for every boot; the board restarts. */
+        /* Saved for every boot; the board restarts. The game is held while
+           its card and auto state are saved on the frontend task. */
         snprintf(folder, sizeof(folder), "keep %s", menu.games[menu.cursor]);
+        if (!pcsx_control_hold(MENU_HOLD_MS))
+        {
+            show("Busy");
+            return;
+        }
         show("Starting...");
-        p4_game(folder);
+        p4_game_change(folder, show);
+        pcsx_control_release();
         show("Cannot start this game");
         return;
     }
@@ -736,6 +1280,18 @@ static void activate(void)
         toggle_mute();
         redraw();
         break;
+#if CONFIG_PCSX_P4_WIFI
+    case ITEM_WIFI:
+        open_page(PAGE_WIFI);
+        break;
+    case ITEM_TRANSFER:
+    case ITEM_WIFI_NETWORK:
+    case ITEM_WIFI_PASSWORD:
+    case ITEM_WIFI_CONNECT:
+    case ITEM_WIFI_FORGET:
+        start_screen(menu.items[menu.cursor]);
+        break;
+#endif
     default:
         break;
     }
@@ -758,12 +1314,12 @@ static void poll_state(void)
         return;
     }
     if (result == ESP_OK)
-        snprintf(text, sizeof(text), "Saved slot %u", menu.request_slot);
+        snprintf(text, sizeof(text), "Saved slot %s", slot_name(menu.request_slot));
     else if (load && result == PCSX_MEMCARD_NOT_SAVED)
         snprintf(text, sizeof(text), "Not loaded: card save failed");
     else
-        snprintf(text, sizeof(text), "%s slot %u failed", load ? "Load" : "Save",
-                menu.request_slot);
+        snprintf(text, sizeof(text), "%s slot %s failed", load ? "Load" : "Save",
+                slot_name(menu.request_slot));
     if (menu.request_slot == menu.slot)
         read_slot();
     show(text);
@@ -819,16 +1375,127 @@ static bool open_menu(uint16_t buttons)
     menu.game_current = current_game();
     game_name();
     build_rows();
+    menu.slot = atomic_load(&state_slot);
+    picture_buffers(true);
     read_slot();
     reset_marquee();
     redraw();
     return true;
 }
 
+#if CONFIG_PCSX_P4_WIFI
+/* Applies how a screen ended, after its task. */
+static void end_screen(void)
+{
+    atomic_store(&screen.state, SCREEN_IDLE);
+    /* Buttons still held are not presses on the page. */
+    menu.held = (uint16_t)atomic_load(&screen.held);
+    menu.repeat = 0;
+    if (screen.item == ITEM_TRANSFER)
+    {
+        if (!screen.hold)
+        {
+            show("Busy");
+            return;
+        }
+        if (!screen.card_saved)
+        {
+            if (!card_held)
+                pcsx_control_release();
+            show("Memory card not saved");
+            return;
+        }
+        /* A file may be only in the upload backup, or handlers may still
+           run: nothing runs. */
+        if (screen.unsettled)
+        {
+            card_held = true;
+            show("Card not settled: restart the board");
+            return;
+        }
+        /* New files of this game take effect from a fresh start; nothing
+           runs with them before. */
+        if (screen.changed || card_held)
+        {
+            show("Restarting the game...");
+            p4_game_restart();
+            card_held = true;
+            show("Cannot restart: restart the board");
+            return;
+        }
+        pcsx_control_release();
+        if (screen.exit == P4_UI_QUIT)
+            return;
+        if (screen.exit == P4_UI_RESUME)
+        {
+            close_menu(true);
+            return;
+        }
+        /* Uploads may have brought new games. */
+        menu.game_count = p4_game_folders(menu.games, MENU_GAMES);
+        menu.game_current = current_game();
+        build_rows();
+        redraw();
+        return;
+    }
+    if (screen.exit == P4_UI_RESUME)
+        close_menu(true);
+}
+
+/* Ends a running screen for the console and waits for its task. */
+static void stop_screen(void)
+{
+    if (!screen_running())
+        return;
+    atomic_store(&screen.quit, true);
+    while (atomic_load(&screen.state) == SCREEN_RUNNING)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    end_screen();
+}
+
+/* Home stays until the screen ends. Its bit shows on every second read,
+   so a loop sees it pressed whatever its last read held. */
+uint32_t p4_menu_screen_input(void)
+{
+    uint32_t input = atomic_load(&screen.held);
+
+    if (atomic_load(&screen.home) && atomic_fetch_add(&screen.home_reads, 1) & 1)
+        input |= P4_MENU_INPUT_HOME;
+    return input;
+}
+
+bool p4_menu_screen_quit(void)
+{
+    return atomic_load(&screen.quit);
+}
+
+void p4_menu_screen_backdrop(uint16_t *pixels, const uint16_t *frame)
+{
+    p4_ui_backdrop(pixels, frame);
+    layers_begin(pixels);
+}
+
+void p4_menu_screen_draw(const uint16_t *pixels)
+{
+    layers_end();
+    esp_err_t result = p4_lcd_menu_present(pixels);
+    if (result != ESP_OK)
+        ESP_LOGW(TAG, "Menu draw failed: %s", esp_err_to_name(result));
+}
+#endif
+
 bool p4_menu_toggle(uint16_t buttons)
 {
     if (menu.open)
     {
+#if CONFIG_PCSX_P4_WIFI
+        /* The screen ends first, as for its own Home. */
+        if (screen_running())
+        {
+            atomic_store(&screen.home, true);
+            return true;
+        }
+#endif
         close_menu(true);
         return true;
     }
@@ -850,6 +1517,13 @@ bool p4_menu_input(uint16_t buttons)
     menu.held = buttons;
     menu.input_us = now;
     closed_held = buttons;
+#if CONFIG_PCSX_P4_WIFI
+    if (screen_running())
+    {
+        atomic_store(&screen.held, buttons);
+        return true;
+    }
+#endif
     if (pressed & PCSX_SERIAL_B)
     {
         if (!close_page())
@@ -873,6 +1547,10 @@ bool p4_menu_input(uint16_t buttons)
 
 void p4_menu_close(void)
 {
+#if CONFIG_PCSX_P4_WIFI
+    if (menu.open)
+        stop_screen();
+#endif
     if (menu.open)
         close_menu(false);
 }
@@ -889,12 +1567,32 @@ bool p4_menu_touch_blocked(void)
 }
 #endif
 
+bool p4_menu_screen_active(void)
+{
+#if CONFIG_PCSX_P4_WIFI
+    return screen_running();
+#else
+    return false;
+#endif
+}
+
 void p4_menu_tick(void)
 {
     int64_t now = esp_timer_get_time();
 
     if (!menu.open)
         return;
+#if CONFIG_PCSX_P4_WIFI
+    if (screen_running())
+    {
+        if (atomic_load(&screen.state) == SCREEN_ENDED)
+            end_screen();
+        else if (now - menu.input_us > PCSX_SERIAL_HOLD_US)
+            atomic_store(&screen.held, 0);
+        return;
+    }
+    wifi_poll();
+#endif
     poll_state();
     if (!menu.open)
         return;
@@ -918,6 +1616,14 @@ void p4_menu_tick(void)
 
 void p4_menu_status(void)
 {
+#if CONFIG_PCSX_P4_WIFI
+    /* The screen task owns the page while it runs. */
+    if (menu.open && screen_running())
+    {
+        ESP_LOGI(TAG, "Menu open, screen=%s", item_names[screen.item]);
+        return;
+    }
+#endif
     if (menu.open)
         ESP_LOGI(TAG, "Menu open, page=%s item=%s slot=%u", page_names[menu.page],
                 menu.page == PAGE_GAMES ? (menu.rows ? menu.games[menu.cursor] : "none")
@@ -966,6 +1672,19 @@ void p4_menu_init(void)
             threshold_saved = (unsigned)n / THRESHOLD_STEP * THRESHOLD_STEP;
     }
     set_frameskip(frames_saved, threshold_saved);
+    state_auto_init();
+    auto_save_saved = atomic_load(&state_auto_save);
+    auto_load_saved = atomic_load(&state_auto_load);
+    state_slot_saved = 0;
+    if (p4_setting_get("state_slot", text, sizeof(text)))
+    {
+        long n = strtol(text, &end, 10);
+        if (!strcmp(text, "auto"))
+            state_slot_saved = MENU_AUTO_SLOT;
+        else if (end != text && !*end && n >= 0 && n <= 9)
+            state_slot_saved = (unsigned)n;
+    }
+    atomic_store(&state_slot, state_slot_saved);
     stalls_saved = !p4_setting_get("stalls", text, sizeof(text)) || strcmp(text, "off");
     atomic_store(&stalls_on, stalls_saved);
     /* A saved mode this board does not show gives the default. */
@@ -981,57 +1700,96 @@ void p4_menu_init(void)
 #endif
 }
 
-static void save(const char *key, const char *value)
+/* Choices whose last write failed (frontend task, or with the game held):
+   not written again between frames until they change, but before a
+   restart (force). */
+enum
+{
+    SAVE_FRAMESKIP,
+    SAVE_THRESHOLD,
+    SAVE_STALLS,
+    SAVE_INTERLACE,
+    SAVE_SLOT,
+    SAVE_AUTO_SAVE,
+    SAVE_AUTO_LOAD,
+    SAVE_PAD,
+    SAVE_PAD_OPACITY,
+};
+static unsigned save_failed;
+
+/* Whether choice k is written: changed, or failed before and forced */
+static bool save_due(bool changed, unsigned k, bool force)
+{
+    return changed || (force && save_failed >> k & 1);
+}
+
+/* False when the write failed. */
+static bool save(unsigned k, const char *key, const char *value)
 {
     int64_t start = esp_timer_get_time();
 
-    if (p4_setting_set(key, value))
-        ESP_LOGI(TAG, "Setting %s=%s saved in %u ms", key, value,
-                (unsigned)((esp_timer_get_time() - start + 500) / 1000));
+    if (!p4_setting_set(key, value))
+    {
+        save_failed |= 1u << k;
+        return false;
+    }
+    save_failed &= ~(1u << k);
+    ESP_LOGI(TAG, "Setting %s=%s saved in %u ms", key, value,
+            (unsigned)((esp_timer_get_time() - start + 500) / 1000));
+    return true;
 }
 
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
 /* Saves a changed pad choice; without touch the choices keep their
    defaults, so nothing is saved. */
-static void pad_upkeep(void)
+static bool pad_upkeep(bool force)
 {
-    bool pad = p4_board_virtual_pad_enabled();
+    bool pad = p4_board_virtual_pad_enabled(), saved = true;
     unsigned opacity = p4_board_virtual_pad_opacity();
     char text[12];
 
-    if ((pad == pad_saved && opacity == pad_opacity_saved) || pcsx_profile_quiet())
-        return;
+    if (!save_due(pad != pad_saved, SAVE_PAD, force)
+            && !save_due(opacity != pad_opacity_saved, SAVE_PAD_OPACITY, force))
+        return true;
     pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
-    if (pad != pad_saved)
+    if (save_due(pad != pad_saved, SAVE_PAD, force))
     {
-        save("virtual_pad", pad ? "on" : "off");
+        saved &= save(SAVE_PAD, "virtual_pad", pad ? "on" : "off");
         pad_saved = pad;
     }
-    if (opacity != pad_opacity_saved)
+    if (save_due(opacity != pad_opacity_saved, SAVE_PAD_OPACITY, force))
     {
         snprintf(text, sizeof(text), "%u", opacity);
-        save("virtual_pad_opacity", text);
+        saved &= save(SAVE_PAD_OPACITY, "virtual_pad_opacity", text);
         pad_opacity_saved = opacity;
     }
+    return saved;
 }
 #endif
 
-void p4_menu_upkeep(void)
+/* Writes the changed choices, and with force the failed ones; false when
+   a write failed. */
+static bool settings_save(bool force)
 {
     int frames = atomic_load(&frameskip_frames);
     unsigned threshold = atomic_load(&frameskip_threshold);
     bool stalls = atomic_load(&stalls_on);
     int interlace = atomic_load(&interlace_mode);
+    unsigned slot = atomic_load(&state_slot);
+    bool auto_save = atomic_load(&state_auto_save), auto_load = atomic_load(&state_auto_load);
+    bool saved = true;
     char text[12];
 
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
-    pad_upkeep();
+    saved = pad_upkeep(force);
 #endif
-    if ((frames == frames_saved && threshold == threshold_saved && stalls == stalls_saved
-            && interlace == interlace_saved) || pcsx_profile_quiet())
-        return;
+    if (frames == frames_saved && threshold == threshold_saved && stalls == stalls_saved
+            && interlace == interlace_saved && slot == state_slot_saved
+            && auto_save == auto_save_saved && auto_load == auto_load_saved
+            && !(force && save_failed))
+        return saved;
     pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
-    if (frames != frames_saved)
+    if (save_due(frames != frames_saved, SAVE_FRAMESKIP, force))
     {
         if (frames == PCSX_BOARD_FRAMESKIP_AUTO)
             snprintf(text, sizeof(text), "auto");
@@ -1039,25 +1797,52 @@ void p4_menu_upkeep(void)
             snprintf(text, sizeof(text), "%d", frames);
         else
             snprintf(text, sizeof(text), "off");
-        save("frameskip", text);
+        saved &= save(SAVE_FRAMESKIP, "frameskip", text);
         frames_saved = frames;
     }
-    if (threshold != threshold_saved)
+    if (save_due(threshold != threshold_saved, SAVE_THRESHOLD, force))
     {
         snprintf(text, sizeof(text), "%u", threshold);
-        save("frameskip_threshold", text);
+        saved &= save(SAVE_THRESHOLD, "frameskip_threshold", text);
         threshold_saved = threshold;
     }
-    if (stalls != stalls_saved)
+    if (save_due(stalls != stalls_saved, SAVE_STALLS, force))
     {
-        save("stalls", stalls ? "on" : "off");
+        saved &= save(SAVE_STALLS, "stalls", stalls ? "on" : "off");
         stalls_saved = stalls;
     }
-    if (interlace != interlace_saved)
+    if (save_due(interlace != interlace_saved, SAVE_INTERLACE, force))
     {
-        save("interlace", interlace_keys[interlace]);
+        saved &= save(SAVE_INTERLACE, "interlace", interlace_keys[interlace]);
         interlace_saved = interlace;
     }
+    if (save_due(slot != state_slot_saved, SAVE_SLOT, force))
+    {
+        saved &= save(SAVE_SLOT, "state_slot", slot == MENU_AUTO_SLOT ? "auto" : slot_name(slot));
+        state_slot_saved = slot;
+    }
+    if (save_due(auto_save != auto_save_saved, SAVE_AUTO_SAVE, force))
+    {
+        saved &= save(SAVE_AUTO_SAVE, "state_auto_save", auto_save ? "on" : "off");
+        auto_save_saved = auto_save;
+    }
+    if (save_due(auto_load != auto_load_saved, SAVE_AUTO_LOAD, force))
+    {
+        saved &= save(SAVE_AUTO_LOAD, "state_auto_load", auto_load ? "on" : "off");
+        auto_load_saved = auto_load;
+    }
+    return saved;
+}
+
+void p4_menu_upkeep(void)
+{
+    if (!pcsx_profile_quiet())
+        settings_save(false);
+}
+
+bool p4_menu_settings_save(void)
+{
+    return settings_save(true);
 }
 
 int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
@@ -1109,6 +1894,11 @@ bool p4_menu_touch_blocked(void)
 }
 #endif
 
+bool p4_menu_screen_active(void)
+{
+    return false;
+}
+
 void p4_menu_tick(void)
 {
 }
@@ -1119,10 +1909,16 @@ void p4_menu_status(void)
 
 void p4_menu_init(void)
 {
+    state_auto_init();
 }
 
 void p4_menu_upkeep(void)
 {
+}
+
+bool p4_menu_settings_save(void)
+{
+    return true;
 }
 
 int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)

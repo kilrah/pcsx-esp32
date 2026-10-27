@@ -107,8 +107,19 @@ long p4_state_size(unsigned slot)
     return 1000;
 }
 
-void p4_game(const char *folder)
+void p4_game_change(const char *folder, void (*notice)(const char *message))
 {
+}
+
+/* No pictures */
+size_t p4_state_picture_bytes(void)
+{
+    return 16;
+}
+
+const uint8_t *p4_state_picture(unsigned slot, uint8_t *work)
+{
+    return NULL;
 }
 
 bool p4_sd_ready(void)

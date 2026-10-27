@@ -102,6 +102,20 @@ void p4_ui_fill(uint16_t *pixels, int x, int y, int w, int h, uint16_t color)
 #endif
 }
 
+void p4_ui_image(uint16_t *pixels, int x, int y, int w, int h, const uint16_t *image)
+{
+    for (int row = y < 0 ? 0 : y; row < y + h && row < ui_height; row++)
+        for (int col = x < 0 ? 0 : x; col < x + w && col < ui_width; col++)
+        {
+            uint16_t color = image[(row - y) * w + col - x];
+            UI_PIXEL(pixels, col, row) = color;
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+            if (pixels == layer_pixels)
+                *UI_LAYER(pixels, col, row) = layer_argb(color);
+#endif
+        }
+}
+
 void p4_ui_tint(uint16_t *pixels, int x, int y, int w, int h, uint16_t color)
 {
     for (int row = y; row < y + h; row++)
@@ -132,6 +146,17 @@ void p4_ui_dim(uint16_t *pixels)
 {
     for (int i = 0; i < ui_width * ui_height; i++)
         pixels[i] = (pixels[i] >> 1) & 0x7bef;
+}
+
+void p4_ui_backdrop(uint16_t *pixels, const uint16_t *saved)
+{
+    if (!saved)
+    {
+        memset(pixels, 0, (size_t)ui_width * ui_height * 2);
+        return;
+    }
+    memcpy(pixels, saved, (size_t)ui_width * ui_height * 2);
+    p4_ui_dim(pixels);
 }
 
 /* The next character as ASCII, or '?'; a UTF-8 sequence counts as one. */

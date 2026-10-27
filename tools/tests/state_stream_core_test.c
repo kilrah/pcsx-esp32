@@ -137,6 +137,21 @@ int pcsx_memcard_commit(void)
     card_commits++;
     return 0;
 }
+/* Saves here have no picture. */
+size_t pcsx_board_deflate(const uint8_t *data, size_t size, uint8_t *out)
+{
+    abort();
+}
+void pcsx_png_rows(const uint8_t *rgb, uint8_t *raw)
+{
+    abort();
+}
+size_t pcsx_png_encode(const uint8_t *raw, const uint8_t *deflated, size_t deflated_size,
+        uint32_t state_crc, uint8_t *out)
+{
+    abort();
+}
+
 void esp_restart(void)
 {
     assert(card_commits > commits_at_restart);
@@ -280,7 +295,7 @@ int main(int argc, char **argv)
     fill(0x21);
     regs = psxRegs;
     save_counter = 7;
-    assert(pcsx_state_save(0) == ESP_OK);
+    assert(pcsx_state_save(0, NULL) == ESP_OK);
     assert(!memcmp(&SaveFuncs, &core_funcs, sizeof(SaveFuncs)) && !live);
     save_counter = 7;
     memset(flat, 0xee, sizeof(flat));

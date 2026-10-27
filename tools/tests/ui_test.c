@@ -4,7 +4,7 @@
 
 /* components/p4_shared/p4_ui.c: fills, tints, frames, the panel, dimming,
    text with "..." and clipping, the marquee timing, panel centering,
-   shrinking and messages. */
+   shrinking, messages and pictures cut to the picture size. */
 
 #include <assert.h>
 #include <stdio.h>
@@ -174,6 +174,24 @@ int main(void)
         for (int row = 0; row < P4_FONT_HEIGHT; row++)
             bits += __builtin_popcount(p4_font_glyph(*c)[row]);
     assert(lit == bits);
+
+    /* A 120 x 90 picture, inside and cut at each edge */
+    static uint16_t image[120 * 90];
+    for (int i = 0; i < 120 * 90; i++)
+        image[i] = 0x8000 | i;
+    const int places[][2] = {{100, 70}, {-30, -20}, {W - 50, H - 40}, {-200, 10}, {W, 0}};
+    for (unsigned k = 0; k < sizeof(places) / sizeof(places[0]); k++)
+    {
+        int x0 = places[k][0], y0 = places[k][1];
+        clear(0x1234);
+        p4_ui_image(pixels, x0, y0, 120, 90, image);
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+            {
+                bool inside = x >= x0 && x < x0 + 120 && y >= y0 && y < y0 + 90;
+                assert(at(x, y) == (inside ? image[(y - y0) * 120 + x - x0] : 0x1234));
+            }
+    }
     printf("PASS\n");
     return 0;
 }

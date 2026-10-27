@@ -167,6 +167,17 @@ long p4_state_size(unsigned slot)
 {
     return -1;
 }
+size_t p4_state_picture_bytes(void)
+{
+    return 16;
+}
+const uint8_t *p4_state_picture(unsigned slot, uint8_t *work)
+{
+    return NULL;
+}
+void p4_game_change(const char *folder, void (*notice)(const char *message))
+{
+}
 esp_err_t p4_lcd_menu_open(uint16_t *saved)
 {
     memset(saved, 0, (size_t)p4_ui_width() * p4_ui_height() * 2);
@@ -691,13 +702,13 @@ static void check_settings(void)
     assert(setting_writes == 3 && !strcmp(setting_pad, "off"));
 }
 
-/* The first draw allocates p4c5_pad_bytes(); a failed allocation frees
-   the pictures already made. */
+/* The first draw allocates p4c5_pad_bytes() (each picture rounded up to
+   128 B); a failed allocation frees the pictures already made. */
 static void check_pad_bytes(void)
 {
     static uint16_t frame[480 * 800];
 
-    assert(p4c5_pad_bytes() == 1224320);
+    assert(p4c5_pad_bytes() == 1224448);
     art_bytes = 0;
     assert(p4c5_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE, 25, 0, 480, 0, 800) == ESP_OK);
     assert(art_bytes == p4c5_pad_bytes() && art_live == 4);

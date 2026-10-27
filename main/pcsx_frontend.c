@@ -18,6 +18,8 @@
 #include "pcsx_map.h"
 #include "pcsx_memcard.h"
 #include "pcsx_pacing.h"
+#include "pcsx_png.h"
+#include "pcsx_preview.h"
 #include "pcsx_vout.h"
 #include "unai_fill.h"
 #include "pcsx_profile.h"
@@ -63,6 +65,12 @@
 #define VIDEO_RGB565 0
 #define VIDEO_FORMAT RETRO_PIXEL_FORMAT_XRGB8888
 #define VIDEO_FORMAT_NAME "XRGB8888"
+#endif
+
+#if CONFIG_PCSX_STATE_AUTO
+#define STATE_AUTO_KCONFIG "on"
+#else
+#define STATE_AUTO_KCONFIG "off"
 #endif
 
 /* Each yield waits for the next tick. */
@@ -339,13 +347,63 @@ static void drain_work(void)
     /* MDEC calls join their worker before returning to the frontend. */
 }
 
+/* The display as the GPU registers set it, as the core's vout_update()
+   reads them: the picture of a saved state, with GPU work drained. */
+static void state_picture(uint8_t *rgb)
+{
+    int x = gpu.screen.x, y = gpu.screen.y, w = gpu.screen.w, h = gpu.screen.h;
+    int src_x = gpu.screen.src_x, src_y = gpu.screen.src_y, skip = 0;
+    bool bgr24 = gpu.status & PSX_GPU_STATUS_RGB24;
+
+    if (x < 0)
+    {
+        w += x;
+        skip = -x;
+        x = 0;
+    }
+    if (y < 0)
+    {
+        h += y;
+        src_y -= y;
+        y = 0;
+    }
+    bool ilace = gpu_ilace_i480(&gpu);
+    /* The renderer draws only even rows of other hires frames. */
+    if (h > 256 && gpu.state.downscale_enable && (src_y & 1) && !(ilace && pcsx_vout_async()))
+        src_y++;
+    const struct pcsx_preview_frame frame = {
+        .blank = w <= 0 || h <= 0 || (gpu.status & PSX_GPU_STATUS_BLANKING),
+        .vram_offset = pcsx_preview_offset(src_x, src_y, skip, bgr24, PCSX_VRAM_ROW * 2),
+        .bgr24 = bgr24,
+        .x = x, .y = y, .w = w, .h = h, .out_w = gpu.screen.hres, .out_h = gpu.screen.vres,
+        .downscale = gpu.state.downscale_enable,
+        .ilace = ilace,
+        .ilace_mode = (enum pcsx_interlace)gpu_ilace_mode(&gpu),
+        .field = ilace ? renderer_get_field() : 0,
+    };
+
+    pcsx_preview(&frame, (const uint8_t *)gpu.vram, PCSX_VRAM_ROW * 2, rgb);
+}
+
 static esp_err_t state_action(bool load, unsigned slot)
 {
+    esp_err_t result;
+
     pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
     /* Sound from before the save or load is not played after it. */
     pcsx_board_audio_flush();
     drain_work();
-    esp_err_t result = load ? pcsx_state_load(slot) : pcsx_state_save(slot);
+    if (load)
+        result = pcsx_state_load(slot);
+    else
+    {
+        /* Without memory the state has no picture. */
+        uint8_t *rgb = heap_caps_malloc(PCSX_PNG_RGB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (rgb)
+            state_picture(rgb);
+        result = pcsx_state_save(slot, rgb);
+        heap_caps_free(rgb);
+    }
     if (load && result == ESP_OK)
     {
         pcsx_vout_reset();
@@ -512,21 +570,33 @@ esp_err_t pcsx_frontend_run(const char *path)
 
             pcsx_board_prefetch(ram, ram_size, gpu.vram, PCSX_VRAM_BYTES);
             /* The card file before any state load; states do not hold it. */
-            if (pcsx_board_card_path(path, card_path, sizeof(card_path)) == ESP_OK)
+            esp_err_t card_result = pcsx_board_card_path(path, card_path, sizeof(card_path));
+            if (card_result == ESP_OK)
                 pcsx_memcard_start(card_path, retro_get_memory_data(RETRO_MEMORY_SAVE_RAM),
                         retro_get_memory_size(RETRO_MEMORY_SAVE_RAM));
+            else if (card_result == ESP_ERR_INVALID_STATE)
+                pcsx_memcard_refuse();
             esp_err_t state_result = pcsx_board_state_path(path, state_path, sizeof(state_path));
             pcsx_state_init(path, state_result == ESP_OK ? state_path : NULL);
-            /* A boot load that restarted the board is not tried again at once. */
+            /* The configured slot, else the auto slot when chosen. A boot
+               load that restarted the board is not tried again at once. */
+            bool auto_save, auto_load;
+            pcsx_board_state_auto(&auto_save, &auto_load);
+            ESP_LOGI("pcsx", "State auto: save %s, load %s (Kconfig " STATE_AUTO_KCONFIG ")",
+                    auto_save ? "on" : "off", auto_load ? "on" : "off");
+            int load_slot = CONFIG_PCSX_STATE_LOAD_SLOT >= 0 ? CONFIG_PCSX_STATE_LOAD_SLOT
+                    : auto_load ? PCSX_STATE_AUTO_SLOT : -1;
             const char *restarted = pcsx_state_restarted();
-            if (CONFIG_PCSX_STATE_LOAD_SLOT >= 0 && restarted)
+            if (load_slot >= 0 && restarted)
                 ESP_LOGW("pcsx", "Boot state load skipped after a failed load: %s", restarted);
-            else if (CONFIG_PCSX_STATE_LOAD_SLOT >= 0)
+            else if (load_slot >= 0)
             {
                 drain_work();
-                state_result = pcsx_state_load(CONFIG_PCSX_STATE_LOAD_SLOT);
+                state_result = pcsx_state_load(load_slot);
                 if (state_result == ESP_OK)
                     pcsx_vout_reset();
+                else if (load_slot == PCSX_STATE_AUTO_SLOT && state_result == ESP_ERR_NOT_FOUND)
+                    ESP_LOGI("pcsx", "No auto state to load");
                 else
                     ESP_LOGW("pcsx", "Boot state load failed: %s", esp_err_to_name(state_result));
             }

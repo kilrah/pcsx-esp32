@@ -87,8 +87,15 @@ static inline void pcsx_frame_max(unsigned panel_width, unsigned *width, unsigne
 esp_err_t pcsx_board_connect(char *game_path, size_t capacity);
 /* Slot zero path, or ESP_ERR_NOT_SUPPORTED without writable state storage. */
 esp_err_t pcsx_board_state_path(const char *game_path, char *path, size_t capacity);
-/* Memory card 1 file, or ESP_ERR_NOT_SUPPORTED without writable storage. */
+/* Memory card 1 file, or ESP_ERR_NOT_SUPPORTED without writable storage.
+   ESP_ERR_INVALID_STATE: card files may be in the middle of a change. */
 esp_err_t pcsx_board_card_path(const char *game_path, char *path, size_t capacity);
+/* Automatic state save on a game change and load at boot: the settings,
+   both false without CONFIG_PCSX_STATE_AUTO. */
+void pcsx_board_state_auto(bool *save, bool *load);
+/* Raw deflate of size bytes into out (size bytes); 0 when not smaller or
+   not possible. */
+size_t pcsx_board_deflate(const uint8_t *data, size_t size, uint8_t *out);
 /* Supplies the RGB565 buffer the core renders the next frame into. False
    leaves the core on its own buffer. */
 bool pcsx_board_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch);

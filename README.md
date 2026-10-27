@@ -6,7 +6,7 @@
   - ESP-EMU (default build target): disc images from a host mount, video in a
     browser viewer.
   - P4 Nano: 320x240 SPI LCD, speaker, SD card.
-  - WT9234-TINY: P4 Nano board code with USB Serial/JTAG.
+  - WT9234-TINY: P4 Nano board code without Wi-Fi.
   - OSPTEK P4C5: 800x480 MIPI DSI LCD, touch panel, USB port.
 - Features on the P4 boards:
   - Optional RV32 dynamic recompiler.
@@ -14,9 +14,10 @@
   - HLE BIOS; no BIOS file is needed.
   - Games, save states and memory cards on the SD card.
   - Speaker sound with frame pacing.
-  - Full-screen menu with a game list and settings.
+  - Full-screen menu with save state pictures, a game list and settings.
   - Status overlay: CPU use, FPS, speed and memory, with code cache use
     when the dynamic recompiler is on.
+  - Wi-Fi and File Transfer from a web browser (P4 Nano, P4C5).
   - Touch Virtual Pad (P4C5).
 
 ## Layout
@@ -30,6 +31,7 @@
 - `main/`: application and libretro frontend.
 - `components/pcsx_platform/`: board interface and profiling.
 - `components/p4_shared/`: code shared by the P4 boards.
+- `components/p4_wifi/`: Wi-Fi through an ESP-Hosted co-processor.
 - `boards/`: `espemu`, `p4_nano`, `osptek_p4c5`.
 - `tools/`: host tools, run scripts and tests (`tools/tests/`).
 - `docs/`: [P4 boards](docs/p4-boards.md),
@@ -87,6 +89,7 @@ tools/run-espemu.sh
 | --- | --- | --- | --- | --- | --- |
 | `FRAME_PACING` | Pace frames to the game's rate | off | on | on | on |
 | `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 | -1 |
+| `STATE_AUTO` | Auto state save and load | on | on | on | on |
 | `P4_MENU` | Full-screen menu | - | on | on | on |
 | `P4_OSD` | Status overlay | - | on | on | on |
 | `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty | empty | empty |
@@ -95,6 +98,7 @@ tools/run-espemu.sh
 | `P4_AUDIO_HIGH_PASS` | Speaker high-pass filter | - | off | off | 300 Hz |
 | `P4_AUDIO_STRETCH` | Sound when the game cannot keep up | - | wsola | wsola | wsola |
 | `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 | 4 | -1 |
+| `P4_WIFI` | Wi-Fi in the menu | - | on | off | on |
 | `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 | 80 | - |
 | `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on | on | off |
 | `GPU_THREAD` | Render GPU commands on CPU1 | off | off | off | off |
@@ -110,12 +114,14 @@ tools/run-espemu.sh
 - Menu: Select and Start together, Menu on the Virtual Pad, or
   `python3 tools/p4-input.py PORT cmd home`.
   - Main page: Resume, Slot, Save State, Load State, Reset Game, Game List,
-    Settings.
+    File Transfer, Settings.
   - Frameskip: Off, Auto or a fixed skip from 1 to 9.
+- File Transfer: the menu shows a web address. The page lists, uploads,
+  downloads, renames and deletes SD card files.
 - Console: UART at 2000000 baud, or USB Serial/JTAG on the WT9234-TINY.
   Common commands:
   - `status`, `stop`, `resume`, `screenshot`.
-  - `save [0-9]`, `load [0-9]`, `game FOLDER`, `measure WARMUP FRAMES`.
+  - `save [0-9|auto]`, `load [0-9|auto]`, `game FOLDER`, `measure WARMUP FRAMES`.
   - `volume +|-`, `mute on|off`.
 - Host tools in `tools/`: `p4-input.py`, `serial-pad`, `p4-state.py`,
   `p4-file.py`, `p4-screenshot.py`, `p4-measure.py`.

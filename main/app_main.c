@@ -13,8 +13,14 @@
 
 /* The emulator runs in its own "main" task with the stack in PSRAM, which
    leaves internal RAM to the 512 KB L2 cache. CD loading nests several large
-   directory and sector buffers. */
+   directory and sector buffers, a state load or save a 49 KB buffer
+   (LoadState(), SaveState()). Without the RV32 recompiler the core's
+   ndrc_freeze() adds 16 KB of block addresses below that. */
+#if CONFIG_PCSX_RV32REC
 #define MAIN_STACK (64 * 1024)
+#else
+#define MAIN_STACK (80 * 1024)
+#endif
 
 static void psram_main(void *arg)
 {

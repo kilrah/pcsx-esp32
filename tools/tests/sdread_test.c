@@ -5,6 +5,8 @@
 /* components/p4_shared/p4_sdread.c on a card in memory: reads must return
    the card's data after any mix of reads and writes, failed card reads and
    reads at the card's end; read streams must use whole-block card reads.
+   A timed-out foreground card access runs the recovery once and is tried
+   again; after a failed recovery no access reaches the card.
    The read-ahead task runs never, after each call or at random points
    between calls; with "notask" it is not created. */
 
@@ -25,6 +27,9 @@ static const ff_diskio_impl_t *disk_impl;
 static unsigned card_reads, card_sectors, task_reads, fail_reads, pending, serve, in_task;
 static int held[2], mutexes, no_task, fail_mutex;
 static unsigned fail_alloc, allocs;
+/* Failed card accesses return fail_code; the recovery returns recover_result */
+static unsigned fail_writes, recovers, card_single, card_multi;
+static esp_err_t fail_code = ESP_FAIL, recover_result = ESP_OK;
 /* Runs inside a read-ahead card read, as another task would */
 static void (*during_ahead)(void);
 static int in_hook;
@@ -157,7 +162,7 @@ esp_err_t sdmmc_read_sectors(sdmmc_card_t *sd_card, void *dst, size_t start, siz
     if (fail_reads)
     {
         fail_reads--;
-        return ESP_FAIL;
+        return fail_code;
     }
     if (in_task)
     {
@@ -186,8 +191,27 @@ esp_err_t sdmmc_write_sectors(sdmmc_card_t *sd_card, const void *src, size_t sta
 {
     assert(sd_card == &test_card && held[0] && !held[1] && count
             && start + count <= CARD_SECTORS);
+    if (fail_writes)
+    {
+        /* A timed-out write may have written its first sectors */
+        fail_writes--;
+        memcpy(disk + start * SECTOR_BYTES, src, count / 2 * SECTOR_BYTES);
+        return fail_code;
+    }
     memcpy(disk + start * SECTOR_BYTES, src, count * SECTOR_BYTES);
+    if (count == 1)
+        card_single++;
+    else
+        card_multi++;
     return ESP_OK;
+}
+
+/* The board's recovery: with card_lock, without state_lock */
+static esp_err_t test_recover(sdmmc_card_t *sd_card)
+{
+    assert(sd_card == &test_card && held[0] && !held[1]);
+    recovers++;
+    return recover_result;
 }
 
 static void read_ok(uint32_t sector, unsigned count)
@@ -239,21 +263,21 @@ int main(int argc, char **argv)
     for (int n = 1; n <= 2; n++)
     {
         fail_mutex = n;
-        assert(p4_sdread_init(&test_card) == ESP_ERR_NO_MEM);
+        assert(p4_sdread_init(&test_card, test_recover) == ESP_ERR_NO_MEM);
         assert(!disk_impl && !allocs && !mutexes && !card_lock && !state_lock && !fail_mutex);
     }
     for (unsigned n = 1; n <= BLOCKS; n++)
     {
         fail_alloc = n;
-        assert(p4_sdread_init(&test_card) == ESP_ERR_NO_MEM);
+        assert(p4_sdread_init(&test_card, test_recover) == ESP_ERR_NO_MEM);
         assert(!disk_impl && !allocs && !mutexes && !card_lock && !fail_alloc);
     }
     sdmmc_card_t other = test_card;
-    assert(p4_sdread_init(&other) == ESP_ERR_NOT_SUPPORTED && !disk_impl && !mutexes);
-    assert(p4_sdread_init(&test_card) == ESP_OK && disk_impl);
+    assert(p4_sdread_init(&other, test_recover) == ESP_ERR_NOT_SUPPORTED && !disk_impl && !mutexes);
+    assert(p4_sdread_init(&test_card, test_recover) == ESP_OK && disk_impl);
     assert(allocs == BLOCKS && mutexes == 2 && (no_task || ahead_task));
     disk_impl = NULL;
-    assert(p4_sdread_init(&test_card) == ESP_ERR_INVALID_STATE && !disk_impl);
+    assert(p4_sdread_init(&test_card, test_recover) == ESP_ERR_INVALID_STATE && !disk_impl);
     disk_impl = registered;
     assert(disk_impl->init(0) == 0 && disk_impl->status(0) == 0);
     DWORD sectors;
@@ -319,6 +343,53 @@ int main(int argc, char **argv)
     assert(disk_impl->read(0, out, sector, 8) == RES_ERROR);
     read_ok(sector, 8);
     read_ok(sector + 8, 8);
+    assert(!recovers);
+
+    /* Timed-out card accesses: one recovery, then the access again */
+    serve = 0;
+    fail_code = ESP_ERR_TIMEOUT;
+    fail_reads = 1;
+    read_ok(64 * 40 + 1, 70);
+    assert(recovers == 1 && !fail_reads);
+    sector = 64 * 42 + 1;
+    fill(&sector);
+    fail_reads = 1;
+    fill(&sector);
+    assert(recovers == 2 && !fail_reads);
+    fail_writes = 1;
+    write_random(64 * 44 + 5, 3);
+    assert(recovers == 3 && !fail_writes);
+    /* A timed-out multi-block write is written again one block at a time */
+    fail_writes = 1;
+    card_single = card_multi = 0;
+    write_random(64 * 43 + 60, 40);
+    assert(recovers == 4 && !fail_writes && card_single == 40 && !card_multi);
+    /* and so are later writes, until a restart */
+    write_random(64 * 47 + 3, 20);
+    assert(card_single == 60 && !card_multi && recovers == 4);
+    assert(!memcmp(disk + (64 * 43 + 60) * SECTOR_BYTES, model + (64 * 43 + 60) * SECTOR_BYTES,
+            40 * SECTOR_BYTES));
+    read_ok(64 * 44, 16);
+    /* A second timeout after the recovery ends with the error */
+    memcpy(out, model + 64 * 45 * SECTOR_BYTES, 2 * SECTOR_BYTES);
+    fail_writes = 2;
+    assert(disk_impl->write(0, out, 64 * 45, 2) == RES_ERROR && recovers == 5 && !fail_writes);
+    fail_reads = 2;
+    assert(disk_impl->read(0, out, 64 * 46, 70) == RES_ERROR && recovers == 6 && !fail_reads);
+    read_ok(64 * 45, 70);
+    /* A timed-out read-ahead drops its block without a recovery */
+    if (!no_task)
+    {
+        read_ok(64 * 47 + 3, 8);
+        read_ok(64 * 47 + 11, 8);
+        assert(pending && ahead == 64 * 48);
+        fail_reads = 1;
+        serve = 1;
+        maybe_serve();
+        serve = 0;
+        assert(!fail_reads && recovers == 6 && find_block(64 * 48) < 0);
+    }
+    fail_code = ESP_FAIL;
 
     /* The short last block of the card */
     sector = CARD_SECTORS - 60;
@@ -426,6 +497,26 @@ int main(int argc, char **argv)
         }
     }
     assert(!memcmp(disk, model, sizeof(disk)));
+
+    /* A failed recovery: no card access and no cached data afterwards */
+    serve = 0;
+    read_ok(64 * 60 + 3, 8);
+    read_ok(64 * 60 + 11, 8);
+    assert(find_block(64 * 60) >= 0);
+    fail_code = ESP_ERR_TIMEOUT;
+    recover_result = ESP_FAIL;
+    /* The same bytes: the timed-out write's first sector reaches the card */
+    memcpy(out, model + 64 * 61 * SECTOR_BYTES, 2 * SECTOR_BYTES);
+    fail_writes = 1;
+    unsigned before = recovers;
+    assert(disk_impl->write(0, out, 64 * 61, 2) == RES_ERROR && recovers == before + 1);
+    for (int i = 0; i < BLOCKS; i++)
+        assert(!blocks[i].valid);
+    card_reads = 0;
+    assert(disk_impl->read(0, out, 64 * 60 + 3, 8) == RES_ERROR);
+    assert(disk_impl->read(0, out, 64 * 62, 70) == RES_ERROR);
+    assert(disk_impl->write(0, out, 64 * 61, 2) == RES_ERROR);
+    assert(!card_reads && recovers == before + 1 && !memcmp(disk, model, sizeof(disk)));
     printf("PASS\n");
     return 0;
 }

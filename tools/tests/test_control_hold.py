@@ -11,7 +11,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 
 HEADERS = {
-    "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_ERR_NO_MEM 0x101\n",
+    "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_FAIL -1\n#define ESP_ERR_NO_MEM 0x101\n"
+        "#define ESP_ERR_INVALID_ARG 0x102\n",
     "esp_log.h": "void mock_log(const char *format, ...);\n"
         "#define ESP_LOGI(tag, ...) mock_log(__VA_ARGS__)\n",
     "freertos/FreeRTOS.h": "#define pdFALSE 0\n#define pdTRUE 1\n"

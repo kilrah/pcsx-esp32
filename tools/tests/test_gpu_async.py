@@ -24,7 +24,7 @@ class GpuAsyncTest(unittest.TestCase):
             "sdkconfig.h": "#define CONFIG_PCSX_GPU_THREAD 1\n"
                 "#define CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS 1\n",
             "esp_err.h": "#pragma once\ntypedef int esp_err_t;\n"
-                "#define ESP_OK 0\n#define ESP_ERR_NO_MEM 1\n",
+                "#define ESP_OK 0\n#define ESP_ERR_NO_MEM 1\n#define ESP_ERR_INVALID_ARG 2\n",
             "esp_cpu.h": "extern _Thread_local int mock_core;\n"
                 "static inline int esp_cpu_get_core_id(void) { return mock_core; }\n",
             "esp_log.h": "#define ESP_LOGI(...) ((void)0)\n"

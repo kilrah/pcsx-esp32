@@ -15,3 +15,13 @@ archive: libp4_shared.a
 entries:
     if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
         p4_console (pcsx_extram_bss)
+
+# File and transfer state in PSRAM.
+[mapping:p4_menu_files_bss]
+archive: libp4_shared.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        p4_file (pcsx_extram_bss)
+        p4_transfer (pcsx_extram_bss)
+        p4_transfer_ui (pcsx_extram_bss)
+        p4_board:game_cue (pcsx_extram_bss)

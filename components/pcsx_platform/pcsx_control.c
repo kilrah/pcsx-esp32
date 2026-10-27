@@ -18,6 +18,9 @@
 #define HELD (1u << 3)
 #define RELEASED (1u << 4)
 #define REFUSED (1u << 5)
+/* pcsx_control_held_state(): asked and done */
+#define HELD_STATE (1u << 6)
+#define HELD_DONE (1u << 7)
 #define LOAD_REQUEST 16u
 #define RESET_REQUEST 32u
 /* Handed to the core, which resets in its next frame. */
@@ -44,6 +47,9 @@ static struct result
     esp_err_t result;
 } results[RESULTS], kept;
 static uint32_t results_written;
+/* The holder's save or load: LOAD_REQUEST with slot + 1, and its result */
+static uint32_t held_request;
+static esp_err_t held_result;
 static int8_t rule_pins[PCSX_RULES] = {-1};
 
 esp_err_t pcsx_control_init(void)
@@ -102,6 +108,16 @@ void pcsx_control_release(void)
     xEventGroupClearBits(control, HELD);
     __atomic_store_n(&state_request, 0, __ATOMIC_RELEASE);
     xEventGroupSetBits(control, RELEASED);
+}
+
+esp_err_t pcsx_control_held_state(bool load, unsigned slot)
+{
+    if (slot > PCSX_CONTROL_AUTO_SLOT)
+        return ESP_ERR_INVALID_ARG;
+    held_request = (load ? LOAD_REQUEST : 0) | (slot + 1);
+    xEventGroupSetBits(control, HELD_STATE);
+    xEventGroupWaitBits(control, HELD_DONE, pdTRUE, pdTRUE, portMAX_DELAY);
+    return held_result;
 }
 
 static void store(struct result *record, uint32_t ticket, esp_err_t result)
@@ -185,7 +201,7 @@ static uint32_t queue_request(unsigned kind)
 
 uint32_t pcsx_control_request_state(bool load, unsigned slot, bool keep)
 {
-    return slot <= 9 ? queue_request((load ? LOAD_REQUEST : 0) | (keep ? KEEP_RESULT : 0)
+    return slot <= PCSX_CONTROL_AUTO_SLOT ? queue_request((load ? LOAD_REQUEST : 0) | (keep ? KEEP_RESULT : 0)
             | (slot + 1)) : 0;
 }
 
@@ -246,7 +262,16 @@ bool pcsx_control_wait(void (*quiesce)(void), esp_err_t (*state)(bool load, unsi
                 stop(quiesce, &stopped);
                 interrupted = true;
                 xEventGroupSetBits(control, HELD);
-                xEventGroupWaitBits(control, RELEASED, pdTRUE, pdTRUE, portMAX_DELAY);
+                /* Until the release: the holder's saves and loads */
+                while (xEventGroupWaitBits(control, RELEASED | HELD_STATE, pdFALSE, pdFALSE,
+                        portMAX_DELAY) & HELD_STATE)
+                {
+                    xEventGroupClearBits(control, HELD_STATE);
+                    held_result = state ? state(!!(held_request & LOAD_REQUEST),
+                            (held_request & 15) - 1) : ESP_OK;
+                    xEventGroupSetBits(control, HELD_DONE);
+                }
+                xEventGroupClearBits(control, RELEASED);
                 continue;
             }
             if (!request)
