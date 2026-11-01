@@ -492,8 +492,10 @@ static const uint8_t node_cycles[256] = {
 };
 
 // skip leading no-ops and unchanged state; return -1 if a command
-// needs the full path or extends beyond the node.
-static int node_start(const struct psx_gpu *gpu, const uint32_t *list, int len)
+// needs the full path or extends beyond the node. Not inlined, so that
+// gpu_async_dma_chain() in IRAM keeps only the one-command path.
+static int noinline node_start(const struct psx_gpu *gpu, const uint32_t *list,
+ int len)
 {
   int start, pos, cmd;
 
@@ -515,10 +517,29 @@ static int node_start(const struct psx_gpu *gpu, const uint32_t *list, int len)
   return start;
 }
 
+// one command of 1-12 words
+static inline void copy_cmd(uint32_t *dst, const uint32_t *c, int n)
+{
+  switch (n) {
+    case 12: dst[11] = c[11]; // fallthrough
+    case 11: dst[10] = c[10]; // fallthrough
+    case 10: dst[9] = c[9];   // fallthrough
+    case 9:  dst[8] = c[8];   // fallthrough
+    case 8:  dst[7] = c[7];   // fallthrough
+    case 7:  dst[6] = c[6];   // fallthrough
+    case 6:  dst[5] = c[5];   // fallthrough
+    case 5:  dst[4] = c[4];   // fallthrough
+    case 4:  dst[3] = c[3];   // fallthrough
+    case 3:  dst[2] = c[2];   // fallthrough
+    case 2:  dst[1] = c[1];   // fallthrough
+    default: dst[0] = c[0];
+  }
+}
+
 // copy accepted commands with their timing and register updates;
-// return nonzero if any command draws.
-static int node_cmds(struct psx_gpu *gpu, uint32_t *dst, const uint32_t *list,
- int len, int *cyc_sum_p, int *cyc_p)
+// return nonzero if any command draws. Not inlined, as node_start().
+static int noinline node_cmds(struct psx_gpu *gpu, uint32_t *dst,
+ const uint32_t *list, int len, int *cyc_sum_p, int *cyc_p)
 {
   int cyc_sum = *cyc_sum_p, cyc = *cyc_p;
   int rendered_anything = 0;
@@ -530,20 +551,7 @@ static int node_cmds(struct psx_gpu *gpu, uint32_t *dst, const uint32_t *list,
 
     cmd = LE32TOH(c[0]) >> 24;
     n = 1 + cmd_lengths[cmd];
-    switch (n) {
-      case 12: dst[pos + 11] = c[11]; // fallthrough
-      case 11: dst[pos + 10] = c[10]; // fallthrough
-      case 10: dst[pos + 9] = c[9];   // fallthrough
-      case 9:  dst[pos + 8] = c[8];   // fallthrough
-      case 8:  dst[pos + 7] = c[7];   // fallthrough
-      case 7:  dst[pos + 6] = c[6];   // fallthrough
-      case 6:  dst[pos + 5] = c[5];   // fallthrough
-      case 5:  dst[pos + 4] = c[4];   // fallthrough
-      case 4:  dst[pos + 3] = c[3];   // fallthrough
-      case 3:  dst[pos + 2] = c[2];   // fallthrough
-      case 2:  dst[pos + 1] = c[1];   // fallthrough
-      default: dst[pos] = c[0];
-    }
+    copy_cmd(dst + pos, c, n);
     k = node_cycles[cmd];
     if (k == 1) {
       gpu->ex_regs[cmd & 7] = LE32TOH(c[0]);
@@ -588,6 +596,41 @@ int gpu_async_dma_chain(struct psx_gpu *gpu, const uint32_t *rambase,
     int len = hdr >> 24, start = 0, words = 0;
 
     if (len) {
+      uint32_t c0 = LE32TOH(list[1]);
+      int k = node_cycles[c0 >> 24];
+
+      // one drawing command filling the node (most nodes): the same result
+      // as node_start() and node_cmds()
+      if (k >= 2 && len == 1 + cmd_lengths[c0 >> 24]) {
+        uint32_t *dst = agpu->cmd_buffer + (pos_added & AGPU_BUF_MASK);
+        const uint32_t *c = list + 1;
+
+        if ((pos_added & AGPU_BUF_MASK) + len > AGPU_BUF_LEN)
+          break;
+        if (space < len && (space = calc_space_for_add(agpu, pos_added)) < len)
+          break;
+        copy_cmd(dst, c, len);
+        if (k == 2) {
+          const int16_t *slist = (const void *)c;
+          int i = c0 & (4 << 24) ? 6 : 4;
+          k = gput_sprite(LE16TOH(slist[i]) & 0x3FF, LE16TOH(slist[i + 1]) & 0x1FF);
+        }
+        gput_sum(cyc_sum, cyc, k);
+        if ((c0 >> 24 & 0xe4) == 0x24) {
+          gpu->ex_regs[1] &= ~0x1ff;
+          gpu->ex_regs[1] |= (LE32TOH(c[4 + ((c0 >> 28) & 1)]) >> 16) & 0x1ff;
+        }
+        pos_added += len;
+        space -= len;
+        dirty = 1;
+        BARRIER();
+        WRPOS(agpu->pos_added, pos_added);
+        run_thread(agpu);
+        addr = hdr & 0xffffff;
+        preload(rambase + (addr & 0x1fffff) / 4);
+        cyc_sum += 10 + 5 + len;
+        goto next;
+      }
       start = node_start(gpu, list + 1, len);
       if (start < 0)
         break;
@@ -618,6 +661,7 @@ int gpu_async_dma_chain(struct psx_gpu *gpu, const uint32_t *rambase,
       if (rendered)
         run_thread(agpu);
     }
+next:
     if (addr == ld_addr) {
       ret = 1;
       break;

@@ -761,6 +761,17 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 				      gpu_unai.DitherLut16))
 					continue;
 			}
+			// Rows for flat-lit 4 bpp halves with blending mode 1 or 3
+			if ((gpuPolySpanDriver == PolySpanPort<0x22b> || gpuPolySpanDriver == PolySpanPort<0x23b>)
+			    && !pi && !IL) {
+				s32 crow = gpu_unai.clut_y;
+				struct unai_poly_rows r = { (uint16_t *)PixelBase, ya, loop1, x3, dx3, x4, dx4,
+					u3, du3, v3, dv3, xmin, xmax, (uint32_t)li };
+				if ((crow < ya || crow >= ya + loop1) &&
+				    unai_poly_4bpp_lb_rows(&r, (const unai_poly_inn *)&gpu_unai.inn,
+				      gpu_unai.DitherLut16, gpuPolySpanDriver == PolySpanPort<0x22b> ? 1 : 3))
+					continue;
+			}
 #endif
 			for (; loop1; --loop1, ++ya, PixelBase += FRAME_WIDTH,
 					x3 += dx3, x4 += dx4,
