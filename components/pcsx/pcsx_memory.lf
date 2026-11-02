@@ -77,11 +77,10 @@ entries:
 archive: libpcsx.a
 entries:
     unai_poly_rows (noflash_text)
+    # Keep the PIE fill in flash to save internal RAM.
+    unai_poly_rows:unai_poly_fill_half (default)
+    unai_poly_rows:unai_poly_fill_half_call (default)
     unai_poly_esp_pie (noflash_text)
-    unai_poly:unai_poly_fill (noflash_text)
-    unai_poly:lit_use_table (noflash_text)
-    unai_poly:unai_poly_ft (noflash_text)
-    unai_poly:unai_poly_ft_lit (noflash_text)
     gpulib_if:_Z13gpuPolySpanFnILi577EEvRK10gpu_unai_tP6le16_tml (noflash_text)
     gpulib_if:_Z17gpuSpriteDriverFnILi33EEvP6le16_tmPKhRK16gpu_unai_inner_t (noflash_text)
     gpulib_if:_Z12PolySpanPortILi555EEvRK10gpu_unai_tP6le16_tml (noflash_text)
@@ -90,7 +89,6 @@ entries:
     gpulib_if:_Z13gpuSetTexturet (noflash_text)
     if PCSX_IRAM_MORE_HOT = y:
         unai_poly_gt (noflash_text)
-        unai_poly:span_blend (noflash_text)
         gpulib_if:_ZL15polyUseTrianglePK10PolyVertexiPS1_RlS3_ (noflash_text)
 
 # Data used rarely or outside the frame loop in PSRAM: CD state and buffers,
@@ -125,3 +123,26 @@ archive: libpcsx_platform.a
 entries:
     if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
         pcsx_profile (pcsx_extram_bss)
+
+# GPU span, sprite and tile tables at a fixed 32 KiB phase in rodata (the L1D way).
+[mapping:pcsx_gpu_rodata_phase]
+archive: libpcsx.a
+entries:
+    gpulib_if (default);
+        rodata->flash_rodata ALIGN(32768)
+
+# GPU flash code at a fixed 64 KiB phase: the code before it (rv32rec and
+# others) no longer moves it in the shared L2.
+[mapping:pcsx_gpu_flash_phase]
+archive: libpcsx.a
+entries:
+    gpu (default);
+        text->flash_text ALIGN(65536)
+    unai_poly (default);
+        text->flash_text ALIGN(65536)
+    unai_poly_gt_il (default);
+        text->flash_text ALIGN(4)
+    unai_poly_rows_il (default);
+        text->flash_text ALIGN(4)
+    unai_sprite (default);
+        text->flash_text ALIGN(4)

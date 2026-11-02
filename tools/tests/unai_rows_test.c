@@ -87,7 +87,8 @@ int main(void)
             /* CLUT anywhere, often in the drawn area; mostly 4 bpp */
             uint32_t clut = (next() % 512) << 6 | (next() % 64);
             uint32_t tmode = next() & 3 ? 0 : next() % 3;
-            uint32_t tpage = (next() % 16) | (next() & 1) << 4 | (next() & 3) << 5 | tmode << 7;
+            uint32_t tpage = (next() % 16) | (next() & 1) << 4 |
+                (next() >> 7 & 3) << 5 | tmode << 7;
             int gouraud = next() & 1, quad = next() & 1;
             /* raw texture, blending and the light 0x808080 now and then */
             uint32_t op = (gouraud ? 0x34 : 0x24) | (quad ? 8 : 0) |
@@ -95,8 +96,9 @@ int main(void)
             int size = 4 + (int)(next() % 200);
             int bx = x0 - 20 + (int)(next() % 300), by = y0 - 20 + (int)(next() % 200);
 
-            /* now and then the CLUT inside the polygon's rows and columns */
-            if (!(next() % 4))
+            /* now and then the CLUT inside the polygon's rows and columns,
+               half of the blended polygons */
+            if (!(next() % 4) || ((op & 2) && (next() & 0x100)))
                 clut = (uint32_t)((by + size / 3) & 511) << 6 | ((bx + size / 3) & 1023) >> 4;
 
             list[len++] = 0xe1000000 | (next() & 1) << 9 | tpage;
