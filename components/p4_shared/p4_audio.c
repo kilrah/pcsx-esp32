@@ -37,6 +37,8 @@
 #define AUDIO_PIN_AMPLIFIER GPIO_NUM_53
 /* I2S DMA: 2 buffers of AUDIO_I2S_FRAMES. */
 #define AUDIO_DMA_COUNT 2
+/* Bytes of all DMA buffers, also the size of the slots' frames */
+#define AUDIO_DMA_BYTES (AUDIO_DMA_COUNT * AUDIO_I2S_FRAMES * 4)
 /* Settings are saved this long after the last change. */
 #define AUDIO_SAVE_DELAY_MS 2000
 
@@ -284,6 +286,10 @@ static void player_task(void *arg)
         .mute = dac_mute, .volume = dac_volume, .quick_volume = codec_try_volume,
     };
     struct audio_dac dac;
+    /* Bytes of silence in the DMA buffers while the channel is off, and
+       whether a stopped load was reported */
+    size_t silence = 0;
+    bool warned = false;
 
     audio_dac_init(&dac);
 #if CONFIG_PCSX_P4_AUDIO_HIGH_PASS
@@ -307,10 +313,58 @@ static void player_task(void *arg)
 #if CONFIG_PCSX_P4_AUDIO_HIGH_PASS
             audio_high_pass_reset(&high_pass);
 #endif
-            memset(block, 0, AUDIO_BLOCK * sizeof(*block));
-            write_block(block);
             audio_dac_update(&dac, &ops, 0, true, atomic_load(&muted), atomic_load(&volume_db));
+            /* The I2S stops while off: no DMA, interrupts or writes. The
+               queue is dropped every block time. */
+            if (channel_enabled && i2s_channel_disable(channel) == ESP_OK)
+                channel_enabled = false;
+            if (channel_enabled)
+            {
+                memset(block, 0, AUDIO_BLOCK * sizeof(*block));
+                write_block(block);
+            }
+            else
+                vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
             continue;
+        }
+        if (!channel_enabled)
+        {
+            /* The DMA buffers keep their old frames over a disable, and an
+               enable plays them first: no enable before all of them hold
+               silence. A short load goes on where it stopped. */
+            if (silence < AUDIO_DMA_BYTES)
+            {
+                size_t loaded = 0;
+                if (!silence)
+                {
+                    slots.count = 0;
+                    memset(slots.frames, 0, AUDIO_DMA_BYTES);
+                }
+                esp_err_t result = i2s_channel_preload_data(channel,
+                        (const uint8_t *)slots.frames + silence, AUDIO_DMA_BYTES - silence,
+                        &loaded);
+                silence += loaded;
+                if (silence < AUDIO_DMA_BYTES)
+                {
+                    if ((result != ESP_OK || !loaded) && !warned)
+                    {
+                        ESP_LOGW(TAG, "I2S silence preload stopped at %u of %u bytes: %s",
+                                (unsigned)silence, (unsigned)AUDIO_DMA_BYTES,
+                                esp_err_to_name(result));
+                        warned = true;
+                    }
+                    vTaskDelay(1);
+                    continue;
+                }
+            }
+            if (i2s_channel_enable(channel) != ESP_OK)
+            {
+                vTaskDelay(1);
+                continue;
+            }
+            channel_enabled = true;
+            silence = 0;
+            warned = false;
         }
         uint32_t start = esp_cpu_get_cycle_count();
         unsigned played = audio_player_block(player, &queue, block);
@@ -417,7 +471,7 @@ esp_err_t p4_audio_init(void)
     /* Aligned for the search's dot product */
     player = heap_caps_aligned_alloc(16, sizeof(*player), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     block = heap_caps_malloc(AUDIO_BLOCK * sizeof(*block), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    slots.frames = heap_caps_malloc(AUDIO_I2S_FRAMES * 2 * 2 * sizeof(*slots.frames),
+    slots.frames = heap_caps_malloc(AUDIO_DMA_BYTES,
             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     audio_queue_init(&queue, samples);
     if (!samples || !player || !block || !slots.frames)

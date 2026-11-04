@@ -25,6 +25,7 @@
 #include "pcsx_profile.h"
 #include "pcsx_sleep.h"
 #include "pcsx_state.h"
+#include "pcsx_threads.h"
 #include "pcsx_vram.h"
 #if CONFIG_PCSX_RV32REC
 #include "rv32rec.h"
@@ -88,6 +89,8 @@ static bool stalls = true;
 static enum pcsx_interlace interlace;
 /* The core's auto frameskip reads the speaker queue through this. */
 static retro_audio_buffer_status_callback_t audio_status;
+/* Flip requests and display starts for Auto */
+static struct pcsx_frameskip_gpu fskip_gpu;
 
 /* Runs in the task watchdog interrupt. */
 void esp_task_wdt_isr_user_handler(void)
@@ -270,9 +273,22 @@ void __wrap_GPUwriteStatus(uint32_t data)
     bool active = gpu.frameskip.active;
 
     __real_GPUwriteStatus(data);
-    if (pcsx_frameskip_skip_ended(gpu.frameskip.set, active, last, gpu.frameskip.last_flip_frame))
+    if (pcsx_frameskip_gpu_display(&fskip_gpu, gpu.frameskip.set, active, gpu.frameskip.active,
+            last, gpu.frameskip.last_flip_frame))
         pcsx_profile_skipped_add(1);
 }
+
+#if CONFIG_PCSX_GPU_THREAD
+/* Flip requests to the GPU thread, timed at entry; the call may wait. */
+void __real_gpu_async_flip(struct psx_gpu *gpu,
+        void (*flip)(const struct pl_vout_frame *frame), const struct pl_vout_frame *frame);
+void __wrap_gpu_async_flip(struct psx_gpu *gpu,
+        void (*flip)(const struct pl_vout_frame *frame), const struct pl_vout_frame *frame)
+{
+    pcsx_frameskip_gpu_request(&fskip_gpu, esp_timer_get_time());
+    __real_gpu_async_flip(gpu, flip, frame);
+}
+#endif
 
 static void video_refresh(const void *data, unsigned width, unsigned height, size_t pitch)
 {
@@ -389,6 +405,8 @@ static esp_err_t state_action(bool load, unsigned slot)
 {
     esp_err_t result;
 
+    /* A new series of frames for the LCD's choice of core */
+    pcsx_board_gpu_wait(0, NULL, true);
     pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
     /* Sound from before the save or load is not played after it. */
     pcsx_board_audio_flush();
@@ -440,6 +458,7 @@ static void range_check(struct pcsx_profile_state *state)
    pcsx_control logs it after that frame. */
 static void reset_action(void)
 {
+    pcsx_board_gpu_wait(0, NULL, true);
     pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
     pcsx_board_audio_flush();
     drain_work();
@@ -450,6 +469,7 @@ static void reset_action(void)
 
 static void quiesce(void)
 {
+    pcsx_board_gpu_wait(0, NULL, true);
     /* Stopped games are silent. */
     pcsx_board_audio_flush();
     drain_work();
@@ -611,6 +631,9 @@ esp_err_t pcsx_frontend_run(const char *path)
             struct pcsx_pacing pacing;
             pcsx_pacing_init(&pacing, av.timing.fps, esp_timer_get_time());
 #endif
+            double period_us = 1000000.0 / av.timing.fps;
+            pcsx_frameskip_gpu_reset(&fskip_gpu);
+            pcsx_board_gpu_wait(0, NULL, true);
             output_result = pcsx_profile_start(pcsx_board_profile, pcsx_board_drain_output);
             while (output_result == ESP_OK)
             {
@@ -622,6 +645,8 @@ esp_err_t pcsx_frontend_run(const char *path)
 #if CONFIG_PCSX_FRAME_PACING
                     pcsx_pacing_restart(&pacing, esp_timer_get_time());
 #endif
+                    pcsx_frameskip_gpu_reset(&fskip_gpu);
+                    pcsx_board_gpu_wait(0, NULL, true);
                 }
                 if (audio_status)
                 {
@@ -636,14 +661,32 @@ esp_err_t pcsx_frontend_run(const char *path)
                                 pcsx_pacing_late(&pacing, esp_timer_get_time()),
                                 pacing.period_us);
 #endif
+                    /* GPU pressure: off for Weave of 480 lines, which would keep an
+                       old field; samples from before a change are not used. */
+                    bool signals = pcsx_vout_async() && !((gpu.status & PSX_GPU_STATUS_INTERLACE)
+                            && interlace == PCSX_INTERLACE_WEAVE);
+                    occupancy = pcsx_frameskip_gpu_level(&fskip_gpu, occupancy, signals,
+                            pcsx_vout_retired(), esp_timer_get_time(), period_us);
 
                     pcsx_board_frameskip(&threshold, NULL);
                     audio_status(true, occupancy, occupancy < threshold);
                 }
                 uint64_t io_start = pcsx_profile_io_time();
+#if CONFIG_PCSX_GPU_THREAD
+                uint32_t wait_start = pcsx_threads_wait_us();
+                pcsx_board_gpu_wait_begin();
+#endif
+                uint32_t wait_epoch = fskip_gpu.epoch;
                 int64_t start = esp_timer_get_time();
                 retro_run();
                 uint32_t run_us = esp_timer_get_time() - start;
+#if CONFIG_PCSX_GPU_THREAD
+                uint32_t frame_wait = pcsx_threads_wait_us() - wait_start;
+                pcsx_frameskip_gpu_wait(&fskip_gpu, frame_wait, wait_epoch);
+                pcsx_board_gpu_wait(frame_wait, pcsx_threads_gpu_task(), false);
+#else
+                pcsx_frameskip_gpu_wait(&fskip_gpu, 0, wait_epoch);
+#endif
                 uint64_t io_us = pcsx_profile_io_time() - io_start;
                 pcsx_profile_record(PCSX_PROFILE_RUN, run_us);
                 uint32_t core_us = io_us < run_us ? run_us - io_us : 0;
@@ -685,6 +728,7 @@ esp_err_t pcsx_frontend_run(const char *path)
             }
             result = output_result;
             pcsx_memcard_stop();
+            pcsx_board_gpu_wait(0, NULL, true);
             retro_unload_game();
         }
     }

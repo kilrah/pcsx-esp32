@@ -149,6 +149,223 @@ int main(void)
     assert(pcsx_frameskip_late_occupancy(16683.0 / 4, 16683.0) == 75);
     assert(pcsx_frameskip_late_occupancy(16683.0, 16683.0) == 0
             && pcsx_frameskip_late_occupancy(1e6, 16683.0) == 0);
+
+    /* GPU pressure: the age of the oldest flip request not yet retired,
+       against two image intervals (P = 10 ms here) */
+    struct pcsx_frameskip_gpu g = {0};
+    const double P = 10000.0;
+    assert(pcsx_frameskip_gpu_occupancy(&g, 0, 0, P) == 100);
+    pcsx_frameskip_gpu_request(&g, 0);
+    /* No image interval yet */
+    assert(pcsx_frameskip_gpu_occupancy(&g, 0, 5000, P) == 100);
+    /* Display starts: the longer of the last two gaps of 1-5 vblanks; no
+       gap, or a longer one (the core's reset puts the last flip 6 back), is
+       not an interval. A change keeps the samples. */
+    uint32_t epoch = g.epoch;
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 7, 8);
+    assert(g.vblanks == 1 && g.epoch == epoch);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 0, 5000, P) == 75);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 9, 9);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 3, 9);
+    assert(g.vblanks == 1);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 9, 12);
+    assert(g.vblanks == 3);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 12, 14);
+    assert(g.vblanks == 3);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 14, 16);
+    assert(g.vblanks == 2);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 16, 21);
+    assert(g.vblanks == 5);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 21, 22);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 0xffffffffu, 0);
+    assert(g.vblanks == 1 && g.epoch == epoch);
+    /* Whether the last display start began a skipped frame; a write with
+       no new display start keeps it, a reset clears it. Frameskip off: no. */
+    pcsx_frameskip_gpu_display(&g, -1, false, true, 0, 1);
+    assert(g.skipping && g.vblanks == 1);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 1, 1);
+    assert(g.skipping);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 1, 9);
+    assert(!g.skipping && g.vblanks == 1);
+    assert(!pcsx_frameskip_gpu_display(&g, 0, false, true, 9, 10) && !g.skipping);
+    assert(!pcsx_frameskip_gpu_display(&g, -1, false, true, 10, 11) && g.skipping);
+    /* The next display start ends that skip. */
+    assert(pcsx_frameskip_gpu_display(&g, -1, true, true, 11, 12) && g.skipping);
+    pcsx_frameskip_gpu_reset(&g);
+    assert(!g.skipping);
+    epoch = g.epoch;
+
+    /* Requests at 100 and 110 ms; the first retires at 115 ms. */
+    pcsx_frameskip_gpu_request(&g, 100000);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 1, 100000, P) == 100);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 1, 105000, P) == 75);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 1, 110000, P) == 50);
+    pcsx_frameskip_gpu_request(&g, 110000);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 1, 110100, P) == 49);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 2, 115000, P) == 75);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 3, 115000, P) == 100);
+    /* 0 from two intervals on; past 1 s the request is taken as lost. */
+    pcsx_frameskip_gpu_request(&g, 200000);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 3, 220000, P) == 0);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 3, 1200000, P) == 0 && g.invalid == 0);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 3, 1200001, P) == 100 && g.invalid == 1);
+    /* A request timed after now */
+    assert(pcsx_frameskip_gpu_occupancy(&g, 3, 199999, P) == 100 && g.invalid == 2);
+    /* More than two pending: a count mismatch */
+    pcsx_frameskip_gpu_request(&g, 210000);
+    pcsx_frameskip_gpu_request(&g, 211000);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 3, 212000, P) == 100 && g.invalid == 3);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 4, 212000, P) == 90);
+    /* A reset leaves the pending requests unjudged until they retire. */
+    pcsx_frameskip_gpu_reset(&g);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 4, 230000, P) == 100);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 5, 230000, P) == 100);
+    pcsx_frameskip_gpu_request(&g, 230000);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 6, 240000, P) == 50);
+    /* Slot reused by a later request: the tag does not match. */
+    g.request[7 % PCSX_FRAMESKIP_REQUESTS].seq = 11;
+    assert(pcsx_frameskip_gpu_occupancy(&g, 6, 240000, P) == 100 && g.invalid == 4);
+    g.request[7 % PCSX_FRAMESKIP_REQUESTS].seq = 7;
+    /* A 2-vblank game: the age counts from one frame later, against two
+       intervals of 20 ms. */
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 20, 22);
+    pcsx_frameskip_gpu_display(&g, -1, false, false, 22, 24);
+    assert(g.vblanks == 2);
+    pcsx_frameskip_gpu_request(&g, 300000);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 7, 305000, P) == 100);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 7, 310000, P) == 100);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 7, 320000, P) == 75);
+    /* One interval and a little over: no skip at threshold 50 */
+    assert(pcsx_frameskip_gpu_occupancy(&g, 7, 324000, P) > 50);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 7, 330000, P) == 50);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 7, 350000, P) == 0 && g.invalid == 4);
+    /* 64-bit times: no wrap at 32 bits */
+    pcsx_frameskip_gpu_request(&g, 0x100000000ll + 5000);
+    assert(pcsx_frameskip_gpu_occupancy(&g, 8, 0x100000000ll + 35000, P) == 50);
+
+    /* CPU0 waits in the last frame: 0 at one frame period, whatever the
+       image interval or pending requests */
+    assert(pcsx_frameskip_wait_occupancy(&g, P) == 100);
+    pcsx_frameskip_gpu_wait(&g, 5000, g.epoch);
+    assert(pcsx_frameskip_wait_occupancy(&g, P) == 50);
+    pcsx_frameskip_gpu_wait(&g, 20000, g.epoch);
+    assert(pcsx_frameskip_wait_occupancy(&g, P) == 0);
+    /* Command buffer pressure: nothing pending, a wait over half a frame */
+    struct pcsx_frameskip_gpu q = {0};
+    pcsx_frameskip_gpu_wait(&q, 6000, q.epoch);
+    assert(pcsx_frameskip_gpu_occupancy(&q, 0, 0, P) == 100 && pcsx_frameskip_wait_occupancy(&q, P) < 50);
+    pcsx_frameskip_gpu_wait(&q, 3600, q.epoch);
+    /* 3.6 ms of 10: no skip at threshold 50 */
+    assert(pcsx_frameskip_wait_occupancy(&q, P) >= 50);
+    /* A wait from a frame that began before a reset */
+    uint32_t before = q.epoch;
+    pcsx_frameskip_gpu_reset(&q);
+    pcsx_frameskip_gpu_wait(&q, 6000, before);
+    assert(pcsx_frameskip_wait_occupancy(&q, P) == 100);
+    pcsx_frameskip_gpu_wait(&q, 6000, q.epoch);
+    assert(pcsx_frameskip_wait_occupancy(&q, P) < 50);
+    /* A cadence change keeps it. */
+    pcsx_frameskip_gpu_display(&q, -1, false, false, 1, 3);
+    assert(pcsx_frameskip_wait_occupancy(&q, P) < 50);
+
+    /* Catch-up (ms, P = 10): requests at 0 and 10, judged at 10.1; both
+       retire before the next request. The oldest age sets the level. */
+    struct pcsx_frameskip_gpu c = {0};
+    pcsx_frameskip_gpu_display(&c, -1, false, false, 0, 1);
+    pcsx_frameskip_gpu_request(&c, 0);
+    pcsx_frameskip_gpu_request(&c, 10000);
+    assert(pcsx_frameskip_gpu_occupancy(&c, 0, 10100, P) == 49);
+
+    /* Overload: each image takes 11 ms against 10 ms frames. The level
+       falls a little each frame until the threshold 50 skips one, which
+       makes no request; the GPU then catches up. */
+    struct pcsx_frameskip_gpu o = {0};
+    pcsx_frameskip_gpu_display(&o, -1, false, false, 0, 1);
+    int64_t now = 0, free_at = 0, done[64];
+    uint32_t retired = 0, skips = 0, first_skip = 0;
+    bool last_skip = false;
+    for (uint32_t frame = 1; frame < 60; frame++, now += 10000)
+    {
+        while (retired < o.requested && done[(retired + 1) % 64] <= now)
+            retired++;
+        /* Interval 1: no two skips in a row */
+        bool skip = pcsx_frameskip_gpu_occupancy(&o, retired, now, P) < 50 && !last_skip;
+        last_skip = skip;
+        if (skip)
+        {
+            skips++;
+            if (!first_skip)
+                first_skip = frame;
+            continue;
+        }
+        /* Drawing starts with the frame; the request comes 8 ms in. */
+        pcsx_frameskip_gpu_request(&o, now + 8000);
+        free_at = (free_at > now ? free_at : now) + 11000;
+        done[o.requested % 64] = free_at > now + 8000 ? free_at : now + 8000;
+    }
+    /* 59 frames of 10 ms draw at most 53 images of 11 ms: about 6 skips */
+    assert(first_skip > 5 && skips >= 4 && skips <= 7);
+
+    /* The core with Auto (libretro.c retro_run, interval 3) and gpulib's
+       decision at display starts: low levels for two decisions in a row skip
+       one frame, at 1 and 2 vblanks per image (both phases). */
+    for (unsigned every = 1; every <= 2; every++)
+        for (unsigned phase = 0; phase < every; phase++)
+        {
+            struct pcsx_frameskip_gpu k = {0};
+            bool force = false, active = false;
+            unsigned counter = 0, frameskip_skips = 0;
+            uint32_t last = 0;
+            for (uint32_t frame = 1; frame <= 12; frame++)
+            {
+                unsigned level = frame == 4 || frame == 5 ? 10 : 100;
+                if (!force && counter < 3)
+                    force = pcsx_frameskip_gpu_level(&k, level, true, 0, 0, P) < 50;
+                if ((frame + phase) % every)
+                    continue;
+                /* A display start: active takes the force (pl_frame_limit is a stub). */
+                bool before = active;
+                active = force;
+                if (pcsx_frameskip_gpu_display(&k, -1, before, active, last, frame))
+                    frameskip_skips++;
+                last = frame;
+                counter = counter >= 3 || !force ? 0 : counter + 1;
+                force = false;
+            }
+            assert(frameskip_skips == 1);
+        }
+
+    /* Auto's level: the frontend's level without the GPU signals, whatever
+       their state; with them the lowest of the three, 100 after a skip. */
+    struct pcsx_frameskip_gpu l = {0};
+    pcsx_frameskip_gpu_display(&l, -1, false, false, 0, 1);
+    pcsx_frameskip_gpu_request(&l, 0);
+    pcsx_frameskip_gpu_wait(&l, 2000, l.epoch);
+    assert(pcsx_frameskip_gpu_level(&l, 90, false, 0, 15000, P) == 90);
+    assert(pcsx_frameskip_gpu_level(&l, 40, false, 0, 15000, P) == 40);
+    pcsx_frameskip_gpu_display(&l, -1, false, true, 1, 2);
+    assert(pcsx_frameskip_gpu_level(&l, 90, false, 0, 15000, P) == 90 && l.skipping);
+    /* Turning them on resets the samples and the skip. */
+    uint32_t off = l.epoch;
+    assert(pcsx_frameskip_gpu_level(&l, 90, true, 0, 15000, P) == 90);
+    assert(l.epoch == off + 1 && !l.skipping);
+    pcsx_frameskip_gpu_request(&l, 20000);
+    pcsx_frameskip_gpu_wait(&l, 2000, l.epoch);
+    /* age 15 of 2 x 10 ms: 25; wait 2 of 10 ms: 80 */
+    assert(pcsx_frameskip_gpu_level(&l, 90, true, 1, 35000, P) == 25);
+    pcsx_frameskip_gpu_wait(&l, 5000, l.epoch);
+    assert(pcsx_frameskip_gpu_level(&l, 90, true, 1, 25000, P) == 50);
+    assert(pcsx_frameskip_gpu_level(&l, 5, true, 1, 25000, P) == 5);
+    /* While a frame is skipped: 100, until a display start draws one */
+    pcsx_frameskip_gpu_display(&l, -1, false, true, 2, 3);
+    assert(pcsx_frameskip_gpu_level(&l, 5, true, 1, 35000, P) == 100);
+    pcsx_frameskip_gpu_display(&l, -1, false, false, 3, 3);
+    assert(pcsx_frameskip_gpu_level(&l, 5, true, 1, 35000, P) == 100);
+    pcsx_frameskip_gpu_display(&l, -1, false, false, 3, 4);
+    assert(pcsx_frameskip_gpu_level(&l, 5, true, 1, 35000, P) == 5);
+    /* Turning them off: the frontend's level again */
+    pcsx_frameskip_gpu_display(&l, -1, false, true, 4, 5);
+    assert(pcsx_frameskip_gpu_level(&l, 30, false, 1, 35000, P) == 30 && !l.skipping);
     printf("PASS\n");
     return 0;
 }

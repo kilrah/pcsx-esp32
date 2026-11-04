@@ -301,6 +301,17 @@ void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t 
 {
 }
 
+void pcsx_board_gpu_wait_begin(void)
+{
+}
+
+void pcsx_board_gpu_wait(uint32_t wait_us, void *gpu_task, bool reset)
+{
+    (void)wait_us;
+    (void)gpu_task;
+    (void)reset;
+}
+
 void *pcsx_board_frame_task(void)
 {
     return NULL;

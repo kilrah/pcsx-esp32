@@ -25,6 +25,8 @@ endif()
 
 if(CONFIG_PCSX_GPU_THREAD)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE USE_ASYNC_GPU)
+    # Times flip requests for Auto frameskip; see pcsx_frontend.c.
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=gpu_async_flip")
 endif()
 
 # Counts frames frameskip skipped; see pcsx_frontend.c.

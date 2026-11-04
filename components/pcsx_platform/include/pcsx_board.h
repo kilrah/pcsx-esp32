@@ -118,6 +118,11 @@ bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
         unsigned offset, unsigned stride, int w, int h);
 /* Board task on the core of the GPU thread, or NULL; for run time stats. */
 void *pcsx_board_frame_task(void);
+/* Around each emulated frame: begin right before it; then CPU0's wait for the
+   GPU thread in it and the GPU thread task (NULL without one). reset starts a
+   new series (start, resume, state, reset, stop, unload). */
+void pcsx_board_gpu_wait_begin(void);
+void pcsx_board_gpu_wait(uint32_t wait_us, void *gpu_task, bool reset);
 int pcsx_board_input(void);
 esp_err_t pcsx_board_profile(const char *json, size_t size);
 /* Waits until earlier console output is sent. */

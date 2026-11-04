@@ -13,7 +13,7 @@ idf_component_register(
     SRCS "p4_crc.c" "p4_deflate.c" "p4_font.c" "p4_keyboard.c" "p4_menu.c" "p4_osd.c"
         "p4_screen.c" "p4_settings.c" "p4_transfer.c" "p4_transfer_ui.c" "p4_ui.c"
         "p4_wifi_ui.c"
-        "p4_board.c" "p4_console.c" "p4_file.c" "p4_fill.c" "p4_frames.c" "p4_ppa.c"
+        "p4_board.c" "p4_console.c" "p4_file.c" "p4_fill.c" "p4_frames.c" "p4_lcd_workers.c" "p4_ppa.c"
         "p4_audio.c" "p4_audio_dot.c" "p4_audio_dot_esp_pie.S"
         "p4_audio_play.c" "p4_boot.c" "p4_cache.c" "p4_convert.c"
         "p4_panic.c" "p4_restart.c" "p4_sdmount.c" "p4_sdread.c" ${pad_srcs}

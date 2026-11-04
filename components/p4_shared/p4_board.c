@@ -850,6 +850,16 @@ void *pcsx_board_frame_task(void)
     return p4_lcd_task();
 }
 
+void pcsx_board_gpu_wait_begin(void)
+{
+    p4_lcd_gpu_wait_begin();
+}
+
+void pcsx_board_gpu_wait(uint32_t wait_us, void *gpu_task, bool reset)
+{
+    p4_lcd_gpu_wait(wait_us, gpu_task, reset);
+}
+
 /* Buttons from binary console messages and, outside the menu, the touch pad. */
 int pcsx_board_input(void)
 {

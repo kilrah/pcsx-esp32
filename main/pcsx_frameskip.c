@@ -60,3 +60,109 @@ unsigned pcsx_frameskip_late_occupancy(double late_us, double period_us)
         return 100;
     return late_us >= period_us ? 0 : (unsigned)(100.0 * (1.0 - late_us / period_us));
 }
+
+/* Longest image interval learned from display starts, in vblanks: the
+   core's longest flip gap that still skips */
+#define VBLANKS_MAX 5
+/* Older requests are taken as lost. */
+#define AGE_MAX_US 1000000.0
+
+void pcsx_frameskip_gpu_reset(struct pcsx_frameskip_gpu *gpu)
+{
+    gpu->epoch++;
+    gpu->skipping = false;
+}
+
+void pcsx_frameskip_gpu_request(struct pcsx_frameskip_gpu *gpu, int64_t now_us)
+{
+    uint32_t seq = ++gpu->requested;
+    struct pcsx_frameskip_request *request = &gpu->request[seq % PCSX_FRAMESKIP_REQUESTS];
+
+    request->seq = seq;
+    request->epoch = gpu->epoch;
+    request->us = now_us;
+}
+
+bool pcsx_frameskip_gpu_display(struct pcsx_frameskip_gpu *gpu, int set, bool before,
+        bool after, uint32_t last, uint32_t now)
+{
+    uint32_t delay = now - last;
+
+    /* The core skips the frame a display start begins while active. */
+    if (delay)
+        gpu->skipping = set && after;
+    if (delay && delay <= VBLANKS_MAX)
+    {
+        gpu->vblanks = delay > gpu->gap ? delay : gpu->gap;
+        gpu->gap = delay;
+    }
+    return pcsx_frameskip_skip_ended(set, before, last, now);
+}
+
+unsigned pcsx_frameskip_gpu_occupancy(struct pcsx_frameskip_gpu *gpu, uint32_t retired,
+        int64_t now_us, double period_us)
+{
+    uint32_t pending = gpu->requested - retired, seq = retired + 1;
+
+    if (!pending || !gpu->vblanks)
+        return 100;
+    /* The call making a third request returns only after it is queued. */
+    if (pending > 2)
+    {
+        gpu->invalid++;
+        return 100;
+    }
+    const struct pcsx_frameskip_request *request = &gpu->request[seq % PCSX_FRAMESKIP_REQUESTS];
+    if (request->seq != seq)
+    {
+        gpu->invalid++;
+        return 100;
+    }
+    if (request->epoch != gpu->epoch)
+        return 100;
+    double image_us = gpu->vblanks * period_us;
+    double age = (double)(now_us - request->us);
+    if (age < 0.0 || age > AGE_MAX_US)
+    {
+        gpu->invalid++;
+        return 100;
+    }
+    /* Games of 2-5 vblanks get one more frame, so one image a little over
+       its interval does not cause a skip. */
+    if (gpu->vblanks > 1)
+        age -= period_us;
+    if (age <= 0.0)
+        return 100;
+    return age >= 2.0 * image_us ? 0 : (unsigned)(100.0 * (1.0 - age / (2.0 * image_us)));
+}
+
+void pcsx_frameskip_gpu_wait(struct pcsx_frameskip_gpu *gpu, uint32_t wait_us, uint32_t epoch)
+{
+    gpu->wait_us = wait_us;
+    gpu->wait_epoch = epoch;
+}
+
+unsigned pcsx_frameskip_wait_occupancy(const struct pcsx_frameskip_gpu *gpu, double period_us)
+{
+    if (!gpu->wait_us || gpu->wait_epoch != gpu->epoch)
+        return 100;
+    return gpu->wait_us >= period_us ? 0 : (unsigned)(100.0 * (1.0 - gpu->wait_us / period_us));
+}
+
+unsigned pcsx_frameskip_gpu_level(struct pcsx_frameskip_gpu *gpu, unsigned occupancy,
+        bool signals, uint32_t retired, int64_t now_us, double period_us)
+{
+    if (signals != gpu->signals)
+        pcsx_frameskip_gpu_reset(gpu);
+    gpu->signals = signals;
+    if (!signals)
+        return occupancy;
+    /* No skip decision while a frame is being skipped: no two in a row */
+    if (gpu->skipping)
+        return 100;
+    unsigned age = pcsx_frameskip_gpu_occupancy(gpu, retired, now_us, period_us);
+    unsigned wait = pcsx_frameskip_wait_occupancy(gpu, period_us);
+    if (age > wait)
+        age = wait;
+    return occupancy < age ? occupancy : age;
+}

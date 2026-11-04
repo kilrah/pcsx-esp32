@@ -16,4 +16,19 @@ config PCSX_LCD_ROTATE_180
     bool "Rotate the LCD by 180 degrees"
     default n
 
+config PCSX_P4C5_TOUCH_LOG
+    bool "Log touch statistics"
+    default n
+    help
+        Logs touch reads, errors, the longest read, contacts, INT edges and
+        the task stack every 10 s.
+
+config PCSX_P4C5_LCD_CPU0_WORKER
+    bool "Serve the LCD on CPU0 while CPU0 waits for the GPU thread"
+    depends on !FREERTOS_UNICORE && PCSX_GPU_THREAD
+    default y
+    help
+        A second LCD worker on CPU0 presents a scaled frame when the GPU
+        thread is drawing on CPU1 and CPU0 has recently waited for it.
+
 endmenu

@@ -756,6 +756,17 @@ esp_err_t p4_lcd_present(const void *pixels, unsigned width, unsigned height,
     return ESP_OK;
 }
 
+void p4_lcd_gpu_wait_begin(void)
+{
+}
+
+void p4_lcd_gpu_wait(uint32_t wait_us, void *gpu_task, bool reset)
+{
+    (void)wait_us;
+    (void)gpu_task;
+    (void)reset;
+}
+
 void *p4_lcd_task(void)
 {
     return task;

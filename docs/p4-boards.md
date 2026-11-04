@@ -11,15 +11,25 @@ idf.py -B build-p4 -D PCSX_BOARD=p4_nano build
 idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
 ```
 
-- WT9234-TINY uses USB Serial/JTAG for console input and output, LCD D/C
-  on GPIO 23, and software panel reset. Without an I2C codec, the I2S
-  output and audio player remain enabled. Use a separate build directory:
+- WT9234-TINY: build with `PCSX_BOARD=wt9234` in a separate build directory.
+  - Defaults: `sdkconfig.defaults`, `sdkconfig.p4_nano.defaults` and
+    `sdkconfig.wt9234.defaults`.
+  - Fixed by the board: LCD D/C on GPIO 23, software panel reset, no
+    Wi-Fi. Without an I2C codec, the I2S output and audio player remain
+    enabled.
+  - The console must be USB Serial/JTAG. The build fails with a UART
+    console or with other LCD pins.
+  - The boot log shows `Board: WT9234-TINY`.
 
 ```sh
-idf.py -B build-wt9234 -D PCSX_BOARD=p4_nano \
-  -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.p4_nano.defaults;sdkconfig.wt9234.defaults" \
-  build
+idf.py -B build-wt9234 -D PCSX_BOARD=wt9234 build
 ```
+
+- Do not flash a P4 Nano build to the WT9234-TINY.
+  - The P4 Nano LCD reset is GPIO 25, a USB Serial/JTAG pin. USB drops
+    about 1 s after boot, and the host can no longer reset or flash it.
+  - To recover, hold BOOT while resetting or plugging in the board, then
+    flash a WT9234 build.
 
 - For faster flashing, add `-b 2000000` after `-p PORT`.
 - The L2 cache is 512 KB with 128-byte lines (`sdkconfig.p4_nano.defaults`).
@@ -39,12 +49,12 @@ esptool --chip esp32p4 -p PORT write-flash \
     MDEC task stacks are in PSRAM.
 - The P4 boards use a 4 MiB app partition in `partitions_p4_nano.csv`.
 
-- SD card: FAT, SDMMC slot 0. On the P4 Nano it is powered
+- SD card: FAT, SDMMC slot 0. On the P4 Nano and WT9234-TINY it is powered
   by on-chip LDO channel 4 through a switch on GPIO45 (high: off); on the
   P4C5 by the carrier's 3.3 V rail.
   - A card init failure (timeout, bad response or CRC) holds the card pins
     low during the retry. There are three attempts in all. On the P4 Nano
-    the card is off for 500 ms before each retry.
+    and WT9234-TINY the card is off for 500 ms before each retry.
   - Without a mounted card the LCD shows `SD card unavailable`. The console
     command `sd retry` tries again and then starts the game. Settings are
     read and saved only on a mounted card, so after a later mount the
@@ -87,7 +97,7 @@ esptool --chip esp32p4 -p PORT write-flash \
   - Three panel buffers rotate. A task on CPU1 sends the newest frame,
     so emulation does not wait for the SPI.
 - Speaker (P4 Nano and P4C5, same pins): ES8311 DAC and NS4150B amplifier
-  (`CONFIG_PCSX_P4_AUDIO`, default on).
+  (`CONFIG_PCSX_P4_AUDIO`, default on). For the WT9234-TINY, see the WT9234-TINY notes above.
   - I2C0 SDA 7, SCL 8 (address 0x18); I2S0 MCLK 13, BCLK 12, WS 10, DOUT 9;
     amplifier enable GPIO 53.
   - 44100 Hz, the SPU's rate, with MCLK from the APLL. The boot log prints
@@ -167,6 +177,10 @@ esptool --chip esp32p4 -p PORT write-flash \
     scheduling. It is part of `gpu`, not CPU1 execution time.
   - At the first queue unlock after 1 s, the GPU thread delays one tick
     if the CPU1 idle counter has not advanced. This lets the idle task run.
+  - On the P4C5, an LCD task on CPU1 presents the frames. While CPU0 waits
+    for the GPU more than 1 ms per frame (mean of 8 frames, less the second
+    task's time), a scale that ends while the GPU thread runs wakes a second
+    LCD task on CPU0 instead, until the wait falls under 0.5 ms.
   - Video output conversion stays on the emulator task, after the drawing
     it shows.
   - `CONFIG_PCSX_GPU_THREAD_VOUT` queues display updates with the drawing
@@ -209,8 +223,9 @@ esptool --chip esp32p4 -p PORT write-flash \
     time, in request order.
   - Disable `CONFIG_PCSX_P4_OSD_BLEND` to use black bars instead.
   - Disable `CONFIG_PCSX_P4_OSD` to measure without the overlay.
-- Serial commands: send one command per line. The UART console on the
-  P4 Nano and P4C5 runs at 2000000 baud by default.
+- Serial commands: send one command per line. A UART console (P4 Nano,
+  P4C5) runs at 2000000 baud by default; the WT9234-TINY uses USB
+  Serial/JTAG.
   - ROM output stays at 115200. Second-stage output uses the flashed
     bootloader's rate; app-only flashing leaves that rate unchanged.
   - `stop`: finish the current frame and pending GPU work, then sleep
@@ -329,12 +344,16 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
   - Settings: Frameskip Off, Auto or 1-9 frames skipped after each drawn
     one; Threshold (with Auto, 10-90% in 10% steps, 50% at first): Auto
     skips a frame while its level is below the threshold, at most 3 in a
-    row. The level depends on the audio setting.
+    row. The level is the lowest of:
     - With the speaker on, the speaker queue against 100 ms, reduced by 5%
       of its value for each 1% of stretch, down to zero. A lower threshold
       allows more stretch before skipping.
     - With the speaker off and frame pacing, how late the frame starts:
       100 on time, 0 at one frame period late.
+    - With the GPU thread's video output (not for Weave of 480 lines), a
+      level that falls as the oldest frame not yet converted ages, and one
+      that falls with the last frame's wait for the GPU (0 at one frame
+      period). Then no two frames in a row are skipped.
     - Auto and fixed frameskip follow the game's display-address updates,
       so some games display only half their frames. Skipping reduces
       drawing work; emulation work still runs.

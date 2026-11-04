@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "p4c5_lcd.c"
+#include "p4_lcd_workers.c"
 #include "p4_frames.c"
 #include "pcsx_serial_protocol.h"
 
@@ -215,10 +216,10 @@ BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *woken)
     return xSemaphoreGive(s);
 }
 
-/* The LCD task serves a capture at once. */
+/* The LCD worker serves a capture at once. */
 void xTaskNotifyGive(TaskHandle_t t)
 {
-    if (t == task && capture_request)
+    if (t == w1 && capture_request)
         serve();
 }
 
@@ -1358,9 +1359,9 @@ int main(void)
     if (register_cores[0] != 11 || register_cores[1] != 11 || core != 0)
         FAIL("PPA clients set up on cores %d and %d", register_cores[0] - 10,
                 register_cores[1] - 10);
-    /* The task creation mock gives no handle. */
+    /* The task creation mock gives no handle: the LCD worker w1 */
     static int lcd_task_handle;
-    task = &lcd_task_handle;
+    w1 = &lcd_task_handle;
     if (next != 1 || scanned != 0)
         FAIL("start state");
     check_geometry();

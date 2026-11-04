@@ -16,13 +16,15 @@ config PCSX_LCD_SPI_MHZ
         and RST below.
 
 config PCSX_LCD_PIN_DC
-    int "LCD D/C pin"
+    int "LCD D/C pin" if !PCSX_WT9234
     range 0 54
+    default 23 if PCSX_WT9234
     default 26
 
 config PCSX_LCD_PIN_RESET
-    int "LCD reset pin (-1 for none)"
+    int "LCD reset pin (-1 for none)" if !PCSX_WT9234
     range -1 54
+    default -1 if PCSX_WT9234
     default 25
     help
         With none, the panel driver resets the panel by command.

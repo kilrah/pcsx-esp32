@@ -2,7 +2,7 @@ menu "PCSX P4 Wi-Fi"
 
 config PCSX_P4_WIFI
     bool "Wi-Fi in the menu"
-    depends on PCSX_P4_MENU
+    depends on PCSX_P4_MENU && !PCSX_WT9234
     default y
     help
         Settings > Wi-Fi joins a network, and File Transfer serves the SD

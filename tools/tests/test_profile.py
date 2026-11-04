@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -47,6 +48,42 @@ HEADERS = {
 }
 
 
+# The progress record's writer and reader, cut out by name. Each store of
+# the writer may be followed by a reader on the same core that runs when
+# interrupts are not masked.
+PREEMPT = """#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+static int masked, pending, reads, points;
+static void dispatch(void);
+static void preempt(void) { points++; pending = 1; dispatch(); }
+#define portENTER_CRITICAL(m) do { assert(!masked && !*(m)); masked = *(m) = 1; } while (0)
+#define portEXIT_CRITICAL(m) do { assert(masked && *(m)); masked = *(m) = 0; dispatch(); } while (0)
+@PROFILE@
+static void dispatch(void)
+{
+    if (!pending || masked)
+        return;
+    pending = 0;
+    int64_t us;
+    uint32_t count;
+    assert(pcsx_profile_progress(&us, &count) == 7 && us == INT64_C(0x100000005)
+            && count == 13);
+    reads++;
+}
+
+int main(void)
+{
+    progress_write(7, INT64_C(0x100000005), 13);
+    assert(points >= 3 && reads == 1 && !masked && !pending);
+    puts("PASS");
+    return 0;
+}
+"""
+
+
 class ProfileTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_frame_ranges(self):
@@ -61,6 +98,27 @@ class ProfileTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_frame_range_pc_samples(self):
         self.run_profile(2, "address,undefined", ["-DCONFIG_PCSX_PROFILE_PC=1"])
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_progress_same_core_reader(self):
+        source = (REPO / "components/pcsx_platform/pcsx_profile.c").read_text()
+        start = source.index("/* Written by the frontend task only")
+        decl = source[start:source.index("static uint32_t skipped_frames;", start)]
+        start = source.index("static void progress_write(")
+        code = source[start:source.index("void pcsx_profile_interrupted(", start)]
+        code = re.sub(r"(\n\s*progress_\w+ = [^;]*;)", r"\1\n    preempt();", code)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "preempt_test.c").write_text(PREEMPT.replace("@PROFILE@", decl + code))
+            binary = root / "preempt_test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
+                str(root / "preempt_test.c"), "-o", str(binary),
+            ], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS", result.stdout)
 
     def run_profile(self, cores, sanitizer, defines=()):
         with tempfile.TemporaryDirectory() as directory:

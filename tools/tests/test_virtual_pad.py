@@ -54,7 +54,22 @@ HEADERS = {
         "static inline int xPortGetCoreID(void) { return 1; }\n"
         "static inline unsigned uxTaskGetStackHighWaterMark(void *task) { return 0; }\n"
         "void xTaskDelayUntil(TickType_t *wake, TickType_t period);\n"
-        "void vTaskDelete(void *task);\n",
+        "void vTaskDelete(void *task);\n"
+        "typedef void *TaskHandle_t;\ntypedef int BaseType_t;\n#define pdFALSE 0\n#define pdTRUE 1\n"
+        "static inline TaskHandle_t xTaskGetCurrentTaskHandle(void) { return (void *)1; }\n"
+        "static inline unsigned ulTaskNotifyTake(int clear, unsigned wait) { return 0; }\n"
+        "static inline void vTaskNotifyGiveFromISR(TaskHandle_t t, BaseType_t *w) {}\n"
+        "#define portYIELD_FROM_ISR(w) ((void)(w))\n",
+    # The INT pin is refused: the touch task polls (the timing the tests use).
+    "driver/gpio.h": "#include <stdint.h>\n#define GPIO_NUM_21 21\n#define GPIO_MODE_INPUT 1\n"
+        "#define GPIO_PULLUP_ENABLE 1\n#define GPIO_INTR_ANYEDGE 3\n"
+        "typedef struct { uint64_t pin_bit_mask; int mode, pull_up_en, pull_down_en, intr_type; } "
+        "gpio_config_t;\n"
+        "static inline int gpio_config(const gpio_config_t *c) { return -1; }\n"
+        "static inline int gpio_install_isr_service(int f) { return 0; }\n"
+        "static inline int gpio_isr_handler_add(int pin, void (*h)(void *), void *a) { return 0; }\n"
+        "static inline int gpio_isr_handler_remove(int pin) { return 0; }\n",
+    "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",
     "driver/uart.h": "#include <stddef.h>\n"
         "typedef int uart_port_t;\n"
         "int uart_write_bytes(int port, const void *data, size_t size);\n"

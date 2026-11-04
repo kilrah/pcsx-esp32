@@ -36,7 +36,7 @@ struct layout
 };
 
 static bool enabled;
-static uint32_t converted, seen;
+static uint32_t converted, seen, retired;
 static unsigned last_width, last_height;
 #if CONFIG_PCSX_GPU_THREAD_VOUT && CONFIG_PCSX_VIDEO_RGB565 && CONFIG_PCSX_VIDEO_OUTPUT
 /* Area last drawn into each buffer; borders stay black until it changes. */
@@ -397,7 +397,7 @@ static bool discard_even(const struct pl_vout_frame *frame, int out_w, int out_h
     return even->h >= out_h * 3 / 2;
 }
 
-static void flip(const struct pl_vout_frame *frame)
+static void convert_frame(const struct pl_vout_frame *frame)
 {
     int64_t start = esp_timer_get_time();
     int out_w, out_h;
@@ -482,6 +482,12 @@ static void flip(const struct pl_vout_frame *frame)
     pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT, esp_timer_get_time() - start);
 }
 
+static void flip(const struct pl_vout_frame *frame)
+{
+    convert_frame(frame);
+    __atomic_fetch_add(&retired, 1, __ATOMIC_RELEASE);
+}
+
 #endif
 
 void pcsx_vout_init(void)
@@ -505,6 +511,11 @@ void pcsx_vout_reset(void)
     __atomic_store_n(&limit_reset, true, __ATOMIC_RELEASE);
 #endif
     seen = __atomic_load_n(&converted, __ATOMIC_RELAXED);
+}
+
+uint32_t pcsx_vout_retired(void)
+{
+    return __atomic_load_n(&retired, __ATOMIC_ACQUIRE);
 }
 
 bool pcsx_vout_frames(unsigned *width, unsigned *height)

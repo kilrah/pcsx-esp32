@@ -126,6 +126,28 @@ class MenuTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("PASS", result.stdout)
 
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_frameskip_core_order(self):
+        """Auto with the core's own decision code: gpulib's decide_frameskip
+        and retro_run's blocks before and after Execute, linked with the
+        frontend's helpers (frameskip_order_test.c)."""
+        gpu = (REPO / "components/pcsx/core/plugins/gpulib/gpu.c").read_text()
+        core = (REPO / "components/pcsx/core/frontend/libretro.c").read_text()
+        decide = gpu[gpu.index("static noinline void decide_frameskip("):]
+        decide = decide[:decide.index("\nstatic int check_screen_intersect")]
+        before = core[core.index("   /* Check whether current frame should be skipped */"):]
+        before = before[:before.index("\n   /* If frameskip/timing settings have changed,")]
+        after = core[core.index("   if (pl_rearmed_cbs.fskip_dirty) {"):]
+        after = after[:after.index("\n\n   video_cb(")]
+        inc = (decide + "\nstatic void before_execute(void)\n{\n" + before + "\n}\n"
+               "\nstatic void after_execute(void)\n{\n" + after + "\n}\n")
+        with tempfile.TemporaryDirectory() as directory:
+            binary = self.build(Path(directory), {"frameskip_core.inc": inc}, "frameskip_order_test.c",
+                                ["-I" + str(REPO / "main")], ["main/pcsx_frameskip.c"])
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS", result.stdout)
+
     def test_frontend_frameskip(self):
         """The frontend answers the frameskip options from the board, reports
         changes, and gives the core a queue level before each frame: the
@@ -158,7 +180,14 @@ class MenuTest(unittest.TestCase):
         wrap = wrap[:wrap.index("\n}\n")]
         self.assertLess(wrap.index("bool active = gpu.frameskip.active;"),
                         wrap.index("__real_GPUwriteStatus(data);"))
-        self.assertIn("pcsx_frameskip_skip_ended(gpu.frameskip.set, active, last,", wrap)
+        # gpulib's active before the write ends a skip, after it begins one.
+        call = "pcsx_frameskip_gpu_display(&fskip_gpu, gpu.frameskip.set, active, gpu.frameskip.active,"
+        self.assertLess(wrap.index("__real_GPUwriteStatus(data);"), wrap.index(call))
+        # GPU signals for Auto only with the GPU thread and not for Weave of 480
+        # lines; without them the level is the frontend's (frameskip_test).
+        self.assertIn("bool signals = pcsx_vout_async() && !((gpu.status & PSX_GPU_STATUS_INTERLACE)\n"
+                      "                            && interlace == PCSX_INTERLACE_WEAVE);", frontend)
+        self.assertIn("occupancy = pcsx_frameskip_gpu_level(&fskip_gpu, occupancy, signals,", frontend)
         self.assertEqual(frontend.count("pcsx_profile_skipped_add("), 1)
         self.assertIn('"-Wl,--wrap=GPUwriteStatus"', (REPO / "main/CMakeLists.txt").read_text())
         status = frontend[frontend.index("case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:"):]

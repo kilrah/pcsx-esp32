@@ -329,6 +329,8 @@ esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t device)
 {
     return ESP_OK;
 }
+static unsigned contact_reads;
+
 esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t device, const uint8_t *write,
         size_t write_size, uint8_t *read, size_t read_size, int timeout)
 {
@@ -341,8 +343,10 @@ esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t device, const uint
         read[0] = 7;
     else
     {
-        assert(reg == 0x10 && read_size == sizeof(report));
-        memcpy(read, report, read_size);
+        /* The header at 0x10, the contacts from 0x14 */
+        assert((reg == 0x10 && read_size == 4) || (reg == 0x14 && read_size == sizeof(report) - 4));
+        memcpy(read, report + reg - 0x10, read_size);
+        contact_reads += reg == 0x14;
     }
     return read_result;
 }
@@ -507,6 +511,14 @@ static void check_contacts(void)
     read_result = ESP_OK;
     RELEASE();
     run(100);
+    /* No contacts flag: the header only */
+    memset(report, 0, sizeof(report));
+    unsigned reads = contact_reads;
+    run(40);
+    assert(contact_reads == reads && !game_input());
+    RELEASE();
+    run(16);
+    assert(contact_reads > reads);
 }
 
 /* Without serial bytes: Menu opens; the held contact does not close it

@@ -100,6 +100,20 @@ class AudioTest(unittest.TestCase):
         player = player[:player.index("\n}\n")]
         self.assertEqual(player.count("muted"), 2)
 
+    def test_speaker_restart(self):
+        """The speaker task's write_block and player_task with an I2S model
+        that keeps the DMA buffers over a disable: sound comes back with
+        silence first (audio_restart_test.c)."""
+        speaker = (REPO / "components/p4_shared/p4_audio.c").read_text()
+        task = (body(speaker, "static void write_block(") + "\n}\n\n"
+                + body(speaker, "static void player_task(") + "\n}\n")
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "audio_task.inc").write_text(task)
+            self.build_and_run(["tools/tests/audio_restart_test.c", "components/p4_shared/p4_audio_play.c"],
+                               ["boards/p4_nano", "components/p4_shared", "components/p4_shared/include"],
+                               ["-I" + directory, "-Wno-unused-function", "-Wno-unused-parameter",
+                                "-fsanitize=address,undefined"])
+
     def test_speaker_off(self):
         """While off, the speaker task keeps the queue empty (test_player) and
         reports no stretch."""

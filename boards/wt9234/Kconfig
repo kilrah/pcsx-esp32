@@ -1,0 +1,12 @@
+menu "PCSX WT9234-TINY"
+
+config PCSX_WT9234
+    bool
+    default y
+    help
+        Fixes LCD D/C 23, no LCD reset pin, an optional codec and no Wi-Fi.
+        The console must be USB Serial/JTAG.
+
+endmenu
+
+rsource "../p4_nano/Kconfig"

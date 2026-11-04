@@ -6,6 +6,7 @@
 #include "p4_cache.h"
 #include "p4_crc.h"
 #include "p4_frames.h"
+#include "p4_lcd_workers.h"
 #include "p4_osd.h"
 #include "p4_ppa.h"
 #include "p4_screen.h"
@@ -73,12 +74,10 @@
 #define DSI_LDO_CHANNEL 3
 #define DSI_LDO_MV 2500
 
-/* CPU1 presents frames; CPU0 runs the emulator. */
+/* The LCD workers present frames (p4_lcd_workers.h); CPU0 runs the emulator. */
 #if CONFIG_FREERTOS_UNICORE
-#define LCD_TASK_CORE tskNO_AFFINITY
 #define OUTPUT_TASK_CORE tskNO_AFFINITY
 #else
-#define LCD_TASK_CORE 1
 #define OUTPUT_TASK_CORE 0
 #endif
 
@@ -203,7 +202,6 @@ static TaskHandle_t output_task;
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 /* Given while no scale runs. */
 static SemaphoreHandle_t scale_idle;
-static TaskHandle_t task;
 /* While set, only menu pictures are scaled. */
 static atomic_bool menu_mode;
 
@@ -271,7 +269,7 @@ static bool scale_done(ppa_client_handle_t client, ppa_event_data_t *event, void
         p4_frames_release(&frames, source);
     portEXIT_CRITICAL_ISR(&lock);
     xSemaphoreGiveFromISR(scale_idle, &woken);
-    vTaskNotifyGiveFromISR(task, &woken);
+    p4_lcd_workers_wake_from_isr(&woken);
     if (source >= 0)
         xSemaphoreGiveFromISR(frame_freed, &woken);
     if (output_task)
@@ -815,8 +813,7 @@ static void menu_redraw(void)
 void p4c5_lcd_pad_changed(void)
 {
     atomic_fetch_add(&pad_revision, 1);
-    if (task)
-        xTaskNotifyGive(task);
+    p4_lcd_workers_wake();
 }
 
 /* Copies the shown picture of buffer index into pixels, 800x480 rows top
@@ -926,15 +923,6 @@ static void serve(void)
     menu_redraw();
 }
 
-static void lcd_task(void *arg)
-{
-    for (;;)
-    {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
-        serve();
-    }
-}
-
 /* Fits one axis to the panel. A larger source shrinks, and its edges are
    cropped to the scale step. A smaller one grows only when stretch is set;
    otherwise it is centered. */
@@ -1021,7 +1009,7 @@ static bool too_large(unsigned width, unsigned height)
 
 bool p4_lcd_framebuffer(unsigned width, unsigned height, void **pixels, size_t *pitch)
 {
-    if (!task || !width || !height || too_large(width, height))
+    if (!p4_lcd_workers_task() || !width || !height || too_large(width, height))
         return false;
     /* Keep partial core updates intact and finish PPA reads before reuse. */
     acquire_scale();
@@ -1178,7 +1166,7 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
 esp_err_t p4_lcd_present(const void *pixels, unsigned width, unsigned height,
         size_t pitch)
 {
-    if (!task || !width || !height || pitch % 2 || pitch / 2 < width)
+    if (!p4_lcd_workers_task() || !width || !height || pitch % 2 || pitch / 2 < width)
         return ESP_ERR_INVALID_ARG;
 
     /* One scale runs at a time. */
@@ -1201,7 +1189,17 @@ esp_err_t p4_lcd_present(const void *pixels, unsigned width, unsigned height,
 
 void *p4_lcd_task(void)
 {
-    return task;
+    return p4_lcd_workers_task();
+}
+
+void p4_lcd_gpu_wait_begin(void)
+{
+    p4_lcd_workers_gpu_wait_begin();
+}
+
+void p4_lcd_gpu_wait(uint32_t wait_us, void *gpu_task, bool reset)
+{
+    p4_lcd_workers_gpu_wait(wait_us, gpu_task, reset);
 }
 
 int p4_lcd_frame_acquire(unsigned width, unsigned height, void **pixels, size_t *pitch)
@@ -1294,7 +1292,7 @@ void p4_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitc
 /* Copies the shown picture as presented into pixels (800x480). */
 static esp_err_t capture_into(uint8_t *pixels)
 {
-    if (!task)
+    if (!p4_lcd_workers_task())
         return ESP_ERR_INVALID_STATE;
     struct screenshot capture = {
         .pixels = pixels,
@@ -1310,7 +1308,7 @@ static esp_err_t capture_into(uint8_t *pixels)
     portEXIT_CRITICAL(&lock);
     if (queued)
     {
-        xTaskNotifyGive(task);
+        p4_lcd_workers_wake();
         xSemaphoreTake(capture.done, portMAX_DELAY);
     }
     else
@@ -1421,7 +1419,7 @@ static esp_err_t menu_show(const uint16_t *picture, bool layers)
     size_t bytes = (size_t)p4_ui_width() * p4_ui_height() * 2;
     esp_err_t result;
 
-    if (!task)
+    if (!p4_lcd_workers_task())
         return ESP_ERR_INVALID_STATE;
     acquire_scale();
     /* The next buffer frees once the LCD task presents the one before; after
@@ -1720,9 +1718,13 @@ esp_err_t p4_lcd_init(void)
     }
 
     p4_osd_init(LCD_WIDTH, ui_scale());
-    if (xTaskCreatePinnedToCoreWithCaps(lcd_task, "pcsx_lcd", 3072, NULL,
-            tskIDLE_PRIORITY + 5, &task, LCD_TASK_CORE, MALLOC_CAP_SPIRAM) != pdPASS)
-        return ESP_ERR_NO_MEM;
+#if CONFIG_PCSX_P4C5_LCD_CPU0_WORKER
+    result = p4_lcd_workers_start(serve, true);
+#else
+    result = p4_lcd_workers_start(serve, false);
+#endif
+    if (result != ESP_OK)
+        return result;
 #if CONFIG_PCSX_GPU_THREAD_VOUT
     /* Converted frames come from CPU1, which also renders. Their scales start
        on CPU1 when the PPA is idle, else in this task on CPU0. */

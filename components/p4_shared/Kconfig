@@ -1,5 +1,9 @@
 menu "PCSX P4 shared"
 
+# Set by the WT9234-TINY board (boards/wt9234/Kconfig); n on other boards.
+config PCSX_WT9234
+    bool
+
 config PCSX_P4_OSD
     bool "Draw the status overlay"
     default y
@@ -152,8 +156,9 @@ config PCSX_P4_AUDIO
         off.
 
 config PCSX_P4_AUDIO_CODEC_OPTIONAL
-    bool "Keep the I2S output without a codec"
+    bool "Keep the I2S output without a codec" if !PCSX_WT9234
     depends on PCSX_P4_AUDIO
+    default y if PCSX_WT9234
     default n
     help
         When no codec answers on I2C, the player and the I2S output stay

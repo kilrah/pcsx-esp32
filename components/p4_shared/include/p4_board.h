@@ -100,6 +100,9 @@ void p4_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitc
         uint32_t frame, unsigned field);
 /* The task that sends panel buffers. */
 void *p4_lcd_task(void);
+/* See pcsx_board_gpu_wait_begin() and pcsx_board_gpu_wait(). */
+void p4_lcd_gpu_wait_begin(void);
+void p4_lcd_gpu_wait(uint32_t wait_us, void *gpu_task, bool reset);
 
 /* The card supply, off or on, for a power cycle after a failed mount.
    Boards without a switch do nothing. */

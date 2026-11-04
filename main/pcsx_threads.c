@@ -183,6 +183,11 @@ static void record_wait(const void *caller, bool cond, int64_t start)
     pcsx_profile_gpu_wait(caller, cond, duration);
 }
 
+void *pcsx_threads_gpu_task(void)
+{
+    return __atomic_load_n(&gpu_task, __ATOMIC_RELAXED);
+}
+
 uint32_t pcsx_threads_wait_us(void)
 {
     return __atomic_load_n(&wait_us, __ATOMIC_RELAXED);
