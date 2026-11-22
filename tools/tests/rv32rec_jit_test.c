@@ -3,13 +3,75 @@
  */
 
 #include <assert.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 /* Includes the dispatcher and private block metadata. */
 #include "../../components/pcsx/rv32rec/rv32rec.c"
 #include "../../components/pcsx/rv32rec/rv32rec_contract.h"
 #include "../../components/pcsx/rv32rec/rv32rec_rvc.h"
+#include "../../components/pcsx/rv32rec/rv32rec_site.h"
 #include "psxevents.h"
 #include "psxhw.h"
+
+/* Code cache helpers. The cursor's first n bytes (all with n 0) become a
+   filler owner, retired with its region; keep bytes at its top stay free
+   for built paths, as when the cursor leaves a full region. */
+static void cursor_skip(u32 n, u32 keep)
+{
+    struct span *s = &rec.spans[rec.cursor];
+    u32 c;
+
+    if (!rec.cursor)
+        return;
+    if (!n)
+        n = s->size > keep ? s->size - keep : s->size;
+    c = carve(rec.cursor, n, 0);
+    span_own(c, SP_STEP, 0);
+    if (c == rec.cursor)
+        rec.cursor = 0;
+    cursor_sync();
+}
+
+/* Regions of 512 KiB, the last for saved words (blocks are kept dormant
+   only with one); data_off() puts the default back. */
+static void data_on(void)
+{
+    rv32rec_data_regions = 2;
+    rec.region_size = 512 << 10;
+    flush_all();
+    assert(rec.data_region == rec.regions - 1);
+}
+
+static void data_off(void)
+{
+    rv32rec_data_regions = RV32REC_DATA_REGIONS;
+}
+
+/* Leaves the cursor's region with the usual room for built paths. */
+static void cursor_leave(void)
+{
+    cursor_skip(0, BUILD_RESERVE);
+}
+
+/* As the old region ring: leaves the cursor's region, retires the next
+   region and goes on there. Hooks run inside generated code; the test
+   frees the retired code there anyway. */
+static void next_region(void)
+{
+    u32 r = (rec.region + 1) % code_regions();
+    int depth = rec_depth;
+
+    cursor_leave();
+    region_retire(r);
+    rec_depth = 0;
+    drain();
+    rec_depth = depth;
+    rec.recycles++;
+    if (rec.spans[rec.region_first[r]].kind == SP_FREE)
+        cursor_set(rec.region_first[r]);
+}
 
 static u32 program_pc;
 static unsigned branch_calls, exception_calls;
@@ -210,6 +272,15 @@ static u8 *scratch(psxRegisters *regs, u32 addr, u32 size)
     return NULL;
 }
 
+/* The IRQ status and mask registers */
+static int irq_reg(u32 addr)
+{
+    u32 page = addr >> 16;
+
+    return (page == 0x1f80 || page == 0x9f80 || page == 0xbf80)
+        && (addr & 0xffff) - 0x1070 < 8;
+}
+
 /* Timer 1 and 2 counts and the modes (timer_reads); IO_TIMER keeps its
    test value */
 static int timer_reg(u32 addr)
@@ -226,6 +297,10 @@ u8 psxMemRead8(psxRegisters *regs, u32 addr)
 {
     u8 *p;
 
+    if (irq_reg(addr))
+        return regs->ptrs.psxH[addr & 0xffff];
+    if (timer_reg(addr & ~1u))
+        return psxHwRead16(regs, addr & ~1u) >> (8 * (addr & 1));
     if (psxm_(&p, regs, addr, 0) || (p = scratch(regs, addr, 1)))
         return *p;
     return 0xff;
@@ -240,7 +315,7 @@ u16 psxMemRead16(psxRegisters *regs, u32 addr)
         return regs->cycle;
     if (addr == IO_TIMER + 2)
         return regs->cycle | 0x8000;
-    if (timer_reg(addr))
+    if (timer_reg(addr) || irq_reg(addr))
         return psxHwRead16(regs, addr);
     if (psxm_(&p, regs, addr, 0) || (p = scratch(regs, addr, 2)))
         memcpy(&v, p, 2);
@@ -254,7 +329,7 @@ u32 psxMemRead32(psxRegisters *regs, u32 addr)
 
     if (addr == IO_TIMER)
         v = regs->cycle;
-    else if (timer_reg(addr))
+    else if (timer_reg(addr) || irq_reg(addr))
         v = psxHwRead32(regs, addr);
     else if (addr == 0xfffe0130)
         v = regs->biuReg;
@@ -451,7 +526,6 @@ enum {
     FAULT_ADDR = 0x58002000,
     PEND_ADDR = 0x58003000,
     CB_ADDR = 0x58004000,	/* rec_cb */
-    GTE_KNOWN_ADDR = 0x58005000,	/* rv32rec_gte_known */
     T1_FAIL_ADDR = 0x58006000,	/* rec_t1_fail */
     JRC_ADDR = 0x58008000,	/* rec_jrc */
     RCNT_ADDR = 0x58009000,	/* rcnts */
@@ -487,6 +561,7 @@ static u32 last_stub, last_path;
 /* The first stub whose access left to the dispatcher, and its site */
 static u32 retry_stub, retry_pc;
 static unsigned retry_dload;
+static struct rv32rec_desc retry_desc;
 static int build_depth_max;
 static void (*nest_hook)(void);
 
@@ -512,6 +587,8 @@ static unsigned helper_calls, cop2_calls, gte_calls, cop2_mem_calls, partial_cal
 /* GTE commands: gte_calls counts both; through the helper, handlers called
    by generated code */
 static unsigned gte_direct_calls;
+/* Handler calls from the DPCS routine (FC out of range) */
+static unsigned dpcs_handler_calls;
 static unsigned gpr_loads, lut_reads, wlut_reads;
 /* Requests that the dispatcher runs */
 #define exec_calls	rec_execs
@@ -550,6 +627,48 @@ static u32 (*const cop2_fns[4])(psxRegisters *, u32, u32, u32) = {
    set the budget after moving the cycle count */
 static unsigned stall_add_calls, stall_moves;
 
+/* The slots and pushes under psxRegs (sp-based state) */
+#define LOW_ADDR (REGS_ADDR - RV32REC_SLOTS - RV32REC_LOW)
+#define GTE_KNOWN_ADDR (REGS_ADDR + (u32)RV32REC_KNOWN_AT)
+static u8 low_area[RV32REC_SLOTS + RV32REC_LOW] __attribute__((aligned(16)));
+
+/* sp of C: 16-byte aligned in the C stack */
+static int c_sp_ok(u32 sp)
+{
+    return !(sp & 15) && sp - STACK_ADDR <= 256;
+}
+
+/* Each value generated code gives sp: 16-byte aligned, and the C stack or
+   the slots with the area under them, keeping RV32REC_IRQ_ROOM bytes
+   below (an interrupt frame goes below sp at any point, so no partial
+   value may be there) */
+static int sp_ok(u32 sp)
+{
+    return c_sp_ok(sp) || (!(sp & 15) && sp - (LOW_ADDR + RV32REC_IRQ_ROOM)
+                                             <= RV32REC_LOW - RV32REC_IRQ_ROOM);
+}
+
+/* Generated code outside blocks never builds sp with LUI or AUIPC: from
+   the stub to the end of the shared routines */
+static void check_sp_writes(void)
+{
+    const u8 *p = code_buf, *end = rec.code_start;
+    unsigned n = 0;
+
+    while (p + 2 <= end) {
+        u32 w = p[0] | (u32)p[1] << 8;
+
+        if ((w & 3) == 3) {
+            w |= (u32)p[2] << 16 | (u32)p[3] << 24;
+            assert(!(((w & 0x7f) == 0x37 || (w & 0x7f) == 0x17) && (w >> 7 & 31) == 2));
+            p += 4;
+        } else
+            p += 2;
+        n++;
+    }
+    assert(n > 100);
+}
+
 static u8 *mapped(u32 addr, unsigned size, u32 stack[64])
 {
     if (addr >= BLOCKS_ADDR && addr - BLOCKS_ADDR <= RAM_WORDS * 4 - size)
@@ -568,9 +687,10 @@ static u8 *mapped(u32 addr, unsigned size, u32 stack[64])
         return (u8 *)&rec_fault + (addr - FAULT_ADDR);
     if (addr >= PEND_ADDR && addr - PEND_ADDR <= sizeof(rec_pend) - size)
         return (u8 *)rec_pend + (addr - PEND_ADDR);
-    if (addr >= GTE_KNOWN_ADDR
-            && addr - GTE_KNOWN_ADDR <= sizeof(rv32rec_gte_known) - size)
-        return (u8 *)&rv32rec_gte_known + (addr - GTE_KNOWN_ADDR);
+    /* rv32rec_gte_known, rv32rec_gte_unr after psxRegs */
+    if (addr >= GTE_KNOWN_ADDR && addr - GTE_KNOWN_ADDR <= 8 - size)
+        return (u8 *)(addr - GTE_KNOWN_ADDR < 4 ? &rv32rec_gte_known : &rv32rec_gte_unr)
+            + (addr & 3);
     if (addr >= DIVTAB_ADDR && addr - DIVTAB_ADDR <= 0x101 - size)
         return (u8 *)gte_divider_tab + (addr - DIVTAB_ADDR);
     if (addr >= RCNT_ADDR && addr - RCNT_ADDR <= 4 * sizeof(Rcnt) - size)
@@ -591,6 +711,8 @@ static u8 *mapped(u32 addr, unsigned size, u32 stack[64])
         return code_buf + (addr - CODE_ADDR);
     if (addr >= REGS_ADDR && addr - REGS_ADDR <= sizeof(psxRegs) - size)
         return (u8 *)&psxRegs + addr - REGS_ADDR;
+    if (addr >= LOW_ADDR && addr - LOW_ADDR <= sizeof(low_area) - size)
+        return low_area + addr - LOW_ADDR;
     assert(addr >= STACK_ADDR && addr - STACK_ADDR <= 256 - size);
     return (u8 *)stack + addr - STACK_ADDR;
 }
@@ -636,10 +758,10 @@ static const u8 helper_call[HELPERS] = {
     RV32_CALL_MFC2, RV32_CALL_MFC2, RV32_CALL_MTC2, RV32_CALL_MTC2,
     RV32_CALL_LWC2, RV32_CALL_SWC2, RV32_CALL_PARTIAL, RV32_CALL_PARTIAL, RV32_CALL_FF,
 };
-/* Fixed guest registers (v0 v1 a0 s0 a1 ra t0) and their host registers */
-static const u8 home_guest[] = { 2, 3, 4, 16, 5, 31, 8 };
-static const u8 home_host[] = { 9, 22, 23, 24, 25, 26, 27 };
-#define HOME_REGS 0x0fc00200u
+/* Fixed guest registers (v0 v1 a0 a1 t0) and their host registers */
+static const u8 home_guest[] = { 2, 3, 4, 5, 8 };
+static const u8 home_host[] = { 9, 22, 23, 25, 27 };
+#define HOME_REGS 0x0ac00200u
 static psxRegisters contract_regs;
 static unsigned contract_calls[RV32_CALL_COUNT];
 /* Stall checks generated code makes in place (rv32rec_phase_hook): their
@@ -665,11 +787,31 @@ static u32 insn_reads(u32 w)
     return 0;
 }
 
+/* PIE (TRM v0.7 4.7) as the GTE routines use it: ZERO.XACC,
+   VMULAS.S16.XACC, SRS.S.XACC (sat 1, rm 0 = FLOOR), ZERO.Q, MOVI.16.Q
+   and VLD.L.64.IP. Registers are x8-x15, x24-x31. */
+static u8 pie_q[8][16];
+static s64 pie_xacc;
+/* Nonzero: each entry finds q4-q7 changed, as C between runs may leave
+   them (small values in lanes 0-2) */
+static int pie_scramble;
+
+static u32 pie_reg(u32 w, int at)
+{
+    return (w >> (at + 3) & 1) << 4 | 8 | (w >> at & 7);
+}
+
 static u32 insn_writes(u32 w)
 {
     switch (w & 127) {
     case 0x13: case 0x33: case 0x37: case 0x17: case 0x03: case 0x6f: case 0x67:
         return 1u << (w >> 7 & 31) & ~1u;
+    case 0x1b:
+        /* SRS.S.XACC writes rd */
+        return (w & ~0x78780u) == 0x9890201bu ? 1u << pie_reg(w, 7) : 0;
+    case 0x1f:
+        /* VLD.L.64.IP updates rs1 */
+        return 1u << pie_reg(w, 15);
     }
     return 0;
 }
@@ -828,7 +970,7 @@ static u32 test_gte_handler_nf(u32 code)
    writes FLAG nothing may read FLAG, call a helper or leave generated
    code (nf_pending). */
 static int nf_on = 1, nf_pending;
-static unsigned gte_nf_calls;
+static unsigned gte_nf_calls, mvmva_handler_calls;
 
 static void nf_observed(const char *what)
 {
@@ -870,20 +1012,38 @@ static int in_slow_build(u32 pc)
             break;
         }
     return rec.env.slow_build && pc - rec.env.slow_build
-        < rec.env.shared + rec.env.shared_size - rec.env.slow_build;
+        < rec.env.shared + (rec.copy_size ? rec.copy_size : rec.env.shared_size)
+        - rec.env.slow_build;
 }
 
-/* Whether pc saves registers that may be dead: slow_build, or the NCLIP
-   routine (its handler path saves the pool), which comes right before it */
+/* Whether pc saves registers that may be dead: slow_build, the NCLIP
+   routine (its handler path saves the pool), which comes right before it,
+   or the DPCS routine (the same), last in the shared code */
+/* FLAG as generated code addresses it, from sp */
+#define FLAG_SP ((u32)offsetof(psxRegisters, CP2C.r[31]) + RV32REC_SLOTS)
+
 static int saves_regs(u32 pc)
 {
     if (in_slow_build(pc))
+        return 1;
+    /* The island exit keeps the pool for a resume. */
+    if (pc - (rec.code_addr + rv32rec_resume_save)
+        < rv32rec_resume_body - rv32rec_resume_save)
         return 1;
     for (u32 r = 0; rec.copy_size && r < rec.regions; r++)
         if (pc - code_addr(region_start(r)) < rec.copy_size) {
             pc = rec.env.shared + (pc - code_addr(region_start(r)));
             break;
         }
+    /* The C call routines pass the function and return registers on. */
+    if (pc - rec.env.c_call < rec.env.spad_load[0] - rec.env.c_call)
+        return 1;
+    if (rec.env.rtps && rec.env.rtps < rec.env.nclip
+        && pc - rec.env.rtps < rec.env.nclip - rec.env.rtps)
+        return 1;
+    if (rec.env.dpcs[0] && pc - rec.env.dpcs[0]
+        < rec.env.shared + rec.env.shared_size - rec.env.dpcs[0])
+        return 1;
     return rec.env.nclip && rec.env.nclip < rec.env.slow_build
         && pc - rec.env.nclip < rec.env.slow_build - rec.env.nclip;
 }
@@ -913,8 +1073,17 @@ static int routine_at(u32 pc)
         return RV32_CALL_STALL_ADD;
     if (rec.env.nclip && pc == rec.env.nclip)
         return RV32_CALL_NCLIP;
+    for (unsigned k = 0; k < 16; k++)
+        if (rec.env.mvmva[k] && pc == rec.env.mvmva[k])
+            return RV32_CALL_MVMVA;
+    for (unsigned k = 0; k < 2; k++)
+        if (rec.env.rtpt[k] && pc == rec.env.rtpt[k])
+            return RV32_CALL_RTPT;
     if (rec.env.rtps && pc == rec.env.rtps)
         return RV32_CALL_RTPS;
+    for (unsigned k = 0; k < 2; k++)
+        if (rec.env.dpcs[k] && pc == rec.env.dpcs[k])
+            return RV32_CALL_DPCS;
     if (rec.env.resident && pc == rec.env.resident)
         return RV32_CALL_RESIDENT;
     return -1;
@@ -930,6 +1099,9 @@ static u64 rvc_steps;
 
 /* Called at each entry to generated code, or NULL */
 static void (*enter_hook)(void);
+/* mv a1/t0, rs run in block code: an address copied before use; li a2
+   (x28) there: a helper argument set before the slow path */
+static unsigned addr_copies, a2_sets;
 /* The body of that entry */
 static u8 *sim_body;
 /* Called before each slow path build, or NULL */
@@ -943,6 +1115,13 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
     /* The entry's frame, and slow_build's below it */
     u32 x[32] = {0}, stack[64] = {0}, pc = CODE_ADDR + sim_entry;
     unsigned steps = 0;
+
+    /* Small rows, so that a stale use stays on the routine's own path */
+    for (unsigned b = 0; pie_scramble && b < 32; b++) {
+        s16 v = b % 8 < 3 ? (s16)((pie_scramble += 0x9d) & 0x1ff) : 0;
+
+        memcpy(pie_q[4 + b / 8] + 2 * (b % 8), &v, 2);
+    }
     /* Dead registers; the generated routine running, its return address
        and the registers at its call */
     u32 dead = 0, called = 0, rt_ra = 0, rt_x[32], rt_dead = 0;
@@ -984,7 +1163,7 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
             }
         if (pc == HELPER_ADDR + 16 * HELPER_FF) {
             /* The loop fast-forward */
-            assert(x[10] == REGS_ADDR && !(x[2] & 15));
+            assert(x[10] == REGS_ADDR && c_sp_ok(x[2]));
             next = x[1];
             contract_enter(RV32_CALL_FF, x);
             value = ff_run(&psxRegs, x[11], x[12], x[13]);
@@ -1006,7 +1185,7 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
         }
         if (pc == HELPER_ADDR + 16 * HELPER_BUILD) {
             /* slow_build calls the builder; it restores the registers. */
-            assert(!(x[2] & 15));
+            assert(c_sp_ok(x[2]));
             next = x[1];
             if (rec_depth > build_depth_max)
                 build_depth_max = rec_depth;
@@ -1026,6 +1205,7 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
                 retry_stub = last_stub;
                 rv32rec_slow_site(code_buf + (last_stub - CODE_ADDR), &retry_pc,
                     &pending, &retry_dload, &dword);
+                rv32rec_desc_read(code_buf + (last_stub - CODE_ADDR), &retry_desc);
             }
             for (unsigned r = 1; r < 32; r++)
                 if (RV32_CLOBBER_C >> r & 1 && r != 10)
@@ -1037,9 +1217,12 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
         if (pc - GTE_H_ADDR < 4 * gte_nh) {
             /* A GTE handler that generated code calls */
             gte_handler *h = gte_h_at(pc);
-            int nf = h != gte_expect(x[11]);
+            /* The MVMVA routine's slow tail runs gte.c's MVMVA for any
+               fields */
+            int generic = rt == RV32_CALL_MVMVA && h == gte_select(0x4a000012 | 3u << 17);
+            int nf = !generic && h != gte_expect(x[11]);
 
-            assert(x[10] == REGS_ADDR + offsetof(psxRegisters, CP2) && !(x[2] & 15));
+            assert(x[10] == REGS_ADDR + offsetof(psxRegisters, CP2) && c_sp_ok(x[2]));
             assert(!nf || h == gte_select_nf(x[11]));
             next = x[1];
             contract_enter(RV32_CALL_GTE_H, x);
@@ -1058,9 +1241,12 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
             } else
                 h(&psxRegs.CP2, x[11]);
             contract_leave(RV32_CALL_GTE_H);
-            gte_calls += rt != RV32_CALL_RTPS;
+            gte_calls += rt != RV32_CALL_RTPS && rt != RV32_CALL_MVMVA && rt != RV32_CALL_RTPT
+                && rt != RV32_CALL_DPCS;
             rtps_run_handler |= rt == RV32_CALL_RTPS;
             gte_direct_calls++;
+            mvmva_handler_calls += rt == RV32_CALL_MVMVA;
+            dpcs_handler_calls += rt == RV32_CALL_DPCS;
             for (unsigned r = 1; r < 32; r++)
                 if (RV32_CLOBBER_C >> r & 1)
                     x[r] = 0xdeadbeef;
@@ -1082,7 +1268,7 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
                 cop2_mem_calls++;
             else
                 partial_calls++;
-            assert(x[10] == REGS_ADDR && !(x[2] & 15));
+            assert(x[10] == REGS_ADDR && c_sp_ok(x[2]));
             next = x[1];
             contract_enter(helper_call[k], x);
             value = k < 5 ? load_fns[k](&psxRegs, x[11], x[12])
@@ -1125,8 +1311,9 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
             if (rt == RV32_CALL_STALL)
                 stall_left = (s32)(stall_busy_in - psxRegs.gteBusyCycle);
             /* The NCLIP routine restores the pool registers it saved
-               around the handler, dead or not. */
-            if (rt == RV32_CALL_NCLIP)
+               around the handler, dead or not; so do the GTE routines. */
+            if (rt == RV32_CALL_NCLIP || rt == RV32_CALL_RTPS || rt == RV32_CALL_MVMVA || rt == RV32_CALL_RTPT
+                || rt == RV32_CALL_DPCS)
                 dead = rt_dead;
             if (rt == RV32_CALL_RTPS && !rtps_run_handler) {
                 rtps_fast_ins += rtps_ins - rtps_run_ins;
@@ -1156,7 +1343,8 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
                     stall_busy_in = psxRegs.gteBusyCycle;
                 /* The RTPS routine runs the command (its handler path
                    too, counted once). */
-                if (r == RV32_CALL_RTPS) {
+                if (r == RV32_CALL_RTPS || r == RV32_CALL_MVMVA || r == RV32_CALL_RTPT
+                    || r == RV32_CALL_DPCS) {
                     gte_calls++;
                     nf_pending = 0;
                     rtps_run_ins = rtps_ins;
@@ -1167,8 +1355,12 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
             }
         }
         assert(!(pc & 1) && pc >= CODE_ADDR);
-        assert(pc - CODE_ADDR + 4 <= sizeof(code_buf));
-        w = rd32(code_buf + (pc - CODE_ADDR));
+        assert(pc - CODE_ADDR + 2 <= sizeof(code_buf));
+        w = code_buf[pc - CODE_ADDR] | (u32)code_buf[pc - CODE_ADDR + 1] << 8;
+        if ((w & 3) == 3) {
+            assert(pc - CODE_ADDR + 4 <= sizeof(code_buf));
+            w = rd32(code_buf + (pc - CODE_ADDR));
+        }
         if (stale_view && stale_code && pc - stale_stub < 8
             && (u8 *)code_buf + (pc - CODE_ADDR) >= stale_code
             && (u8 *)code_buf + (pc - CODE_ADDR) < stale_code + stale_size
@@ -1184,19 +1376,36 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
             len = 2;
             rvc_steps++;
         }
+        /* Branches that compare with P1 (x7) see the scratchpad tag. */
+        if ((w & 0x7f) == 0x63 && (w >> 20 & 31) == RV32_P1)
+            assert(x[RV32_P1] == RV32_SPAD_TAG);
+        /* The C call stubs set P1 (x7, the scratchpad tag) again after the
+           call. */
+        if (w == (RV32_SPAD_TAG | RV32_P1 << 7 | 0x37))
+            dead &= ~(1u << RV32_P1);
         /* slow_build and the NCLIP routine save and restore registers that
            may be dead. */
         if (!saves_regs(pc)) {
+            u32 mv_rs = (w & 0xfff0707f) == 0x00000013 ? w >> 15 & 31
+                : (w & 0xfe0ff07f) == 0x00000033 ? w >> 20 & 31 : 0;
+
+            /* A move of a dead register (addi rd, rs, 0 or add rd, x0, rs)
+               keeps it dead in rd: saving it is no read. */
+            if (mv_rs && (dead >> mv_rs & 1) && (w >> 7 & 31)) {
+                dead |= 1u << (w >> 7 & 31);
+                goto moved;
+            }
             if (insn_reads(w) & dead & ~1u) {
                 fprintf(stderr, "dead register read at %08x: %08x (dead %08x)\n", pc, w, dead);
                 abort();
             }
             dead &= ~insn_writes(w);
         }
+moved:
         /* NCLIP in generated code: its one store of FLAG = 0 counts as a
            command run */
-        if (len == 4 && w == ((u32)offsetof(psxRegisters, CP2C.r[31]) >> 5 << 25
-                | 8u << 15 | 2u << 12 | ((u32)offsetof(psxRegisters, CP2C.r[31]) & 31) << 7 | 0x23)) {
+        if (rt == RV32_CALL_NCLIP && len == 4
+            && w == ((FLAG_SP >> 5) << 25 | 2u << 15 | 2u << 12 | (FLAG_SP & 31) << 7 | 0x23)) {
             gte_calls++;
             nf_pending = 0;
         }
@@ -1209,6 +1418,12 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
         rs2 = w >> 20 & 31;
         imm = sext(w >> 20, 12);
         next = pc + len;
+        if (((op == 0x13 && !f3 && !imm && rs1)
+             || (op == 0x33 && !f3 && !(w >> 25) && !rs1 && rs2))
+            && (rd == 11 || rd == 14) && region_of(pc, 0) >= 0)
+            addr_copies++;
+        if (op == 0x13 && !f3 && !rs1 && rd == 28 && region_of(pc, 0) >= 0)
+            a2_sets++;
         switch (op) {
         case 0x13:
             switch (f3) {
@@ -1326,6 +1541,42 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
             x[rd] = value;
             break;
         }
+        case 0x1b: case 0x1f: {
+            u32 ra = pie_reg(w, 15), rd_ = pie_reg(w, 7);
+
+            if (w == 0x1b)
+                pie_xacc = 0;
+            else if ((w & 0x03ffffff) == 0x02a3a01b) {
+                const s16 *qa = (const s16 *)pie_q[w >> 29], *qb = (const s16 *)pie_q[w >> 26 & 7];
+                s64 t = pie_xacc;
+
+                for (int k = 0; k < 8; k++)
+                    t += (s32)qa[k] * qb[k];
+                pie_xacc = t > 549755813887LL ? 549755813887LL : t < -549755813888LL ? -549755813888LL : t;
+            } else if ((w & ~0x78780u) == 0x9890201b) {
+                s64 t = pie_xacc >> (x[ra] & 63);
+
+                pie_xacc = t;
+                x[rd_] = (u32)(t > 0x7fffffff ? 0x7fffffff : t < -0x80000000LL ? 0x80000000u : (u32)t);
+            } else if ((w & ~0x380u) == 0x101b)
+                memset(pie_q[w >> 7 & 7], 0, 16);
+            else if ((w & ~(7u << 26 | 0x78000 | 0x780)) == 0x00d0201b)
+                memcpy(pie_q[w >> 26 & 7] + 2 * (w >> 7 & 15), &x[ra], 2);
+            else if ((w & ~(15u << 26 | 1u << 23 | 0x78000 | 7 << 10 | 7 << 7)) == 0x0360001f) {
+                s32 i = (s8)((w >> 26 & 15) << 4 | (w >> 23 & 1) << 3 | (w >> 7 & 7));
+
+                addr = x[ra];
+                /* 8-byte aligned (no misaligned PIE access in the routines) */
+                assert(!(addr & 7));
+                memcpy(pie_q[w >> 10 & 7], mapped(addr, 4, stack), 4);
+                memcpy(pie_q[w >> 10 & 7] + 4, mapped(addr + 4, 4, stack), 4);
+                x[ra] = addr + 8 * i;
+            } else {
+                fprintf(stderr, "unsupported PIE instruction: %08x\n", w);
+                abort();
+            }
+            break;
+        }
         case 0x23: {
             unsigned size = 1u << f3;
 
@@ -1368,6 +1619,8 @@ static u64 sim_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
             abort();
         }
         x[0] = 0;
+        if (insn_writes(w) >> 2 & 1)
+            assert(sp_ok(x[2]));
         if (rt == RV32_CALL_RTPS) {
             static u32 slow_rd;
 
@@ -1442,7 +1695,6 @@ static void jit_setup(void)
     }
     rec.env.gte_handler = test_gte_handler;
     rec.env.gte_cycles = gte_cycletab;
-    rec.env.gte_known = GTE_KNOWN_ADDR;
     rec.env.gte_nclip = nclip_on;
     rec.env.gte_rtps = rtps_on;
     rec.env.gte_divtab = DIVTAB_ADDR;
@@ -1458,8 +1710,11 @@ static void jit_setup(void)
     rec.env.slow_build_fn = HELPER_ADDR + 16 * HELPER_BUILD;
     /* The shared stall routines store the budget there. */
     rec.env.budget = BUDGET_ADDR;
+    rec.env.slots = REGS_ADDR - RV32REC_SLOTS;
+    rv32rec_low = low_area;
     rec.env.cb = cb_entry_on ? cb_addr : 0;
     rec.env.gpr = spad_first_on ? (uintptr_t)psxRegs.GPR.r : 0;
+    rec.env.ram = RAM_ADDR;
     assert(code_setup(code_buf, CODE_ADDR, sizeof(code_buf)));
     rec.env.blocks = BLOCKS_ADDR;
     rec.env.page_code = PAGES_ADDR;
@@ -1483,6 +1738,7 @@ static void jit_setup(void)
         assert(rec.env.resident);
     }
     assert(shared_setup());
+    check_sp_writes();
     /* One region unless a test asks for more: tests that move code_ptr
        expect the whole buffer. */
     rec.region_size = test_region_kb ? test_region_kb << 10 : sizeof(code_buf);
@@ -1626,6 +1882,11 @@ static void run_check(u32 pc, unsigned exceptions, void (*before)(void))
     assert(event_hits == events && event_cycle == ev_cycle && event_pc == ev_pc);
     assert(!memcmp(&psxRegs.GPR, &expected.GPR, sizeof(expected.GPR)));
     assert(!memcmp(&psxRegs.CP0, &expected.CP0, sizeof(expected.CP0)));
+    if (memcmp(&psxRegs.CP2, &expected.CP2, sizeof(expected.CP2)))
+        for (unsigned j = 0; j < 64; j++)
+            if (((u32 *)&psxRegs.CP2)[j] != ((u32 *)&expected.CP2)[j])
+                fprintf(stderr, "CP2[%u] got %08x expected %08x\n", j,
+                    ((u32 *)&psxRegs.CP2)[j], ((u32 *)&expected.CP2)[j]);
     assert(!memcmp(&psxRegs.CP2, &expected.CP2, sizeof(expected.CP2)));
     assert(busy_same(psxRegs.gteBusyCycle, expected.gteBusyCycle, expected.cycle));
     assert(psxRegs.muldivBusyCycle == expected.muldivBusyCycle);
@@ -1974,7 +2235,7 @@ static void check_gte_forget(void)
         env_check(&psxRegs);
         memset(&psxRegs.CP2, 0, sizeof(psxRegs.CP2));
         rv32rec_gte_handler(0x4a080001)(&psxRegs.CP2, 0x4a080001);
-        assert(rv32rec_gte_known == 9);
+        assert(rv32rec_gte_known == (RV32REC_GTE_MATRIX(0) | RV32REC_GTE_VECTOR(0)));
         psxRegs.GPR.r[8] = 0x7fffffff;
         if (path == 0)
             rec_execute_block(&psxRegs, EXEC_CALLER_OTHER);
@@ -2028,7 +2289,7 @@ static void check_gte_forget(void)
 /* Every data and control register through MTC2/CTC2 and back; t1 is
    stored at a0 + 4 * n after a nop in the load delay. Then RTPS, CTC2 and
    RTPS: the second RTPS checks the ranges again only after CTC2 to a
-   matrix or vector register (0-23); and check_gte_forget(). */
+   matrix, vector or offset register (0-25); and check_gte_forget(). */
 static void check_cop2_regs(void)
 {
     for (int stalls = 0; stalls < 2; stalls++) {
@@ -2052,7 +2313,7 @@ static void check_cop2_regs(void)
            of its 128-word block, whose delay slot is in the next block.
            Only MTC2 to IRGB, CTC2 to FLAG and MFC2 from SXYP, IRGB and
            ORGB call their helper. */
-        assert(run_cop2() == 5 && EXEC_CALLS(1));
+        assert(run_cop2() == 5 && EXEC_CALLS(0));
     }
     disable_stalls = 0;
     for (unsigned rd = 0; rd < 31; rd++) {
@@ -2071,8 +2332,10 @@ static void check_cop2_regs(void)
         run_check(0x80010000, 0, mark_gte_checks);
         prepare = NULL;
         initial_sr = 0;
-        /* The second RTPS checks again only after CTC2 to 0-23. */
-        assert(exec_calls == 0 && rv32rec_gte_checks - gte_checks_at == (rd < 24 ? 2u : 1u));
+        /* The second RTPS checks again only after CTC2 to the group of
+           the rotation matrix and TR (rv32rec_gte_group()). */
+        assert(exec_calls == 0 && rv32rec_gte_checks - gte_checks_at
+               == (rtps_on ? 0u : (rv32rec_gte_group(rd) & 0xff ? 2u : 1u)));
     }
     check_gte_forget();
 }
@@ -2515,7 +2778,7 @@ static void check_partial_bases(void)
     emit_word(LWR(3, 0, 4));
     emit_word(ADDIU(5, 5, 1));
     run_prog();
-    assert(exec_calls == 1);
+    assert(exec_calls == 0);
 }
 
 /* check_partial_bases() with constant bases, then with each base set in
@@ -2690,6 +2953,153 @@ static void check_ended(const u32 *src, unsigned n, unsigned count, u32 pc, int 
 /* Loads from the first 2 MiB of KSEG0 skip the read LUT; KUSEG, KSEG1
    and the RAM mirrors use it. Constant addresses in RAM skip it in every
    segment; in a new block the bases are unknown. */
+/* Loads, LWC2 and SWC2 at offset 0 from a register read the register
+   itself. */
+static void check_addr_copy(void)
+{
+#define AC_I(op, rt, off, base)	((op) << 26 | (base) << 21 | (rt) << 16 | ((off) & 0xffff))
+#define AC_SH(f, rd, rt, sa)	((rt) << 16 | (rd) << 11 | (sa) << 6 | (f))
+    const u32 mem[] = {
+        0x3c048001,		/* lui a0, 0x8001 */
+        AC_I(0x23, 8, 0x200, 4),	/* lw t0, 0x200(a0): 0x80020010 */
+        0,
+        AC_I(0x23, 2, 0, 8),	/* lw v0, 0(t0) */
+        AC_SH(2, 10, 8, 2),	/* srl t2, t0, 2 */
+        AC_SH(0, 10, 10, 2),	/* sll t2, t2, 2 */
+        AC_I(0x20, 3, 0, 8),	/* lb v1, 0(t0) */
+        AC_I(0x25, 12, 0, 8),	/* lhu t4, 0(t0) */
+        0x1000ffff, 0,
+    };
+    const u32 cop2[] = {
+        0x3c048001,
+        AC_I(0x23, 8, 0x200, 4),
+        0,
+        AC_I(0x32, 1, 0, 8),	/* lwc2 $1, 0(t0) */
+        AC_SH(2, 10, 8, 2),
+        AC_SH(0, 10, 10, 2),
+        AC_I(0x3a, 1, 0, 10),	/* swc2 $1, 0(t2) */
+        0x1000ffff, 0,
+    };
+    const u32 ptr = 0x80020010;
+
+    stop_cycle = 200;
+    load_words(0x80010200, &ptr, 1);
+    addr_copies = 0;
+    check_program(mem, sizeof(mem) / 4, 0x80010000, 0);
+    assert(addr_copies == 0);
+    initial_sr = 0x40000000;
+    addr_copies = a2_sets = 0;
+    load_words(0x80010000, cop2, sizeof(cop2) / 4);
+    run_check(0x80010000, 0, prepare_cop2);
+    initial_sr = 0;
+    /* The CP2 register number is set only on the slow path. */
+    assert(addr_copies == 0 && a2_sets == 0);
+#undef AC_I
+#undef AC_SH
+}
+
+/* Distinct CP2 data registers, so a wrong rt shows */
+static void as_prepare(void)
+{
+    for (unsigned k = 0; k < 32; k++)
+        psxRegs.CP2D.r[k] = 0x01010101u * (k + 1);
+}
+
+/* Loads, LWC2 and SWC2 at offset 0 that leave the inline path: I/O, the
+   scratchpad and KUSEG RAM (the tail's paths), SWC2 to a code page (an
+   exit request), a base that is the destination, more live registers than
+   the pool holds, and a delay slot. Each matches the interpreter, with
+   slow paths built on use and in full, compressed or not. */
+static void check_addr_slow(void)
+{
+#define AS_I(op, rt, off, base)	((op) << 26 | (base) << 21 | (rt) << 16 | ((off) & 0xffff))
+    static const u32 ptrs[] = {
+        0x1f801070, 0x1f800010, 0x00020010, 0x80020010, 0x80020014,
+        0x80020018, 0x8002001c, 0x80020020, 0x80020024, 0x80020028,
+        0x1f801070, 0x80010180, 0x00020010, 0x1f800010,
+    };
+    /* t0 t1 t2 t3 t4 t5 t6 t7 s0 s1 s2 s3 s4 s5 from ptrs */
+    static const u8 regs[] = { 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
+    u32 src[64];
+    unsigned n = 0;
+    int lazy = lazy_on, rvc = rvc_on;
+
+    load_words(0x80010200, ptrs, sizeof(ptrs) / 4);
+    /* Distinct data, so a wrong address shows */
+    for (u32 a = 0x20000; a < 0x20040; a += 4)
+        *(u32 *)(ram + a) = a * 0x9e3779b1u;
+    src[n++] = 0x3c048001;	/* lui a0, 0x8001 */
+    for (unsigned i = 0; i < sizeof(regs); i++)
+        src[n++] = AS_I(0x23, regs[i], 0x200 + 4 * i, 4);
+    src[n++] = 0;
+    src[n++] = AS_I(0x23, 2, 0, 8);	/* lw v0, 0(t0): I/O */
+    src[n++] = AS_I(0x25, 3, 0, 9);	/* lhu v1, 0(t1): scratchpad */
+    src[n++] = AS_I(0x23, 24, 0, 10);	/* lw t8, 0(t2): KUSEG RAM */
+    for (unsigned i = 3; i < 10; i++)
+        src[n++] = AS_I(0x23, 25, 0, regs[i]);	/* lw t9, 0(r) */
+    /* a1 holds another address before the LUT path's move */
+    src[n++] = AS_I(0x23, 25, 4, 10);	/* lw t9, 4(t2) */
+    src[n++] = AS_I(0x24, 25, 0, 10);	/* lbu t9, 0(t2): KUSEG RAM, LUT */
+    src[n++] = AS_I(0x20, 25, 0, 8);	/* lb t9, 0(t0): I/O */
+    src[n++] = AS_I(0x32, 1, 0, 9);	/* lwc2 $1, 0(t1) */
+    src[n++] = AS_I(0x32, 2, 0, 18);	/* lwc2 $2, 0(s2): I/O */
+    src[n++] = AS_I(0x3a, 1, 0, 11);	/* swc2 $1, 0(t3) */
+    src[n++] = AS_I(0x3a, 2, 0, 18);	/* swc2 $2, 0(s2): I/O */
+    src[n++] = AS_I(0x3a, 1, 0, 19);	/* swc2 $1, 0(s3): code page */
+    src[n++] = AS_I(0x23, 10, 0, 10);	/* lw t2, 0(t2): base = destination */
+    src[n++] = AS_I(0x23, 8, 0, 8);	/* lw t0, 0(t0) */
+    src[n++] = 0x10000001;		/* b +1 */
+    src[n++] = AS_I(0x23, 2, 0, 9);	/* lw v0, 0(t1) in the slot */
+    src[n++] = 0x1000ffff;
+    src[n++] = 0;
+    assert(n <= sizeof(src) / 4 && 0x80010000 + 4 * n <= 0x80010180);
+    stop_cycle = 400;
+    initial_sr = 0x40000000;
+    prepare = as_prepare;
+    for (int k = 0; k < 4; k++) {
+        lazy_on = k & 1;
+        rvc_on = k >> 1;
+        load_words(0x80010000, src, n);
+        run_check(0x80010000, 0, prepare_cop2);
+    }
+    prepare = NULL;
+    lazy_on = lazy;
+    rvc_on = rvc;
+    initial_sr = 0;
+#undef AS_I
+}
+
+/* T1 guards at offset 0 of KUSEG RAM and scratchpad bases: their tails
+   map them without a guard failure. */
+static void check_addr_guard(void)
+{
+#define AG_I(op, rt, off, base)	((op) << 26 | (base) << 21 | (rt) << 16 | ((off) & 0xffff))
+    static const u32 ptrs[] = { 0x00020010, 0x1f800010 };
+    u32 src[16];
+    unsigned n = 0, guards = rv32rec_t1_guards, on = rv32rec_t1_on;
+
+    load_words(0x80010200, ptrs, 2);
+    src[n++] = 0x3c048001;	/* lui a0, 0x8001 */
+    src[n++] = AG_I(0x23, 20, 0x200, 4);	/* lw s4, 0x200(a0) */
+    src[n++] = AG_I(0x23, 21, 0x204, 4);	/* lw s5, 0x204(a0) */
+    src[n++] = 0;
+    for (unsigned k = 0; k < 3; k++) {
+        src[n++] = AG_I(0x23, 8 + k, 4 * k, 20);	/* lw t0+k, 4k(s4) */
+        src[n++] = AG_I(0x23, 11 + k, 4 * k, 21);	/* lw t3+k, 4k(s5) */
+    }
+    src[n++] = 0x1000ffff;
+    src[n++] = 0;
+    stop_cycle = 200;
+    rv32rec_t1_on = 1;
+    load_words(0x80010000, src, n);
+    run_check(0x80010000, 0, NULL);
+    rv32rec_t1_on = on;
+    assert(rv32rec_t1_guards > guards);
+    if (!rv32rec_t1_force)
+        assert(!t1_run_fails);
+#undef AG_I
+}
+
 static void check_ram_direct(void)
 {
     const u32 kseg0[] = {
@@ -3059,7 +3469,7 @@ static void check_regcache_loads(void)
     }
     /* t3 and t4 once per iteration: 10 iterations, and the fixed
        registers at entry and after the fast-forward call of b . */
-    assert(ff_calls[2] == 1 && before == 20 + 7 + 7);
+    assert(ff_calls[2] == 1 && before == 20 + 5 + 5);
     jit_free();
     psxInt.Shutdown();
 }
@@ -3980,6 +4390,32 @@ static void check_lookahead(void)
     assert(psxRegs.GPR.r[5] == 0);
 }
 
+static void compile_outside_lookahead(void)
+{
+    u32 *target = (u32 *)ram + 0x10600 / 4;
+    u32 word;
+
+    *target = 0;
+    assert(ram_word(0x80010000, &word) && compile(0x80010000, word));
+    assert(rec.blocks[0x10000 / 4]);
+    assert(rec.code_bits[(0x10600 / 4) / 32] & (1u << ((0x10600 / 4) % 32)));
+    *target = 0x00602821;
+    psxRec.Clear(0x80010600, 1);
+    assert(!rec.blocks[0x10000 / 4]);
+}
+
+static void check_outside_lookahead(void)
+{
+    const u32 src[] = {0x1000017f, 0x8c830000};
+    const u32 target[] = {0x00602821, 0x1000ffff, 0};
+
+    load_words(0x80010000, src, 2);
+    load_words(0x80010600, target, 3);
+    stop_cycle = 100;
+    run_check(0x80010000, 0, compile_outside_lookahead);
+    assert(psxRegs.GPR.r[5] == 0);
+}
+
 /* A code-space cut after a load still depends on its next instruction.
    Without room for that instruction, the load stays pending at the cut:
    the exit is unlinked. */
@@ -4083,7 +4519,7 @@ static struct link *find_link(u32 target, int check)
 {
     for (u32 i = 0; i < rec.link_used; i++)
         if (rec.links[i].target == target && rec.links[i].check == check
-            && rec.blocks[rec.links[i].from_word] == rec.links[i].from)
+            && link_live(&rec.links[i]))
             return &rec.links[i];
     return NULL;
 }
@@ -4093,6 +4529,8 @@ static u32 slot_dest(const struct link *l)
 {
     u32 w = rd32(l->slot), addr = code_addr(l->slot);
 
+    if ((w & 3) != 3)
+        w = rv32rec_rvc_expand(w & 0xffff);
     if ((w & 0x7f) == 0x6f)
         return addr + sext((w >> 31 << 20) | (w >> 12 & 0xff) << 12
             | (w >> 20 & 1) << 11 | (w >> 21 & 0x3ff) << 1, 21);
@@ -4126,7 +4564,7 @@ static void compile_far(void)
     u32 word;
 
     assert(ram_word(0x80010000, &word) && compile(0x80010000, word));
-    rec.code_ptr += 3 << 19;
+    cursor_skip(3 << 19, 0);
     assert(ram_word(0x80011000, &word) && compile(0x80011000, word));
 }
 
@@ -4193,11 +4631,687 @@ static void compile_at(u32 pc)
     assert(ram_word(pc, &word) && compile(pc, word));
 }
 
+static void regions_check(void);
+
+/* A block of 118 stores (a few KiB of code) at pc, then a loop */
+static void load_stores(u32 pc)
+{
+    static u32 src[128];
+    unsigned n = 0;
+
+    for (unsigned k = 0; k < 118; k++)
+        src[n++] = SW(9 + k % 4, 0x100 + 4 * k, 4);
+    src[n++] = BEQ(0, 0, -1);
+    src[n++] = 0;
+    load_words(pc, src, n);
+}
+
+/* A translation that fills the cursor exactly takes the cursor's span
+   (take()); the next one goes to a new cursor, not over that block. */
+static void check_cursor_exact(void)
+{
+    const u32 a = 0x80010000, b = 0x80011000;
+    u32 cursor, owner;
+    u8 *bb;
+
+    load_stores(a);
+    load_stores(b);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    rec.region_size = 256 << 10;
+    flush_all();
+    assert(rec.regions > 1);
+    cursor = rec.cursor;
+    owner = take(cursor, rec.spans[cursor].size);
+    span_own(owner, SP_STEP, 0);
+    assert(owner == cursor && rec.spans[owner].kind == SP_STEP);
+    assert(!rec.cursor || rec.spans[rec.cursor].kind == SP_FREE);
+    compile_at(b);
+    bb = find_block(b);
+    assert(span_at(bb - rec.code) != owner && rec.spans[owner].kind == SP_STEP);
+    assert(rec.spans[rec.cursor].kind == SP_FREE);
+    regions_check();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* A span record freed and taken again starts without the old pc: a
+   built path must not read as saved words (SAVED_PC). */
+static void check_span_reuse(void)
+{
+    const u32 a = 0x80010000, src[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+    u32 c, d;
+    u8 *body;
+
+    load_words(a, src, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(a);
+    body = find_block(a);
+    c = carve(rec.cursor, 64, 1);
+    rec.spans[c].kind = SP_CHILD;
+    rec.spans[c].pc = SAVED_PC;
+    cursor_sync();
+    span_free(c);
+    d = carve(rec.cursor, 64, 1);
+    assert(d == c && !rec.spans[d].pc);
+    /* As a built path of the block, ahead of its saved words */
+    rec.spans[d].kind = SP_CHILD;
+    rec.spans[d].child = rec.spans[span_at(body - rec.code)].child;
+    rec.spans[span_at(body - rec.code)].child = d;
+    cursor_sync();
+    assert((u8 *)span_saved(&rec.spans[span_at(body - rec.code)]) != rec.code + rec.spans[d].start);
+    regions_check();
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* The next page's words a block was given past its covered ones (spill
+   reads) are compared too: one changed there gives a new block. */
+static void check_dormant_spill(void)
+{
+    const u32 a = 0x80010ff4, src[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0, ADDIU(3, 3, 1), 0};
+    u32 word, compiles;
+    u8 *body;
+    struct saved *v;
+
+    load_words(a, src, 5);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(a);
+    body = find_block(a);
+    v = span_saved(&rec.spans[span_at(body - rec.code)]);
+    assert(v && ram_word(a, &word) && word + v->count > 0x11000 / 4 && word + v->covered <= 0x11000 / 4);
+    rec_clear(a, 1);
+    compiles = rec.compiles;
+    ((u32 *)ram)[0x11000 / 4] = ADDIU(3, 3, 2);
+    compile_at(a);
+    assert(rec.compiles == compiles + 1 && rec.revive_misses == 1 && !rec.revivals);
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* A block retired and built again at the same pc, likely in the same
+   span record and at the same address: the old records are gone and
+   the links into it go to the new block. */
+static void check_dormant_aba(void)
+{
+    const u32 a = 0x80010000, b = 0x80020000;
+    const u32 src_a[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+    const u32 src_b[] = {ADDIU(3, 3, 1), 0x08000000 | (a >> 2 & 0x3ffffff), 0};
+    u32 id;
+    u8 *body;
+
+    load_words(a, src_a, 3);
+    load_words(b, src_b, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    compile_at(a);
+    compile_at(b);
+    assert(find_link(a, 1) && find_link(a, 1)->linked);
+    body = find_block(a);
+    id = span_at(body - rec.code);
+    retire(id, 0);
+    drain();
+    assert(!find_link(a, 1) || !find_link(a, 1)->linked);
+    compile_at(a);
+    assert(find_link(a, 1)->linked && slot_dest(find_link(a, 1))
+        == code_addr(find_block(a)) - (RV32REC_BODY - RV32REC_CHECK));
+    regions_check();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* A hole whose translation is cut by room (room_short) is left; the
+   block is translated again at the cursor. */
+static void check_hole_short(void)
+{
+    const u32 a = 0x80010000, a2 = 0x80011000, c = 0x80012000;
+    u32 shorts, hole;
+    u8 *body;
+
+    load_stores(a);
+    load_stores(a2);
+    load_stores(c);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    rec.region_size = 256 << 10;
+    flush_all();
+    assert(rec.regions > 1);
+    compile_at(a);
+    compile_at(a2);
+    compile_at(c);
+    body = find_block(a);
+    retire(span_at(body - rec.code), 0);
+    retire(span_at(find_block(a2) - rec.code), 0);
+    drain();
+    hole = span_at(body - rec.code);
+    assert(rec.spans[hole].kind == SP_FREE && hole != rec.cursor);
+    /* No room at the cursor: the hole is tried first. Ample room would
+       give the whole block; the cap cuts it. */
+    cursor_skip(rec.spans[rec.cursor].size - 64, 0);
+    shorts = rec.hole_shorts;
+    rv32rec_room_cap = hint_get(a) / 2;
+    compile_at(a);
+    rv32rec_room_cap = 0;
+    assert(rec.hole_shorts == shorts + 1);
+    assert(rec.spans[hole].kind == SP_FREE && span_at(find_block(a) - rec.code) != hole);
+    regions_check();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* Saved words go to the last region only, never with code; when it is
+   full a block keeps none (and is not kept dormant); retiring a block
+   frees its saved words there. Without enough regions there is no saved
+   word region and no dormant block. */
+static void check_data_region(void)
+{
+    const u32 a = 0x80010000, b = 0x80014000, src[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+    struct saved *v;
+    u32 fill, full;
+    u8 *body;
+
+    load_words(a, src, 3);
+    load_words(b, src, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(a);
+    body = find_block(a);
+    v = span_saved(&rec.spans[span_at(body - rec.code)]);
+    assert(v && rec.spans[span_at((u8 *)v - rec.code)].region == rec.data_region);
+    assert(rec.spans[span_at(body - rec.code)].region != rec.data_region);
+    /* Retired: its saved words are freed in the region. */
+    retire(span_at(body - rec.code), 0);
+    drain();
+    assert(!rec.saved_bytes && rec.spans[rec.region_first[rec.data_region]].kind == SP_FREE
+        && !rec.spans[rec.region_first[rec.data_region]].next);
+    /* Full: no saved words, the block is retired on invalidation. */
+    fill = rec.region_first[rec.data_region];
+    bin_del(fill);
+    span_own(fill, SP_STEP, 0);
+    full = rec.saved_full;
+    compile_at(b);
+    body = find_block(b);
+    assert(rec.saved_full == full + 1 && !span_saved(&rec.spans[span_at(body - rec.code)]));
+    rec_clear(b, 1);
+    assert(rec.spans[span_at(body - rec.code)].kind != SP_DORMANT && !rec.dormant_bytes);
+    /* Code never goes there: every code region is tried first. */
+    assert(code_regions() == rec.regions - 1);
+    regions_check();
+    /* The default: a saved word region from 10 regions on */
+    data_off();
+    rec.region_size = sizeof(code_buf) / 10;
+    flush_all();
+    assert(rec.regions == 10 && rec.data_region == 9);
+    rec.region_size = sizeof(code_buf) / 9 + 1;
+    flush_all();
+    assert(rec.regions == 9 && !rec.data_region);
+    /* Fewer regions than rv32rec_data_regions: no saved words */
+    rec.region_size = 0;
+    flush_all();
+    assert(!rec.data_region && code_regions() == rec.regions);
+    compile_at(a);
+    body = find_block(a);
+    assert(!span_saved(&rec.spans[span_at(body - rec.code)]));
+    rec_clear(a, 1);
+    assert(!rec.dormant_bytes);
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* The region retired for room (victim_region()): the one with the
+   fewest live bytes among the older half of the code regions, not the
+   cursor's. */
+static void check_victim(void)
+{
+    static const u32 live[] = {0, 48 << 10, 8 << 10, 4 << 10};
+
+    program_pc = 0x80010000;
+    setup_program();
+    jit_setup();
+    rec.region_size = 768 << 10;
+    flush_all();
+    assert(code_regions() == 4 && !rec.data_region);
+    /* Region 0 has the cursor; 1 is the oldest, then 2, then 3. */
+    for (u32 r = 1; r < 4; r++) {
+        u32 id = rec.region_first[r];
+
+        rec.region_age[r] = r;
+        bin_del(id);
+        span_own(carve(id, live[r], 0), SP_STEP, 0);
+        bin_put(id);
+    }
+    rec.region_age[0] = 100;
+    /* The older half of the candidates is 1 and 2; 2 has fewer live
+       bytes. (Fewest live alone: 3; oldest alone: 1.) */
+    assert(victim_region() == 2);
+    regions_check();
+    /* The half's edge for n code regions (no saved word region): the
+       newest region of the older half has few live bytes, the next one
+       fewer; the edge one goes. */
+    rv32rec_data_regions = 100;
+    for (unsigned k = 0; k < 4; k++) {
+        static const u32 ns[] = {2, 3, 9, 12};
+        u32 n = ns[k], edge = n / 2;
+
+        rec.region_size = sizeof(code_buf) / n;
+        flush_all();
+        assert(code_regions() == n && !rec.data_region);
+        for (u32 r = 1; r < n; r++) {
+            u32 id = rec.region_first[r];
+
+            rec.region_age[r] = r;
+            bin_del(id);
+            span_own(carve(id, r == edge ? 4 << 10 : r == edge + 1 ? 2 << 10 : 32 << 10, 0),
+                SP_STEP, 0);
+            bin_put(id);
+        }
+        rec.region_age[0] = 1000;
+        assert(victim_region() == edge);
+    }
+    rv32rec_data_regions = RV32REC_DATA_REGIONS;
+    regions_check();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* Freed spans join their free neighbors; the larger keeps its record:
+   a span first in its region, one after a live span, and a join that
+   moves the cursor to the larger free span. */
+static void check_span_join(void)
+{
+    u32 a, x, s0, s, b;
+
+    program_pc = 0x80010000;
+    setup_program();
+    jit_setup();
+    rec.region_size = 768 << 10;
+    flush_all();
+    /* First in the region: the cursor after it keeps its record. */
+    s0 = rec.cursor;
+    a = carve(s0, 1024, 0);
+    span_own(a, SP_STEP, 0);
+    cursor_sync();
+    assert(rec.region_first[0] == a);
+    span_free(a);
+    assert(rec.region_first[0] == s0 && rec.cursor == s0);
+    regions_check();
+    /* After a live span */
+    x = carve(s0, 512, 0);
+    span_own(x, SP_STEP, 0);
+    a = carve(s0, 1024, 0);
+    span_own(a, SP_STEP, 0);
+    cursor_sync();
+    span_free(a);
+    assert(rec.spans[x].next == s0 && rec.spans[s0].prev == x && rec.cursor == s0);
+    regions_check();
+    /* A small cursor, a live span, then a large free span: freeing the
+       live span joins all three under the large span's record, which
+       becomes the cursor. */
+    s = carve(s0, 1024, 0);
+    b = carve(s0, 512, 0);
+    span_own(b, SP_STEP, 0);
+    rec.cursor = s;
+    bin_put(s0);
+    cursor_sync();
+    span_free(b);
+    assert(rec.cursor == s0 && rec.spans[s0].prev == x);
+    regions_check();
+    /* A small cursor, then a larger live span: freeing it keeps the
+       freed span's record, which becomes the cursor. */
+    {
+        u32 c, l, m;
+
+        c = carve(s0, 256, 0);
+        l = carve(s0, 1024, 0);
+        span_own(l, SP_STEP, 0);
+        m = carve(s0, 512, 0);
+        span_own(m, SP_STEP, 0);
+        rec.cursor = c;
+        bin_put(s0);
+        cursor_sync();
+        span_free(l);
+        assert(rec.cursor == l && rec.spans[l].size == 1280 && rec.spans[l].prev == x
+            && rec.spans[x].next == l && rec.spans[l].next == m);
+        regions_check();
+    }
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* t1_sig() follows the T1 records: an entry replaced in its slot and a
+   reset take it back. */
+static void check_t1_sig(void)
+{
+    u32 a = 0x80010000, b, at = a + 4;
+
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    assert(!t1_sig(a));
+    t1_no_put(a, at);
+    assert(t1_sig(a));
+    /* Another block's record in the same T1 record slot */
+    for (b = a + 4; RV32REC_T1_SLOT(b, at) != RV32REC_T1_SLOT(a, at)
+         || T1_SIG_SLOT(b) == T1_SIG_SLOT(a); b += 4)
+        ;
+    t1_no_put(b, at);
+    assert(!t1_sig(a) && t1_sig(b));
+    t1_reset();
+    assert(!t1_sig(b));
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* A region retired for room starts a pressure window: blocks built
+   then keep no words, and invalidated ones are retired, not kept. */
+static void check_pressure(void)
+{
+    const u32 a = 0x80010000, b = 0x80014000, src[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+    u32 word;
+    u8 *body;
+
+    load_words(a, src, 3);
+    load_words(b, src, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    rec.region_size = 64 << 10;
+    flush_all();
+    assert(rec.regions > 2 && rec.data_region);
+    /* Every code region full: the next block retires one. */
+    for (u32 r = 0; r < code_regions(); r++) {
+        u32 id = rec.region_first[r];
+
+        if (id == rec.cursor)
+            cursor_skip(0, 0);
+        else {
+            bin_del(id);
+            span_own(id, SP_STEP, 0);
+        }
+    }
+    compile_at(a);
+    assert(rec.recycles == 1 && (s32)(rec.compiles - rec.pressure_until) < 0);
+    body = find_block(a);
+    assert(!span_saved(&rec.spans[span_at(body - rec.code)]));
+    assert(ram_word(a, &word));
+    rec_clear(a, 1);
+    assert(!find_block(a) && !rec.dormant_bytes);
+    /* A block with saved words is retired too while the window lasts. */
+    rec.pressure_until = rec.compiles;
+    compile_at(b);
+    body = find_block(b);
+    assert(span_saved(&rec.spans[span_at(body - rec.code)]));
+    rec.pressure_until = rec.compiles + 1;
+    rec_clear(b, 1);
+    assert(rec.spans[span_at(body - rec.code)].kind != SP_DORMANT && !rec.dormant_bytes);
+    /* After the window, blocks keep their words again. */
+    rec.pressure_until = rec.compiles;
+    compile_at(b);
+    assert(span_saved(&rec.spans[span_at(find_block(b) - rec.code)]));
+    regions_check();
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* Dormant blocks give back link records when a block's exits would not
+   fit (RV32REC_LINK_TRIM): a compile retires them a page at a time, all
+   blocks of all word groups of the page (a, a + 0x20 and a + 0xf00). */
+static void check_trim(void)
+{
+    const u32 a = 0x80010000, b = 0x80014000;
+    const u32 src[] = {ADDIU(2, 2, 1), 0x08000000 | (0x80014000 >> 2 & 0x3ffffff), 0};
+    u32 fake = LINKS, links, near;
+    u8 *body;
+
+    load_words(a, src, 3);
+    load_words(b, src, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    load_words(a + 0x2000, src, 3);
+    load_words(a + 0x6000, src, 3);
+    load_words(a + 0x8000, src, 3);
+    load_words(a + 0xf00, src, 3);
+    load_words(a + 0x20, src, 3);
+    compile_at(a);
+    compile_at(a + 0x20);
+    compile_at(a + 0xf00);
+    compile_at(a + 0x2000);
+    body = find_block(a);
+    links = rec.link_n;
+    assert(links >= 4);
+    rec_clear(a, 1);
+    rec_clear(a + 0x2000, 1);
+    assert(rec.spans[span_at(body - rec.code)].kind == SP_DORMANT && rec.dormant_bytes);
+    /* With room for a block's exits left, nothing is given back; one
+       record less and the dormant blocks give theirs back. */
+    rec.link_n += LINKS - RV32REC_MAX_EXITS - links;
+    compile_at(a + 0x6000);
+    rec.link_n -= LINKS - RV32REC_MAX_EXITS - links;
+    assert(!rec.trim_retires && rec.dormant_bytes);
+    near = LINKS - RV32REC_MAX_EXITS + 1 - rec.link_n;
+    rec.link_n += near;
+    compile_at(a + 0x8000);
+    rec.link_n -= near;
+    /* One page's records are enough there; the other page stays. */
+    assert(rec.trim_retires == 3 && rec.dormant_bytes);
+    /* Still over the limit with no dormant block left: the loop ends. */
+    rec.link_n += fake;
+    compile_at(b);
+    rec.link_n -= fake;
+    assert(rec.trim_retires == 4 && !rec.dormant_bytes && rec.link_n <= links + 2);
+    assert(rec.spans[span_at(body - rec.code)].kind != SP_DORMANT);
+    regions_check();
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* Blocks of an invalidated page sleep and run again when their words
+   are back: the same body, no translation. Changed covered words, a
+   changed T1 record, a mirror pc and a region retire give a new block. */
+/* Two dormant blocks of one word group; reviving the list head keeps the
+   other one listed right (regions_check()). */
+static void check_dormant_group_list(void)
+{
+    const u32 a = 0x80010000, src[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+
+    load_words(a, src, 3);
+    load_words(a + 0x20, src, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(a);
+    compile_at(a + 0x20);
+    rec_clear(a, 1);
+    regions_check();
+    compile_at(a + 0x20);
+    assert(rec.revivals == 1);
+    regions_check();
+    compile_at(a);
+    assert(rec.revivals == 2 && !rec.dormant_bytes);
+    regions_check();
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* A flush empties the dormant lists of all word groups. */
+static void check_dormant_flush(void)
+{
+    const u32 a = 0x80100000, src[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+
+    load_words(a, src, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(a);
+    rec_clear(a, 1);
+    assert(rec.dormant_bytes);
+    flush_all();
+    regions_check();
+    compile_at(a);
+    assert(!rec.revivals && find_block(a));
+    regions_check();
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* unlink_block() clears the links to its pc only, not those of another
+   target pc in the same chain. */
+static void check_unlink_chain(void)
+{
+    const u32 a = 0x80010000, a2 = 0x80010100, b = 0x80020000;
+    const u32 dst[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+    struct link *l = NULL;
+    u32 c, id;
+
+    for (c = b + 4; TCHAIN(c) != TCHAIN(b) || c >> 12 == b >> 12; c += 4)
+        ;
+    load_words(a, (const u32[]){0x08000000 | (b >> 2 & 0x3ffffff), 0}, 2);
+    load_words(a2, (const u32[]){0x08000000 | (c >> 2 & 0x3ffffff), 0}, 2);
+    load_words(b, dst, 3);
+    load_words(c, dst, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    compile_at(b);
+    compile_at(c);
+    compile_at(a);
+    compile_at(a2);
+    id = span_at(find_block(a2) - rec.code);
+    for (u32 i = rec.spans[id].out; i != NO_OUT; i = rec.links[i].out_next)
+        if (rec.links[i].target == c)
+            l = &rec.links[i];
+    assert(l && l->linked);
+    retire(span_at(find_block(b) - rec.code), 0);
+    assert(l->linked);
+    drain();
+    regions_check();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* A dormant block's exit is out of the lists: B's retirement and build
+   leave it as it is. A's revival sets it to the new B. */
+static void check_dormant_owner_link(void)
+{
+    const u32 a = 0x80010000, b = 0x80020000;
+    const u32 src[] = {0x08000000 | (b >> 2 & 0x3ffffff), 0};
+    const u32 dst[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+    struct link *l = NULL;
+    u32 id;
+
+    load_words(a, src, 2);
+    load_words(b, dst, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(a);
+    compile_at(b);
+    id = span_at(find_block(a) - rec.code);
+    for (u32 i = rec.spans[id].out; i != NO_OUT; i = rec.links[i].out_next)
+        if (rec.links[i].target == b)
+            l = &rec.links[i];
+    assert(l && l->linked);
+    /* A sleeps; B goes and is built again. */
+    rec_clear(a, 1);
+    assert(rec.spans[id].kind == SP_DORMANT && l->linked);
+    retire(span_at(find_block(b) - rec.code), 0);
+    drain();
+    assert(l->linked && l->prev == LINK_DETACHED);
+    ((u32 *)ram)[(b & 0x1fffff) / 4] = ADDIU(2, 2, 2);
+    compile_at(b);
+    assert(find_block(b) && l->linked);
+    regions_check();
+    compile_at(a);
+    assert(rec.revivals == 1 && l->linked && link_leads(l, find_block(b)));
+    regions_check();
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+static void check_dormant(void)
+{
+    const u32 a = 0x80010000, src[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+    u32 word, compiles;
+    u8 *body;
+
+    load_words(a, src, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(a);
+    body = find_block(a);
+    assert(ram_word(a, &word) && span_saved(&rec.spans[span_at(body - rec.code)]));
+    /* The page invalidated with its words unchanged: dormant, then
+       revived */
+    rec_clear(a, 1);
+    assert(!find_block(a) && rec.spans[span_at(body - rec.code)].kind == SP_DORMANT);
+    compiles = rec.compiles;
+    compile_at(a);
+    assert(find_block(a) == body && rec.compiles == compiles && rec.revivals == 1);
+    regions_check();
+    /* A covered word changed: dropped and built again */
+    ((u32 *)ram)[word] = ADDIU(2, 2, 3);
+    rec_clear(a, 1);
+    compile_at(a);
+    assert(rec.compiles == compiles + 1 && rec.revive_misses == 1 && rec.revivals == 1);
+    body = find_block(a);
+    /* A mirror pc of the same word: a new block; the dormant one stays */
+    rec_clear(a, 1);
+    compiles = rec.compiles;
+    compile_at(a & 0x1fffffff);
+    assert(rec.compiles == compiles + 1 && rec.revivals == 1);
+    assert(rec.spans[span_at(body - rec.code)].kind == SP_DORMANT);
+    /* A T1 failure recorded for the pc since the build: no revival */
+    rec_clear(a, 1);
+    t1_no_put(a, a + 4);
+    compile_at(a);
+    assert(rec.compiles == compiles + 2 && rec.revivals == 1 && rec.revive_misses == 2);
+    t1_reset();
+    /* Retiring the region frees dormant blocks too. */
+    rec_clear(a, 1);
+    body = find_block(a & 0x1fffffff);
+    assert(!find_block(a));
+    region_retire(rec.region);
+    assert(rec.spans[rec.region_first[rec.region]].kind == SP_FREE && !rec.dormant_bytes);
+    cursor_set(rec.region_first[rec.region]);
+    compile_at(a);
+    assert(rec.compiles == compiles + 3 && rec.revivals == 1);
+    regions_check();
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
 /* Slow paths built on first use (env.lazy). The I/O load takes the
    helper; A loops on it. */
 static const u32 lazy_loop[] = {
     0x3c091f80,	/* lui t1, 0x1f80 */
-    0x8d2a1074,	/* lw t2, 0x1074(t1) */
+    0x8d2a1044,	/* lw t2, 0x1044(t1) */
     0x24630001,	/* addiu v1, v1, 1 */
     0x08004000,	/* j 0x80010000 */
     0,
@@ -4246,13 +5360,501 @@ static void check_lazy(void)
     assert(!rec.builds && !rec.build_fallbacks);
 }
 
+/* Saved words and built paths (from critic2's N1 probe): blocks with
+   saved words are retired, then the lazy loop builds its path in a
+   reused span record. Only the saved words read as saved words; an
+   unchanged block is revived; freeing it keeps saved_bytes right. */
+static unsigned lazy_saved_blocks;
+
+static void lazy_saved_before(void)
+{
+    data_on();
+    for (unsigned k = 0; k < lazy_saved_blocks; k++)
+        compile_at(0x80030000 + 0x1000 * k);
+    for (unsigned k = 0; k < lazy_saved_blocks; k++)
+        retire(span_at(find_block(0x80030000 + 0x1000 * k) - rec.code), 0);
+    drain();
+}
+
+/* Saved word bytes held, from the spans */
+static u32 saved_held(void)
+{
+    u32 n = 0;
+
+    for (u32 id = 1; id < rec.span_count; id++)
+        if (rec.spans[id].kind == SP_CHILD && rec.spans[id].pc == SAVED_PC)
+            n += rec.spans[id].size;
+    return n;
+}
+
+static void check_lazy_saved(void)
+{
+    static const u32 blk[] = { 0x24420001, 0x03e00008, 0 };
+
+    for (lazy_saved_blocks = 1; lazy_saved_blocks <= 12; lazy_saved_blocks++) {
+        u32 o, saved = 0, rev, miss;
+        u8 *body;
+
+        load_words(0x80010000, lazy_loop, 5);
+        for (unsigned k = 0; k < 12; k++)
+            load_words(0x80030000 + 0x1000 * k, blk, 3);
+        stop_cycle = 3000;
+        run_check(0x80010000, 0, lazy_saved_before);
+        assert(rec.builds == 1);
+        body = find_block(0x80010000);
+        o = span_at(body - rec.code);
+        for (u32 c = rec.spans[o].child; c; c = rec.spans[c].child)
+            if (rec.spans[c].pc == SAVED_PC) {
+                saved++;
+                assert((u8 *)span_saved(&rec.spans[o]) == rec.code + rec.spans[c].start);
+            }
+        assert(saved == 1 && rec.saved_bytes == saved_held());
+        /* Unchanged words: revived */
+        rev = rec.revivals;
+        miss = rec.revive_misses;
+        rec_clear(0x80010000, 1);
+        assert(rec.spans[o].kind == SP_DORMANT);
+        compile_at(0x80010000);
+        assert(rec.revivals == rev + 1 && rec.revive_misses == miss && find_block(0x80010000) == body);
+        /* Freed with its path: the count follows the spans */
+        retire(o, 0);
+        drain();
+        assert(rec.saved_bytes == saved_held() && rec.saved_bytes < (1u << 30));
+        regions_check();
+    }
+    data_off();
+}
+
+static void smc_dormant_before(void)
+{
+    data_on();
+    compile_at(0x80010800);
+}
+
+/* A store inside the running block to a covered word of another block
+   in its page: the page is invalidated while generated code runs; the
+   running block sleeps, its bytes stay while it runs, and it is revived
+   at its next entry. B is not run again. */
+static void check_smc_dormant(void)
+{
+    const u32 src[] = {
+        0x3c048001,		/* lui a0, 0x8001 */
+        SW(4, 0x800, 4),	/* sw a0, 0x800(a0): B's nop */
+        ADDIU(3, 3, 1),
+        0x08004000,		/* j 0x80010000 */
+        0,
+    };
+    const u32 b[] = {0, 0x03e00008, 0};
+
+    load_words(0x80010000, src, 5);
+    load_words(0x80010800, b, 3);
+    stop_cycle = 2000;
+    run_check(0x80010000, 0, smc_dormant_before);
+    assert(rec.stats.pages >= 1 && rec.revivals >= 1 && rec.revive_misses == 0);
+    regions_check();
+    data_off();
+}
+
+/* Kept links (D2): the record of owner id to target, or NULL */
+static struct link *out_link(u32 id, u32 target)
+{
+    for (u32 i = rec.spans[id].out; i != NO_OUT; i = rec.links[i].out_next)
+        if (rec.links[i].target == target)
+            return &rec.links[i];
+    return NULL;
+}
+
+/* The block at a jumps to b, both built, data region on */
+static u32 kept_setup(u32 a, u32 b)
+{
+    const u32 dst[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+
+    load_words(a, (const u32[]){0x08000000 | (b >> 2 & 0x3ffffff), 0}, 2);
+    load_words(b, dst, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(a);
+    compile_at(b);
+    return span_at(find_block(a) - rec.code);
+}
+
+static void kept_end(void)
+{
+    regions_check();
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* A and B in one page, A links to B. The invalidation leaves A's link
+   (no publication); B's words change, so B is built again elsewhere.
+   With B first, A's revival moves the kept link to the new B; with A
+   first, A's revival clears it (no B) and B's build sets it. */
+static void check_kept_same_page(void)
+{
+    const u32 a = 0x80010000, b = 0x80010100;
+
+    for (int b_first = 0; b_first < 2; b_first++) {
+        u32 id = kept_setup(a, b);
+        struct link *l = out_link(id, b);
+        u8 *old = find_block(b);
+        unsigned pubs;
+
+        assert(l && l->linked && link_leads(l, old));
+        pub_calls = 0;
+        rec_clear(a, 1);
+        assert(!pub_calls && rec.spans[id].kind == SP_DORMANT && l->linked);
+        ((u32 *)ram)[(b & 0x1fffff) / 4] = ADDIU(2, 2, 2);
+        if (b_first) {
+            compile_at(b);
+            assert(find_block(b) && find_block(b) != old && l->linked && link_leads(l, old));
+            pubs = pub_calls;
+            compile_at(a);
+            assert(rec.revivals == 1 && l->linked && link_leads(l, find_block(b)));
+            assert(pub_calls == pubs + 1);
+        } else {
+            compile_at(a);
+            assert(rec.revivals == 1 && !l->linked);
+            compile_at(b);
+            assert(find_block(b) != old && l->linked && link_leads(l, find_block(b)));
+        }
+        kept_end();
+    }
+}
+
+/* Same words back for both: with B revived first, A's revival leaves
+   the kept link as it is (no publication); with A first, its link is
+   cleared and set again at B's revival (one publication each). */
+static void check_kept_same_place(void)
+{
+    const u32 a = 0x80010000, b = 0x80010100;
+
+    for (int b_first = 0; b_first < 2; b_first++) {
+        u32 id = kept_setup(a, b);
+        struct link *l = out_link(id, b);
+        u8 *old = find_block(b);
+        unsigned pubs;
+
+        rec_clear(a, 1);
+        if (b_first) {
+            compile_at(b);
+            assert(find_block(b) == old && rec.revivals == 1);
+            pubs = pub_calls;
+            compile_at(a);
+            assert(rec.revivals == 2 && pub_calls == pubs && l->linked && link_leads(l, old));
+        } else {
+            pubs = pub_calls;
+            compile_at(a);
+            assert(rec.revivals == 1 && !l->linked && pub_calls == pubs + 1);
+            compile_at(b);
+            assert(rec.revivals == 2 && l->linked && link_leads(l, old) && pub_calls == pubs + 2);
+        }
+        kept_end();
+    }
+}
+
+/* C in another page links to B: C is live, so B's invalidation clears
+   the link. */
+static void check_kept_live_owner(void)
+{
+    const u32 c = 0x80010000, b = 0x80020000;
+    u32 id = kept_setup(c, b);
+    struct link *l = out_link(id, b);
+
+    assert(l && l->linked);
+    rec_clear(b, 1);
+    assert(rec.spans[id].kind == SP_BLOCK && !l->linked);
+    kept_end();
+}
+
+/* D in another page links to B. D's invalidation takes its record out
+   of B's page list and chain: B's invalidation does not visit it. D's
+   revival puts it back and B's revival sets it. */
+static void check_kept_detached(void)
+{
+    const u32 d = 0x80010000, b = 0x80020000;
+    u32 id = kept_setup(d, b), visits;
+    struct link *l = out_link(id, b);
+
+    assert(l && l->linked && rec.link_n == 1);
+    rec_clear(d, 1);
+    assert(rec.spans[id].kind == SP_DORMANT && l->prev == LINK_DETACHED && l->linked);
+    assert(rec.link_head[(b & 0x1fffff) / 4 / PAGE_WORDS] == NO_LINK
+        && link_chain(b) == NO_LINK);
+    regions_check();
+    visits = rec.walk_visits;
+    rec_clear(b, 1);
+    assert(rec.walk_visits == visits && l->linked);
+    compile_at(d);
+    assert(rec.revivals == 1 && l->prev != LINK_DETACHED && !l->linked);
+    assert(rec.link_head[(b & 0x1fffff) / 4 / PAGE_WORDS] == l - rec.links
+        && link_chain(b) == l - rec.links);
+    compile_at(b);
+    assert(rec.revivals == 2 && l->linked && link_leads(l, find_block(b)));
+    /* Retired while dormant: drain() frees the detached record. */
+    rec_clear(d, 1);
+    retire(id, 1);
+    drain();
+    assert(rec.link_n == 0);
+    kept_end();
+    /* So does a trim of the dormant owner's page. */
+    id = kept_setup(d, b);
+    rec_clear(d, 1);
+    assert(out_link(id, b)->prev == LINK_DETACHED && rec.link_n == 1);
+    assert(dormant_trim() && rec.trim_retires == 1 && rec.link_n == 0);
+    kept_end();
+}
+
+#define JUMP(a)		(0x08000000 | ((a) >> 2 & 0x3ffffff))
+
+/* The records of an owner in the lists: 1 when every one is listed, 0
+   when none is */
+static int out_listed(u32 id)
+{
+    int listed = 0, detached = 0;
+
+    for (u32 i = rec.spans[id].out; i != NO_OUT; i = rec.links[i].out_next) {
+        int in = 0;
+
+        for (u32 j = link_chain(rec.links[i].target); j != NO_LINK; j = rec.links[j].tnext)
+            in |= j == i;
+        assert(in == (rec.links[i].prev != LINK_DETACHED));
+        listed += in;
+        detached += !in;
+    }
+    assert(!listed || !detached);
+    return listed > 0;
+}
+
+/* Links in one page: A to B, B to A. The page's invalidation takes all
+   records out; each revival puts its own back, and the cycle closes when
+   its second block is revived. C's jump to itself stays in the block (no
+   record). Then A and B in two pages. */
+static void check_kept_cycle(void)
+{
+    for (int pages = 1; pages <= 2; pages++) {
+        const u32 a = 0x80010000, b = pages == 1 ? 0x80010100 : 0x80020000;
+        const u32 c = 0x80010200;
+        const u32 to_c[] = {ADDIU(2, 2, 1), JUMP(c), 0};
+        u32 ida = kept_setup(a, b), idb, idc, pubs;
+        struct link *ab = out_link(ida, b), *ba;
+
+        load_words(b, (const u32[]){ADDIU(2, 2, 1), JUMP(a), 0}, 3);
+        load_words(c, to_c, 3);
+        retire(span_at(find_block(b) - rec.code), 0);
+        drain();
+        compile_at(b);
+        compile_at(c);
+        idb = span_at(find_block(b) - rec.code);
+        idc = span_at(find_block(c) - rec.code);
+        ba = out_link(idb, a);
+        assert(ab->linked && ba->linked && !out_link(idc, c) && rec.link_n == 2);
+        regions_check();
+        rec_clear(a, 1);
+        assert(!out_listed(ida) && out_listed(idb) == (pages == 2) && !out_listed(idc));
+        if (pages == 2) {
+            assert(!ba->linked);
+            rec_clear(b, 1);
+            assert(!out_listed(idb));
+        }
+        regions_check();
+        compile_at(a);
+        assert(out_listed(ida) && !ab->linked && !out_listed(idb));
+        compile_at(b);
+        assert(out_listed(idb) && ab->linked && link_leads(ab, find_block(b))
+            && ba->linked && link_leads(ba, find_block(a)));
+        pubs = pub_calls;
+        compile_at(c);
+        assert(!out_listed(idc) && find_block(c) && pub_calls == pubs);
+        assert(rec.revivals == 3);
+        kept_end();
+    }
+}
+
+/* A publication failing in a revival: the owner's records are back in
+   the lists before its links are checked; the flush after it frees
+   them. */
+static void check_kept_publish_fail(void)
+{
+    const u32 a = 0x80010000, b = 0x80014000, c = 0x80018000;
+    const u32 src[] = {BEQ(2, 0, (b - a - 4) / 4), 0, JUMP(c), 0};
+    const u32 dst[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+    u32 id, word;
+
+    load_words(a, src, 4);
+    load_words(b, dst, 3);
+    load_words(c, dst, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(a);
+    compile_at(b);
+    compile_at(c);
+    id = span_at(find_block(a) - rec.code);
+    assert(out_link(id, b)->linked && out_link(id, c)->linked);
+    rec_clear(a, 1);
+    assert(!out_listed(id));
+    /* B and C are built again elsewhere: both kept links are stale. */
+    ((u32 *)ram)[(b & 0x1fffff) / 4] = ADDIU(2, 2, 2);
+    ((u32 *)ram)[(c & 0x1fffff) / 4] = ADDIU(2, 2, 2);
+    rec_clear(b, 1);
+    rec_clear(c, 1);
+    compile_at(b);
+    compile_at(c);
+    publish_left = 1;
+    pub_calls = 0;
+    assert(ram_word(a, &word) && revive(a, word) && rec.failed && pub_calls == 1);
+    assert(out_listed(id) && rec.spans[id].kind == SP_BLOCK);
+    publish_left = 0;
+    publish_failed = 0;
+    /* The flush in the failed state */
+    flush_all();
+    assert(rec.failed && rec.link_n == 0);
+    rec.failed = 0;
+    kept_end();
+}
+
+/* Stores of the bytes that memory holds to a covered word drop out:
+   no invalidation. Other bytes invalidate the page. */
+static void check_store_same(void)
+{
+    const u32 a = 0x80010000, b = 0x80020000;
+    static const u32 vals[3] = {0x24, 0x2442, 0x24420001};
+
+    for (int k = 0; k < 3; k++) {
+        u32 id = kept_setup(a, b), pages = rec.stats.pages;
+        u32 at = b + (k == 0 ? 3 : k == 1 ? 2 : 0);
+
+        assert(((u32 *)ram)[(b & 0x1fffff) / 4] == ADDIU(2, 2, 1) && vals[2] == ADDIU(2, 2, 1));
+        rec_dirty = 0;
+        assert(!store_fns[k](&psxRegs, at, vals[k], 0));
+        assert(rec.stats.pages == pages && find_block(b) && !rec_dirty);
+        store_fns[k](&psxRegs, b + 4, vals[k] ^ 1, 0);
+        assert(rec.stats.pages == pages + 1 && !find_block(b));
+        assert(rec.spans[id].kind == SP_BLOCK);
+        kept_end();
+    }
+}
+
+/* A in page Q sleeps first (its link to B in page P stays linked to the
+   live B); then P sleeps, B is retired and its bytes freed, another
+   block is built; A's revival must not keep the link. */
+static void check_kept_freed_target(void)
+{
+    const u32 a = 0x80010000, b = 0x80020000, c = 0x80030000;
+    const u32 dst[] = {ADDIU(2, 2, 3), BEQ(0, 0, -2), 0};
+    u32 id = kept_setup(a, b);
+    struct link *l = out_link(id, b);
+    u32 bid = span_at(find_block(b) - rec.code);
+
+    load_words(c, dst, 3);
+    rec_clear(a, 1);
+    assert(l->linked && rec.spans[id].kind == SP_DORMANT);
+    rec_clear(b, 1);
+    assert(l->linked && rec.spans[bid].kind == SP_DORMANT);
+    retire(bid, 1);
+    drain();
+    compile_at(c);
+    compile_at(a);
+    assert(rec.revivals == 1 && !l->linked);
+    compile_at(b);
+    assert(l->linked && link_leads(l, find_block(b)));
+    kept_end();
+}
+
+/* A step block in another page links to B: live, so cleared. */
+static void check_kept_step_owner(void)
+{
+    const u32 a = 0x80010000, b = 0x80020000;
+    const u32 dst[] = {ADDIU(2, 2, 1), BEQ(0, 0, -2), 0};
+    u32 word;
+    int keep;
+    u8 *body;
+    struct link *l = NULL;
+
+    load_words(a, (const u32[]){0x08000000 | (b >> 2 & 0x3ffffff), 0}, 2);
+    load_words(b, dst, 3);
+    program_pc = a;
+    setup_program();
+    jit_setup();
+    data_on();
+    compile_at(b);
+    assert(ram_word(a, &word));
+    body = compile_step(a, word, &keep);
+    assert(body && keep);
+    for (u32 i = rec.spans[span_at(body - rec.code)].out; i != NO_OUT; i = rec.links[i].out_next)
+        if (rec.links[i].target == b)
+            l = &rec.links[i];
+    assert(l && l->linked);
+    rec_clear(b, 1);
+    assert(!l->linked);
+    data_off();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* A writes B's first word, then jumps to B (both in one page), from the
+   main path and from the jump's delay slot. The write invalidates the
+   page while A runs; A's kept link to B must not run: A leaves through
+   the dirty exit, and B is built from its new word. */
+static void check_kept_running(void)
+{
+    static const u32 main_store[] = {
+        0x3c048001,	/* lui a0, 0x8001 */
+        0x26100001,	/* addiu s0, s0, 1 */
+        0x320900ff,	/* andi t1, s0, 0xff */
+        0x3c0a2442,	/* lui t2, 0x2442 */
+        0x012a4825,	/* or t1, t1, t2: addiu v0, v0, s0 & 0xff */
+        0xac890800,	/* sw t1, 0x800(a0) */
+        0x08004200,	/* j 0x80010800 */
+        0,
+    }, slot_store[] = {
+        0x3c048001, 0x26100001, 0x320900ff, 0x3c0a2442, 0x012a4825,
+        0x08004200,	/* j 0x80010800 */
+        0xac890800,	/* sw t1, 0x800(a0) (delay slot) */
+        0,
+    };
+    const u32 b[] = {0x24420000, 0x08004000, 0};	/* addiu v0, v0, 0; j A */
+
+    for (int k = 0; k < 2; k++) {
+        load_words(0x80010000, k ? slot_store : main_store, 8);
+        load_words(0x80010800, b, 3);
+        stop_cycle = 3000;
+        run_check(0x80010000, 0, data_on);
+        assert(rec.stats.pages >= 4 && rec.revivals >= 2);
+        regions_check();
+        data_off();
+    }
+}
+
 /* t1's load is pending during the I/O load, which reads the old t1;
    v0 and a3 sum t1 and t2 of every pass. */
 static const u32 lazy_pend[] = {
     0x3c091f80,	/* lui t1, 0x1f80 */
     0x3c0b8002,	/* lui t3, 0x8002 */
     0x8d690100,	/* lw t1, 0x100(t3) */
-    0x8d2a1074,	/* lw t2, 0x1074(t1) */
+    0x8d2a1044,	/* lw t2, 0x1044(t1) */
+    0x00491021,	/* addu v0, v0, t1 */
+    0x00ea3821,	/* addu a3, a3, t2 */
+    0x24630001,	/* addiu v1, v1, 1 */
+    0x08004000,	/* j 0x80010000 */
+    0,
+};
+
+/* lazy_pend after RTPS (its busy cycle not stored yet), with a clean
+   pool register (t4, read) and a dirty one (t5); MFC2 right after the
+   I/O load stalls on the busy cycle the slow path stored */
+static const u32 lazy_busy[] = {
+    0x3c091f80,	/* lui t1, 0x1f80 */
+    0x3c0b8002,	/* lui t3, 0x8002 */
+    0x018c6821,	/* addu t5, t4, t4 */
+    0x4a180001,	/* rtps */
+    0x8d690100,	/* lw t1, 0x100(t3) */
+    0x8d2a1044,	/* lw t2, 0x1044(t1) */
+    0x480ec800,	/* mfc2 t6, MAC1 */
     0x00491021,	/* addu v0, v0, t1 */
     0x00ea3821,	/* addu a3, a3, t2 */
     0x24630001,	/* addiu v1, v1, 1 */
@@ -4266,6 +5868,33 @@ static void lazy_no_slot(void)
 {
     lazy_no_room();
     rec.scratch_slots = 0;
+}
+
+/* The first build finds no build room and no scratch slot; the next
+   one has both again */
+static u8 *nb_ptr;
+static unsigned nb_slots, nb_calls;
+
+static void no_slot_once(void)
+{
+    if (!nb_calls++) {
+        nb_ptr = rec.build_ptr;
+        nb_slots = rec.scratch_slots;
+        rec.build_ptr = rec.code_ptr;
+        rec.scratch_slots = 0;
+    } else if (nb_calls == 2) {
+        rec.build_ptr = nb_ptr;
+        rec.scratch_slots = nb_slots;
+    }
+}
+
+/* The first build's publications fail from the nb_publish-th on */
+static unsigned nb_publish;
+
+static void publish_once(void)
+{
+    if (!nb_calls++)
+        publish_left = nb_publish;
 }
 
 /* The publication of the first built path fails. */
@@ -4361,7 +5990,7 @@ static const u32 a0_load_lut[] = {
 };
 static const u32 a0_load_io[] = {
     0x3c091f80,	/* lui t1, 0x1f80 */
-    0x8d291074,	/* lw t1, 0x1074(t1) */
+    0x8d291044,	/* lw t1, 0x1044(t1) */
     0x01205021,	/* addu t2, t1, zero (the old t1) */
     0x01205821,	/* addu t3, t1, zero */
     0x24630001,	/* addiu v1, v1, 1 */
@@ -4403,7 +6032,7 @@ static void check_a0_loads(void)
         for (unsigned b = 0; b < 4; b++) {
             load_words(0x80010000, progs[p], words[p]);
             ((u32 *)ram)[0x20014 / 4] = 0x9f800010;
-            ((u32 *)ram)[0x20018 / 4] = 0x9f801074;
+            ((u32 *)ram)[0x20018 / 4] = 0x9f801044;
             ((u32 *)ram)[0x2001c / 4] = 0x80220000;
             stop_cycle = 3000;
             run_check(0x80010000, 0, before[b]);
@@ -4414,44 +6043,67 @@ static void check_a0_loads(void)
 
 static void check_lazy_retry(void)
 {
-    static const u32 *const progs[] = { lazy_loop, lazy_pend };
-    static const unsigned words[] = { 5, 9 };
+    static const u32 *const progs[] = { lazy_loop, lazy_pend, lazy_busy };
+    static const unsigned words[] = { 5, 9, 12 };
+    static const u32 pcs[] = { 0x80010004, 0x8001000c, 0x80010014 };
+    static const unsigned dloads[] = { 0, 9, 9 };
 
-    for (unsigned p = 0; p < 2; p++) {
+    for (unsigned p = 0; p < 3; p++) {
+        initial_sr = p == 2 ? 0x40000000 : 0;	/* COP2 usable for RTPS */
+        prepare = p == 2 ? prepare_cop2 : NULL;
         load_words(0x80010000, progs[p], words[p]);
         ((u32 *)ram)[0x20100 / 4] = 0x1234;
         stop_cycle = 3000;
         retry_stub = 0;
-        run_check(0x80010000, 0, lazy_no_slot);
+        nb_calls = 0;
+        build_hook = p == 2 ? no_slot_once : NULL;
+        run_check(0x80010000, 0, p == 2 ? NULL : lazy_no_slot);
+        build_hook = NULL;
         rec.scratch_slots = SCRATCH_SLOTS;
         assert(rec.build_retries == 1 && !rec.build_fallbacks && rec.builds == 1 && retry_stub);
         /* lazy_pend: t1 (r9) is pending during the I/O load. */
-        assert(retry_pc == (p ? 0x8001000c : 0x80010004) && retry_dload == (p ? 9u : 0u));
-        publish_failed = 0;
-        run_check(0x80010000, 0, lazy_publish_fails);
-        publish_left = 0;
-        assert(publish_failed && !rec.builds && rec.build_retries == 1);
-        /* The published path runs; the dispatcher then drops all code. */
-        publish_failed = 0;
-        run_check(0x80010000, 0, lazy_stub_publish_fails);
-        publish_left = 0;
-        /* The stub still calls slow_build, which leaves the access to the
-           dispatcher until it drops all code. */
-        assert(publish_failed && rec.builds == 1);
-        publish_failed = 0;
-        run_check(0x80010000, 0, lazy_stub_first_publish_fails);
-        publish_left = 0;
-        assert(publish_failed && rec.builds == 1);
+        assert(retry_pc == pcs[p] && retry_dload == dloads[p]);
+        if (p == 2) {
+            /* lazy_busy: the RTPS busy cycle is still ahead, t5 dirty
+               and t4 clean in the pool */
+            unsigned dirty = 0, clean = 0;
+
+            for (unsigned k = 0; k < RV32REC_POOL; k++) {
+                dirty += retry_desc.st.cached[k] == 13 && retry_desc.st.dirty >> k & 1;
+                clean += retry_desc.st.cached[k] == 12 && !(retry_desc.st.dirty >> k & 1);
+            }
+            assert(retry_desc.st.busy && retry_desc.st.busy_chk && dirty == 1 && clean == 1);
+        }
+        for (unsigned k = 1; k <= 3; k++) {
+            static void (*const fails[])(void) = { lazy_publish_fails,
+                lazy_stub_publish_fails, lazy_stub_first_publish_fails };
+
+            publish_failed = 0;
+            nb_calls = 0;
+            nb_publish = k;
+            build_hook = p == 2 ? publish_once : NULL;
+            run_check(0x80010000, 0, p == 2 ? NULL : fails[k - 1]);
+            build_hook = NULL;
+            publish_left = 0;
+            /* 1: the first built path is not published. 2, 3: the path is,
+               the stub's second word (then its first) is not; the stub
+               still calls slow_build, which leaves the access to the
+               dispatcher until it drops all code. */
+            assert(publish_failed && (k == 1 ? !rec.builds && rec.build_retries == 1
+                : rec.builds == 1));
+        }
     }
+    initial_sr = 0;
+    prepare = NULL;
 }
 
 /* A: an I/O load (all ones here) to RAM 0x80020100, then jr ra; B: the
    same to 0x80020104; C: jr ra. */
 static const u32 lazy_a[] = {
-    0x3c091f80, 0x8d2a1074, 0, 0x3c0b8002, 0xad6a0100, 0x03e00008, 0,
+    0x3c091f80, 0x8d2a1044, 0, 0x3c0b8002, 0xad6a0100, 0x03e00008, 0,
 };
 static const u32 lazy_b[] = {
-    0x3c091f80, 0x8d2a1070, 0, 0x3c0b8002, 0xad6a0104, 0x03e00008, 0,
+    0x3c091f80, 0x8d2a1048, 0, 0x3c0b8002, 0xad6a0104, 0x03e00008, 0,
 };
 static const u32 lazy_c[] = { 0x03e00008, 0 };
 static u8 *nest_body;
@@ -4484,20 +6136,18 @@ static void lazy_setup(void)
     ((u32 *)ram)[0x20100 / 4] = ((u32 *)ram)[0x20104 / 4] = 0;
 }
 
-/* Moves to the next region by compiling C there. The skipped bytes are
-   one step record, so that region_drop() walks over them. */
+/* Moves to the next region, retiring its code, and compiles C there. */
 static void lazy_next_region(void)
 {
-    u32 r = rec.region, gap = rec.build_ptr - 64 - rec.code_ptr;
+    u32 r = rec.region;
 
-    *(u32 *)rec.code_ptr = gap | STEP_BIT;
-    rec.code_ptr += gap;
+    next_region();
     compile_at(0x80012000);
-    assert(rec.region == (r + 1) % rec.regions);
+    assert(rec.region == (r + 1) % code_regions());
 }
 
-/* A path in a later region than its stub; the stub's region is dropped
-   and A builds again. */
+/* A path built after the cursor left its stub's region goes to that
+   region's free room; the region is dropped and A builds again. */
 static void check_lazy_regions(void)
 {
     u32 builds;
@@ -4510,7 +6160,7 @@ static void check_lazy_regions(void)
     lazy_next_region();
     lazy_enter(find_block(0x80010000));
     assert(rec.builds == 1 && ((u32 *)ram)[0x20100 / 4] == ~0u);
-    assert(region_of(last_stub, 0) == 0 && region_of(last_path, 0) == 1);
+    assert(region_of(last_stub, 0) == 0 && region_of(last_path, 0) == 0);
     assert(stub_op() == 0x6f);
     ((u32 *)ram)[0x20100 / 4] = 0;
     lazy_enter(find_block(0x80010000));
@@ -4605,7 +6255,7 @@ static void check_link_exit(void)
             jit_setup();
             compile_at(a);
             if (far)
-                rec.code_ptr += 3 << 19;
+                cursor_skip(3 << 19, 0);
             compile_at(b);
             ba = find_block(a);
             bb = find_block(b);
@@ -4697,6 +6347,17 @@ static void check_fix_exit(void)
 
             if ((w & 3) != 3)
                 w = rv32rec_rvc_expand(w & 0xffff);
+            /* An unlinked exit's call to its shared tail: the target
+               word after it is data */
+            if ((w & 0xfff) == 0x0ef) {
+                dest = code_addr(p) + sext((w >> 31 << 20) | (w >> 12 & 0xff) << 12
+                    | (w >> 20 & 1) << 11 | (w >> 21 & 0x3ff) << 1, 21);
+                if (dest - rec.env.copy == rec.env.exit_tail[0] - rec.env.shared
+                    || dest - rec.env.copy == rec.env.exit_tail[1] - rec.env.shared) {
+                    p += 6;
+                    continue;
+                }
+            }
             if ((w & 0xfff) == 0x06f)
                 dest = code_addr(p) + sext((w >> 31 << 20) | (w >> 12 & 0xff) << 12
                     | (w >> 20 & 1) << 11 | (w >> 21 & 0x3ff) << 1, 21);
@@ -4713,12 +6374,18 @@ static void check_fix_exit(void)
         }
         assert(jump);
         if (far)
-            rec.code_ptr += 3 << 19;
+            cursor_skip(3 << 19, 0);
         compile_at(target);
         b = find_block(target);
         assert(b && l->linked);
         assert(slot_dest(l) == code_addr(b));
-        assert((rd32(l->slot) & 0x7f) == (far ? 0x37 : 0x6f));
+        {
+            u32 w = rd32(l->slot);
+
+            if ((w & 3) != 3)
+                w = rv32rec_rvc_expand(w & 0xffff);
+            assert((w & 0x7f) == (far ? 0x37 : 0x6f));
+        }
 
         for (unsigned linked = 0; linked < 2; linked++) {
             if (linked)
@@ -4924,7 +6591,7 @@ static void compile_link_irq(void)
 {
     compile_at(link_irq_pc);
     if (link_irq_far)
-        rec.code_ptr += 3 << 19;
+        cursor_skip(3 << 19, 0);
     compile_at(link_irq_pc + 0x1000);
     compile_at(link_irq_pc + 0x2000);
     psxRegs.next_interupt = link_irq_when;
@@ -5344,6 +7011,41 @@ static void check_page_spill(void)
     psxRec.Clear(0x801ffffc, 2);
     assert(!rec.spill[PAGES - 1] && !rec.blocks[RAM_WORDS - 1]);
 
+    /* A load run in Q takes up to SPILL_MAX words: P records the words
+       it covers, a write past them keeps P's block and one in them drops
+       it; Q's own invalidation keeps them as P's code words */
+    {
+        u32 *m = (u32 *)psxRegs.ptrs.psxM;
+
+        flush_all();
+        for (unsigned k = 0; k < SPILL_MAX + 2; k++)
+            m[qw + k] = SWAPu32(0x8c620000);	/* lw v0, 0(v1) */
+        m[qw - 1] = SWAPu32(0x8c620000);
+        assert(block_words(qw - 1) == 1 + SPILL_MAX);
+        compile_at(0x80010ffc);
+        assert(rec.blocks[qw - 1] && rec.spill[P] == SPILL_MAX);
+        assert((rec.code_bits[qw / 32] & 255) == 255);
+        psxRec.Clear(0x80000000 + 4 * (qw + SPILL_MAX), 1);
+        assert(rec.blocks[qw - 1]);
+        psxRec.Clear(0x80000000 + 4 * (qw + SPILL_MAX - 1), 1);
+        assert(!rec.blocks[qw - 1] && !rec.spill[P]);
+        flush_all();
+        m[qw + 3] = 0;			/* the run ends at Q's word 3 */
+        m[qw + 4] = SWAPu32(0x1000ffff);	/* b . */
+        m[qw + 5] = 0;
+        assert(block_words(qw - 1) == 1 + 4);
+        compile_at(0x80010ffc);
+        assert(rec.blocks[qw - 1] && rec.spill[P] == 4);
+        assert((rec.code_bits[qw / 32] & 15) == 15);
+        psxRec.Clear(0x80000000 + 4 * (qw + 6), 1);
+        assert(rec.blocks[qw - 1] && rec.spill[P] == 4);
+        mark_word(qw + 20);
+        psxRec.Clear(0x80000000 + 4 * (qw + 20), 1);
+        assert(rec.blocks[qw - 1] && (rec.code_bits[qw / 32] & 15) == 15);
+        psxRec.Clear(0x80000000 + 4 * (qw + 3), 1);
+        assert(!rec.blocks[qw - 1] && !rec.spill[P]);
+    }
+
     /* A step entry at the page end that the interpreter runs (syscall)
        covers its slot word too */
     flush_all();
@@ -5375,9 +7077,20 @@ static void check_reinit(void)
     psxRec.Shutdown();
     assert(rec.blocks == blocks && rec.code_bits == code_bits && rec.links == links);
     assert(rec.code == code && !rec.enabled && !rec.compiles);
-    assert(psxRec.Init() == 0);
+    rv32rec_gte_unr = 0;
+    {
+        static int task;
+
+        rv32rec_gte_self = &task;
+        assert(psxRec.Init() == 0);
+        /* The divide's constant for the RTPS routines; the task whose PIE
+           use clears the rows bit */
+        assert(rv32rec_gte_unr == 0x2000080 && rv32rec_gte_task == &task);
+        rv32rec_gte_self = rv32rec_gte_task = NULL;
+    }
     assert(rec.blocks == blocks && rec.code_bits == code_bits && rec.links == links);
     assert(rec.code == code);
+    rec.env.ram = RAM_ADDR;
     assert(code_setup(code_buf, CODE_ADDR, sizeof(code_buf)));
     assert(rec.blocks == blocks && rec.code_bits == code_bits && rec.links == links);
     for (u32 w = 0; w < RAM_WORDS; w++)
@@ -7042,7 +8755,7 @@ static void check_callbacks(void)
             cb_prepare = NULL;
             cont[k] = cb_cont_total - before;
         }
-        assert(cont[0] < cont[1]);
+        assert(cont[0] == cont[1]);
     }
     /* LWC2 and SWC2, in the body and in delay slots */
     n = 0;
@@ -7572,7 +9285,7 @@ static void check_dload(void)
     /* A load two instructions before a branch target is a request. */
     dl_check((const u32[]){LW(8, 0, 4), ADDU(10, 8, 0), BEQ(0, 0, -1), 0},
         4, 1);
-    assert(exec_calls >= 1);
+    assert(exec_calls == 0);
     /* An overflow while the load is pending: the flush commits it */
     dl_check((const u32[]){LUI(11, 0x7fff), ORI(11, 11, 0xffff), LW(8, 0, 4),
         ADD(8, 11, 11), ADDU(10, 8, 0), BEQ(0, 0, -1), 0}, 7, 0);
@@ -7779,6 +9492,382 @@ static void step_at(u32 pc)
     psxRegs.dloadReg[0] = psxRegs.dloadReg[1] = 0;
 }
 
+static void check_step_link_gates(void)
+{
+    const u32 pc = 0x80010000, target = pc + 4;
+    u32 word, source_word, link_index;
+    struct link *l;
+    struct step *s;
+    u8 *body, *gate;
+    int keep;
+
+    load_words(pc, (const u32[]){ADDU(9, 8, 2), 0, BEQ(0, 0, -1), 0}, 4);
+    program_pc = pc;
+    setup_program();
+    jit_setup();
+    assert(ram_word(target, &word) && compile(target, word));
+    assert(ram_word(pc, &source_word));
+    body = compile_step(pc, source_word, &keep);
+    assert(body && keep && !rec.failed);
+    s = step_set(pc);
+    s->pc = pc;
+    s->body = body;
+    s->valid = 1;
+    link_index = rec.link_head[word / PAGE_WORDS];
+    assert(link_index != NO_LINK);
+    l = &rec.links[link_index];
+    assert(l->prepare && l->target == target && l->linked && link_live(l));
+    gate = l->slot - l->prepare;
+    assert(!memcmp(gate, &(const u32){RV32_NOP_WORD}, 4));
+    walk_links(word / PAGE_WORDS);
+    assert(!l->linked && memcmp(gate, &(const u32){RV32_NOP_WORD}, 4));
+    link_to(target, find_block(target));
+    assert(l->linked && !memcmp(gate, &(const u32){RV32_NOP_WORD}, 4));
+    /* A retired step block: its records go when it is freed. */
+    retire(span_at(body - rec.code), 0);
+    assert(!s->valid);
+    link_to(target, find_block(target));
+    assert(rec.link_head[word / PAGE_WORDS] == link_index);
+    drain();
+    assert(rec.link_head[word / PAGE_WORDS] != link_index);
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* MFC0 runs directly only when the fetched word is the RAM word: the
+   fetched rd decides a reserved instruction exception. Both cases match
+   one interpreter instruction, with and without pending loads. */
+static u32 mf_fetch_word;
+
+static u32 mf_fetch(psxRegisters *regs, const uintptr_t *lut, u32 pc)
+{
+    return pc == 0x80010000 ? mf_fetch_word : fetch_program(regs, lut, pc);
+}
+
+static void check_mfc0_direct(void)
+{
+    static const u32 pairs[][2] = {
+        {0x40096000, 0x40090000},	/* RAM mfc0 t1, SR; fetched rd 0 */
+        {0x40090000, 0x40096000},	/* RAM rd 0; fetched SR */
+        {0x40096000, 0x40096000},
+        {0x40096000, 0x40097000},	/* fetched EPC */
+    };
+
+    any_exc_test = 1;
+    for (unsigned k = 0; k < sizeof(pairs) / sizeof(*pairs); k++)
+    for (int pend = 0; pend < 2; pend++) {
+        psxRegisters before, ref;
+
+        load_words(0x80010000, (const u32[]){pairs[k][0], 0, BEQ(0, 0, -1), 0}, 4);
+        program_pc = 0x80010000;
+        setup_program();
+        jit_setup();
+        mf_fetch_word = pairs[k][1];
+        psxRegs.ptrs.intFetch = mf_fetch;
+        psxRegs.CP0.n.SR = 0x1234;
+        psxRegs.CP0.n.EPC = 0x80012340;
+        psxRegs.next_interupt = 0x40000000;
+        if (pend) {
+            psxRegs.dloadSel = 1;
+            psxRegs.dloadReg[0] = 9;
+            psxRegs.dloadVal[0] = 0x99;
+            psxRegs.dloadReg[1] = 10;
+            psxRegs.dloadVal[1] = 0xaa;
+        }
+        before = psxRegs;
+        execIOne(&psxRegs);
+        ref = psxRegs;
+        psxRegs = before;
+        run_request(&psxRegs, RV32REC_X_COP0);
+        assert(!memcmp(&psxRegs.GPR, &ref.GPR, sizeof(ref.GPR)));
+        assert(!memcmp(&psxRegs.CP0, &ref.CP0, sizeof(ref.CP0)));
+        assert(psxRegs.pc == ref.pc && psxRegs.cycle == ref.cycle
+            && psxRegs.subCycle == ref.subCycle);
+        assert(psxRegs.dloadSel == ref.dloadSel);
+        assert(!memcmp(psxRegs.dloadReg, ref.dloadReg, sizeof(ref.dloadReg)));
+        assert(!memcmp(psxRegs.dloadVal, ref.dloadVal, sizeof(ref.dloadVal)));
+        jit_free();
+        psxInt.Shutdown();
+    }
+    any_exc_test = 0;
+}
+
+/* A load request (an unbuilt slow path or a failed T1 guard) runs the
+   fetched word: a fetch other than the RAM word runs as the interpreter
+   runs it, in both request kinds. */
+static void check_fetch_mismatch(void)
+{
+    static const u32 ram_w = 0x8c880000;	/* lw t0, 0(a0) */
+    static const u32 fetched[] = {
+        0x25290005,	/* addiu t1, t1, 5 */
+        0x8c8a0004,	/* lw t2, 4(a0) */
+        0x8c880000,	/* the RAM word */
+    };
+    static const int reasons[] = {RV32REC_X_EXEC, RV32REC_X_GUARD};
+
+    for (unsigned k = 0; k < sizeof(fetched) / sizeof(*fetched); k++)
+    for (unsigned r = 0; r < 2; r++) {
+        psxRegisters before, ref;
+
+        load_words(0x80010000, (const u32[]){ram_w, 0, BEQ(0, 0, -1), 0}, 4);
+        program_pc = 0x80010000;
+        setup_program();
+        jit_setup();
+        mf_fetch_word = fetched[k];
+        psxRegs.ptrs.intFetch = mf_fetch;
+        psxRegs.next_interupt = 0x40000000;
+        ((u32 *)ram)[0x20000 / 4] = SWAP32(0x11223344);
+        ((u32 *)ram)[0x20004 / 4] = SWAP32(0x55667788);
+        before = psxRegs;
+        execIOne(&psxRegs);
+        ref = psxRegs;
+        psxRegs = before;
+        run_request(&psxRegs, reasons[r]);
+        assert(!memcmp(&psxRegs.GPR, &ref.GPR, sizeof(ref.GPR)));
+        assert(psxRegs.pc == ref.pc && psxRegs.cycle == ref.cycle
+            && psxRegs.subCycle == ref.subCycle);
+        assert(psxRegs.dloadSel == ref.dloadSel);
+        assert(!memcmp(psxRegs.dloadReg, ref.dloadReg, sizeof(ref.dloadReg)));
+        assert(!memcmp(psxRegs.dloadVal, ref.dloadVal, sizeof(ref.dloadVal)));
+        jit_free();
+        psxInt.Shutdown();
+    }
+}
+
+/* A requested word in a step block: a branch with its slot ends a
+   guest branch, shown in branchSeen as after the interpreter, and the
+   state matches one interpreter instruction. A pc whose request is being
+   run is not run again (step_busy_pc). */
+static int sr_force, sr_enters;
+
+/* Generated code entry that once leaves at once with a request for pc */
+static u64 sr_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
+{
+    sr_enters++;
+    if (sr_force) {
+        sr_force = 0;
+        return RV32REC_X_EXEC << 1;
+    }
+    return sim_enter(regs, body, budget, tg, tm);
+}
+
+static unsigned sr_alt;
+static uintptr_t sr_low, sr_high;
+
+/* As sr_enter, sr_alt times in turn at 0x80010000 and 0x80010008, noting
+   the C stack it runs on */
+static u64 sr_alt_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
+{
+    volatile char here;
+    uintptr_t a = (uintptr_t)&here;
+
+    sr_low = a < sr_low ? a : sr_low;
+    sr_high = a > sr_high ? a : sr_high;
+    sr_enters++;
+    if (sr_alt) {
+        sr_alt--;
+        regs->pc = regs->pc == 0x80010000 ? 0x80010008 : 0x80010000;
+        return RV32REC_X_EXEC << 1;
+    }
+    return sim_enter(regs, body, budget, tg, tm);
+}
+
+static int sr_found;
+
+/* As sim_enter; notes whether the block at 0x80010000 is still there */
+static u64 sr_drop_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
+{
+    sr_found = find_block(0x80010000) != NULL;
+    return sim_enter(regs, body, budget, tg, tm);
+}
+
+static int sr_fail_at;
+
+/* Counts entries; with sr_fail_at, the first one leaves at once with a
+   failed T1 guard at 0x80010008, and the next publication fails. */
+static u64 sr_fail_enter(psxRegisters *regs, void *body, s32 budget, u32 tg, u32 tm)
+{
+    (void)body; (void)budget; (void)tg; (void)tm;
+    sr_enters++;
+    assert(sr_fail_at);
+    sr_fail_at = 0;
+    rec_t1_fail[0] = 0x80010000;
+    rec_t1_fail[1] = regs->pc = 0x80010008;
+    publish_left = 1;
+    return RV32REC_X_GUARD << 1;
+}
+
+/* The block at 0x80010000, linked from a block at 0x80010100, and step
+   blocks of its LWL words at 0x80010000 and 0x80010008 */
+static void sr_fail_setup(void)
+{
+    u32 word;
+
+    load_words(0x80010000, (const u32[]){LWL(8, 1, 4), 0, LWL(9, 1, 4), 0,
+        BEQ(0, 0, -1), 0}, 6);
+    load_words(0x80010100, (const u32[]){0x08000000 | (0x80010000 >> 2 & 0x3ffffff), 0}, 2);
+    program_pc = 0x80010000;
+    setup_program();
+    jit_setup();
+    psxRegs.next_interupt = 0x40000000;
+    assert(ram_word(0x80010000, &word) && compile(0x80010000, word));
+    assert(ram_word(0x80010100, &word) && compile(0x80010100, word));
+    psxRegs.pc = 0x80010008;
+    assert(step_body(&psxRegs));
+    psxRegs.pc = 0x80010000;
+    assert(step_body(&psxRegs));
+    publish_failed = 0;
+    sr_enters = 0;
+}
+
+static void check_step_request(void)
+{
+    psxRegisters before, ref;
+
+    load_words(0x80010000, (const u32[]){BEQ(0, 0, 2), ADDIU(9, 9, 5), 0,
+        0, ADDIU(10, 10, 1), BEQ(0, 0, -1), 0}, 7);
+    program_pc = 0x80010000;
+    setup_program();
+    jit_setup();
+    psxRegs.next_interupt = 0x40000000;
+    psxRegs.branchSeen = 0;
+    before = psxRegs;
+    execIOne(&psxRegs);
+    ref = psxRegs;
+    assert(ref.branchSeen);
+    psxRegs = before;
+    step_busy_pc = 0x80010000;
+    assert(!step_request(&psxRegs));
+    assert(psxRegs.pc == before.pc && psxRegs.cycle == before.cycle);
+    step_busy_pc = 1;
+    assert(step_request(&psxRegs) && step_busy_pc == 1);
+    assert(psxRegs.branchSeen);
+    assert(!memcmp(&psxRegs.GPR, &ref.GPR, sizeof(ref.GPR)));
+    assert(psxRegs.pc == ref.pc && psxRegs.cycle == ref.cycle
+        && psxRegs.subCycle == ref.subCycle);
+    jit_free();
+    psxInt.Shutdown();
+
+    /* The step block's exit asks for its own pc again (an LWL, which no C
+       path runs): the second request runs one interpreter instruction,
+       not the step block. */
+    load_words(0x80010000, (const u32[]){LWL(8, 1, 4), 0, BEQ(0, 0, -1), 0}, 4);
+    program_pc = 0x80010000;
+    setup_program();
+    jit_setup();
+    psxRegs.next_interupt = 0x40000000;
+    before = psxRegs;
+    execIOne(&psxRegs);
+    ref = psxRegs;
+    psxRegs = before;
+    rec.enter = sr_enter;
+    sr_force = 1;
+    sr_enters = 0;
+    exec_calls = 0;
+    step_busy_pc = 0x80020000;
+    assert(step_request(&psxRegs) && !sr_force);
+    rec.enter = sim_enter;
+    assert(sr_enters == 1 && exec_calls == 1 && step_busy_pc == 0x80020000);
+    step_busy_pc = 1;
+    assert(!memcmp(&psxRegs.GPR, &ref.GPR, sizeof(ref.GPR)));
+    assert(psxRegs.pc == ref.pc && psxRegs.cycle == ref.cycle
+        && psxRegs.subCycle == ref.subCycle);
+    assert(psxRegs.dloadSel == ref.dloadSel);
+    assert(!memcmp(psxRegs.dloadReg, ref.dloadReg, sizeof(ref.dloadReg)));
+    assert(!memcmp(psxRegs.dloadVal, ref.dloadVal, sizeof(ref.dloadVal)));
+    jit_free();
+    psxInt.Shutdown();
+
+    /* Two request sites in turn, each step block's exit asking for the
+       other: the requests run one after another on the same stack. */
+    load_words(0x80010000, (const u32[]){LWL(8, 1, 4), 0, LWL(9, 1, 4), 0,
+        BEQ(0, 0, -1), 0}, 6);
+    program_pc = 0x80010000;
+    setup_program();
+    jit_setup();
+    psxRegs.next_interupt = 0x40000000;
+    rec.enter = sr_alt_enter;
+    sr_alt = 40;
+    sr_enters = 0;
+    sr_low = UINTPTR_MAX;
+    sr_high = 0;
+    exec_calls = 0;
+    assert(step_request(&psxRegs));
+    rec.enter = sim_enter;
+    assert(sr_enters == 41 && step_busy_pc == 1 && sr_high - sr_low < 256);
+    jit_free();
+    psxInt.Shutdown();
+
+    /* A guard of the block at 0x80010000 failed at its LWL: the block is
+       dropped before the step block runs, which could link back to it. */
+    {
+        u32 word;
+
+        load_words(0x80010000, (const u32[]){LWL(8, 1, 4), 0, BEQ(0, 0, -3), 0}, 4);
+        program_pc = 0x80010000;
+        setup_program();
+        jit_setup();
+        psxRegs.next_interupt = 0x40000000;
+        assert(ram_word(0x80010000, &word) && compile(0x80010000, word));
+        assert(find_block(0x80010000));
+        rec_t1_fail[0] = rec_t1_fail[1] = 0x80010000;
+        t1_fail(0x80010000, 0x80010000);
+        rec.enter = sr_drop_enter;
+        sr_found = -1;
+        run_request(&psxRegs, RV32REC_X_GUARD);
+        rec.enter = sim_enter;
+        assert(sr_found == 0 && !rec_t1_dropping);
+        jit_free();
+        psxInt.Shutdown();
+    }
+
+    /* The drop of a failed T1 block fails to publish: no generated code
+       runs after it, and the request is left at pc for the dispatcher,
+       which runs it once. First before any step block, then before the
+       second one. */
+    for (int second = 0; second < 2; second++) {
+        psxRegisters ref;
+
+        sr_fail_setup();
+        if (!second) {
+            rec_t1_fail[0] = rec_t1_fail[1] = 0x80010000;
+            t1_fail(0x80010000, 0x80010000);
+            publish_left = 1;
+        }
+        before = psxRegs;
+        if (second)
+            before.pc = 0x80010008;
+        rec.enter = sr_fail_enter;
+        sr_fail_at = second;
+        /* Requests handled, not instructions run */
+        exec_calls = 0;
+        run_request(&psxRegs, RV32REC_X_GUARD);
+        rec.enter = sim_enter;
+        assert(sr_enters == (unsigned)second && rec.failed && step_busy_pc == 1);
+        assert(exec_calls == 1u + second);
+        /* Nothing ran: the state is as at the request */
+        assert(!memcmp(&psxRegs.GPR, &before.GPR, sizeof(before.GPR)));
+        assert(psxRegs.pc == before.pc && psxRegs.cycle == before.cycle
+            && psxRegs.subCycle == before.subCycle);
+        assert(psxRegs.dloadSel == before.dloadSel);
+        assert(!memcmp(psxRegs.dloadReg, before.dloadReg, sizeof(before.dloadReg)));
+        assert(!memcmp(psxRegs.dloadVal, before.dloadVal, sizeof(before.dloadVal)));
+        /* One interpreter step from there is the interpreter's result */
+        ref = before;
+        execIOne(&ref);
+        execIOne(&psxRegs);
+        assert(!memcmp(&psxRegs.GPR, &ref.GPR, sizeof(ref.GPR)) && psxRegs.pc == ref.pc);
+        assert(psxRegs.cycle == ref.cycle && psxRegs.subCycle == ref.subCycle);
+        assert(psxRegs.dloadSel == ref.dloadSel);
+        assert(!memcmp(psxRegs.dloadReg, ref.dloadReg, sizeof(ref.dloadReg)));
+        assert(!memcmp(psxRegs.dloadVal, ref.dloadVal, sizeof(ref.dloadVal)));
+        publish_left = 0;
+        publish_failed = 0;
+        jit_free();
+        psxInt.Shutdown();
+    }
+}
+
 static void check_entry(void)
 {
     static const u32 firsts[][2] = {
@@ -7795,7 +9884,7 @@ static void check_entry(void)
         {0x0c004004, ADDU(12, 8, 31)},	/* jal 0x80010010 */
         {ADD(12, 11, 11), 0},	/* overflow: flush */
         {0x00004012, 0},	/* mflo t0 */
-        {0x40096000, 0},	/* mfc0 t1, SR: the interpreter */
+        {0x40096000, 0},	/* mfc0 t1, SR: runs in C */
         /* Branches whose slot reads the pending register through the
            register cache: the condition is old, the slot new. */
         {BEQ(8, 9, 2), SW(8, 0x10, 4)},
@@ -7848,12 +9937,12 @@ static void check_entry(void)
         }
     }
 
-    /* An instruction that needs the interpreter is cached as such until
-       its word changes. */
+    /* An instruction that needs the interpreter (mtc0 zero, BPC; MFC0
+       runs directly) is cached as such until its word changes. */
     {
         u32 word;
 
-        load_words(0x80010000, (const u32[]){0x40096000, BEQ(0, 0, -1), 0}, 3);
+        load_words(0x80010000, (const u32[]){0x40801800, BEQ(0, 0, -1), 0}, 3);
         program_pc = 0x80010000;
         setup_program();
         jit_setup();
@@ -7970,7 +10059,7 @@ static void check_entry(void)
         assert(!step_find(pcs[0]) && step_find(pcs[1]));
         step_at(pcs[2]);
         assert(step_find(pcs[1]) && step_find(pcs[2]));
-        rec.code_ptr = rec.code_end - 1;
+        cursor_skip(0, 0);
         flushes = rec.full_flushes;
         step_at(pcs[0]);
         assert(rec.full_flushes == flushes + 1);
@@ -8119,10 +10208,10 @@ static void check_entry(void)
         run_check(0x80010000, ~0u, NULL);
         any_exc_test = 0;
         prepare = NULL;
-        /* MFC0 runs in the interpreter (its own load then enters the
-           next instruction in a step block); the others in step blocks. */
+        /* MFC0 runs directly in C (its own load then enters the next
+           instruction in a step block); the others in step blocks. */
         if (f == 13)
-            assert(rec.stats.step_int == 1 && rec.stats.steps >= 1);
+            assert(rec.stats.step_int == 0 && rec.stats.steps >= 1);
         else if (f > 13)
             assert(rec.stats.steps >= 1);
         else
@@ -8171,7 +10260,8 @@ static unsigned run_gte(void (*before)(void), unsigned exceptions)
     emit_word(0);
     initial_sr = gte_sr;
     prepare = prepare_gte;
-    gte_calls = cop2_mem_calls = partial_calls = exec_calls = 0;
+    gte_calls = cop2_mem_calls = partial_calls = exec_calls = mvmva_handler_calls = 0;
+    dpcs_handler_calls = 0;
     stall_moves = stall_add_calls = 0;
     load_words(0x80010000, cop2_src, cop2_n);
     run_check(0x80010000, exceptions, before);
@@ -8274,6 +10364,11 @@ static void check_gte_handlers(void)
         rec_budget = 0x12345;
         none += !gteGetHandler(code);
         cop2_cmd(&psxRegs, code, n, gte_select(code));
+        if (memcmp(&psxRegs.CP2, &expected.CP2, sizeof(expected.CP2)))
+            for (unsigned j = 0; j < 64; j++)
+                if (((u32 *)&psxRegs.CP2)[j] != ((u32 *)&expected.CP2)[j])
+                    fprintf(stderr, "CP2[%u] got %08x expected %08x\n", j,
+                        ((u32 *)&psxRegs.CP2)[j], ((u32 *)&expected.CP2)[j]);
         assert(!memcmp(&psxRegs.CP2, &expected.CP2, sizeof(expected.CP2)));
         assert(psxRegs.cycle == expected.cycle && psxRegs.subCycle == expected.subCycle);
         assert(psxRegs.gteBusyCycle == expected.gteBusyCycle);
@@ -8525,7 +10620,9 @@ static void check_gte_nclip(void)
    between. The second's results are stored. Cases: edges of the
    projection (Q at 0xffff, 0x10000 and the divide overflow, OFX/OFY and
    DQB at the 32-bit limits, IR at +-0x8000, SZ3, SX/SY and IR0 clamps),
-   matrices and TR at and past their ranges, then random states. */
+   matrices and TR at and past their ranges, DQA and DQB at and past
+   theirs, alone after a case that recorded them (dq), then random
+   states. */
 struct rtps_case {
 	s16 m[9];
 	s32 tr[3], of[2];
@@ -8533,12 +10630,238 @@ struct rtps_case {
 	s16 dqa;
 	s32 dqb;
 	s16 v[3];
-	/* MVMVA rotation without translation before the second RTPS: it
-	   records only the matrix range bit */
+	/* 1: MVMVA rotation without translation before the second RTPS: it
+	   records only the matrix range bit. 2 (dq): CTC2 to DQA and DQB
+	   only, the rest stays from the case before. */
 	u8 mv;
 };
 
 static void rtps_case_emit(const struct rtps_case *c, u32 seed, unsigned k)
+{
+	u32 s = seed;
+
+	if (c->mv != 2) {
+		for (unsigned j = 0; j < 4; j++) {
+			emit_li(8, (u32)(u16)c->m[2 * j + 1] << 16 | (u16)c->m[2 * j]);
+			emit_word(CTC2(8, j));
+		}
+		emit_li(8, (u16)c->m[8]);
+		emit_word(CTC2(8, 4));
+		for (unsigned j = 0; j < 3; j++) {
+			emit_li(8, c->tr[j]);
+			emit_word(CTC2(8, 5 + j));
+		}
+		emit_li(8, c->of[0]);
+		emit_word(CTC2(8, 24));
+		emit_li(8, c->of[1]);
+		emit_word(CTC2(8, 25));
+		emit_li(8, c->h);
+		emit_word(CTC2(8, 26));
+	}
+	emit_li(8, (u32)(s32)c->dqa);
+	emit_word(CTC2(8, 27));
+	emit_li(8, c->dqb);
+	emit_word(CTC2(8, 28));
+	emit_li(8, gte_rand(&s));
+	emit_word(MTC2(8, 0));
+	emit_li(8, gte_rand(&s));
+	emit_word(MTC2(8, 1));
+	emit_word(RTPS);
+	emit_li(8, (u32)(u16)c->v[1] << 16 | (u16)c->v[0]);
+	emit_word(MTC2(8, 0));
+	emit_li(8, (u32)(u16)c->v[2] | gte_rand(&s) << 16);
+	emit_word(MTC2(8, 1));
+	for (unsigned r = 12; r <= 19; r++) {
+		if (r == 15)
+			continue;
+		emit_li(8, gte_rand(&s));
+		emit_word(MTC2(8, r));
+	}
+	if (c->mv == 1)
+		emit_word(GTE(1u << 19 | 3u << 13, 0x12));
+	emit_word(RTPS);
+	static const u8 out[] = { 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 24, 25, 26, 27 };
+	for (unsigned j = 0; j < sizeof(out); j++) {
+		emit_word(MFC2(2, out[j]));
+		emit_word(SW(2, 64 * k + 4 * j, 4));
+	}
+	emit_word(CFC2(3, 31));
+	emit_word(SW(3, 64 * k + 60, 4));
+}
+
+/* A value in [lo, hi]; any s32 for the whole range */
+static s32 rtps_pick(u32 *s, s32 lo, s32 hi)
+{
+	u32 n = (u32)hi - (u32)lo + 1;
+
+	return (s32)((u32)lo + (n ? gte_rand(s) % n : gte_rand(s)));
+}
+
+/* DPCS (sf = 1) through the one-copy routine (lm = 0) or the handler
+   (lm = 1, or FC out of [-2^30, 2^30)), as the interpreter: FC, IR0, IR,
+   RGB and FLAG edges. Each case writes FC with CTC2, which clears the
+   known FC range (bit 5), so the routine checks it again; a case may
+   keep the FC of the one before (keep), which uses the known bit. */
+struct dpcs_case {
+	s32 fc[3];
+	u32 rgbc;
+	s16 ir0, ir[3];
+	u8 lm, keep;
+	/* An MVMVA with a small rotation matrix first: it sets the matrix
+	   known bit (0), not FC's (5) */
+	u8 mv;
+};
+
+static void dpcs_case_emit(const struct dpcs_case *c, u32 seed, unsigned k)
+{
+	u32 s = seed;
+
+	if (!c->keep)
+		for (unsigned j = 0; j < 3; j++) {
+			emit_li(8, c->fc[j]);
+			emit_word(CTC2(8, 21 + j));
+		}
+	emit_li(8, c->rgbc);
+	emit_word(MTC2(8, 6));
+	emit_li(8, (u32)(s32)c->ir0);
+	emit_word(MTC2(8, 8));
+	for (unsigned j = 0; j < 3; j++) {
+		emit_li(8, (u32)(s32)c->ir[j]);
+		emit_word(MTC2(8, 9 + j));
+	}
+	for (unsigned r = 20; r <= 22; r++) {
+		emit_li(8, gte_rand(&s));
+		emit_word(MTC2(8, r));
+	}
+	if (c->mv) {
+		for (unsigned j = 0; j < 5; j++) {
+			emit_li(8, j == 4 ? 0x1000 : j % 2 ? 0 : 0x1000);
+			emit_word(CTC2(8, j));
+		}
+		emit_word(GTE(1u << 19 | 3u << 13, 0x12));
+		emit_li(8, (u32)(s32)c->ir0);
+		emit_word(MTC2(8, 8));
+		for (unsigned j = 0; j < 3; j++) {
+			emit_li(8, (u32)(s32)c->ir[j]);
+			emit_word(MTC2(8, 9 + j));
+		}
+	}
+	emit_word(GTE(1u << 19 | (u32)c->lm << 10, 0x10));
+	static const u8 out[] = { 8, 9, 10, 11, 20, 21, 22, 25, 26, 27 };
+	for (unsigned j = 0; j < sizeof(out); j++) {
+		emit_word(MFC2(2, out[j]));
+		emit_word(SW(2, 64 * k + 4 * j, 4));
+	}
+	emit_word(CFC2(2, 31));
+	emit_word(SW(2, 64 * k + 4 * sizeof(out), 4));
+}
+
+static int dpcs_fc_small(const s32 *fc)
+{
+	for (unsigned j = 0; j < 3; j++)
+		if (fc[j] < -0x40000000 || fc[j] >= 0x40000000)
+			return 0;
+	return 1;
+}
+
+static void check_gte_dpcs(void)
+{
+	static const struct dpcs_case edge[] = {
+		/* plain */
+		{{0x800, 0x400, 0x200}, 0x20804020, 0x800, {100, -100, 0}, 0, 0, 0},
+		/* the same FC: the known range, no check */
+		{{0x800, 0x400, 0x200}, 0x3f102030, 0x1000, {0, 0, 0}, 0, 1, 0},
+		/* IR0 edges */
+		{{0x1000, -0x1000, 0}, 0xff808000, 0, {1, 2, 3}, 0, 0, 0},
+		{{0x1000, -0x1000, 0}, 0x00ffff00, 0x7fff, {1, 2, 3}, 0, 0, 0},
+		{{0x1000, -0x1000, 0}, 0x00ffff00, -0x8000, {1, 2, 3}, 0, 0, 0},
+		{{0x1000, -0x1000, 0}, 0x00010203, -1, {1, 2, 3}, 0, 0, 0},
+		/* FC at the range ends (native) */
+		{{0x3fffffff, -0x40000000, 0}, 0x00ffffff, 0x1000, {0, 0, 0}, 0, 0, 0},
+		{{-0x40000000, 0x3fffffff, 0x3fffffff}, 0x00000000, 0x0800, {0, 0, 0}, 0, 0, 0},
+		/* FC out of range (the handler); then back in range */
+		{{0x40000000, 0, 0}, 0x00808080, 0x800, {0, 0, 0}, 0, 0, 0},
+		{{0, -0x40000001, 0}, 0x00808080, 0x800, {0, 0, 0}, 0, 0, 0},
+		{{0x7fffffff, (s32)0x80000000, 0x12345678}, 0x00ff00ff, 0x7fff, {0, 0, 0}, 0, 0, 0},
+		{{0x100, 0x100, 0x100}, 0x00808080, 0x800, {0, 0, 0}, 0, 0, 0},
+		/* IR clamps in both steps, RGB 0 and 0xff */
+		{{0x10000, -0x10000, 0x8000}, 0x00000000, 0x1000, {0, 0, 0}, 0, 0, 0},
+		{{0x7ff0, -0x8010, 0x80ff}, 0x0000ff00, 0x0400, {0, 0, 0}, 0, 0, 0},
+		{{0x3fffffff, 0x3fffffff, 0x3fffffff}, 0x00ffffff, 0x7fff, {0, 0, 0}, 0, 0, 0},
+		{{-0x40000000, -0x40000000, -0x40000000}, 0x00ffffff, -0x8000, {0, 0, 0}, 0, 0, 0},
+		/* the matrix known bit set by an MVMVA, FC out of range and in */
+		{{0x40000000, 0x100, 0x100}, 0x00808080, 0x800, {1, 2, 3}, 0, 0, 1},
+		{{0x100, 0x100, 0x100}, 0x00808080, 0x800, {1, 2, 3}, 0, 0, 1},
+		/* lm = 1: the handler */
+		{{0x800, -0x800, 0}, 0x00808080, 0x800, {0, 0, 0}, 1, 0, 0},
+		{{0x10000, -0x10000, 0}, 0x00ffffff, 0x1000, {0, 0, 0}, 1, 0, 0},
+	};
+	enum { EDGES = sizeof(edge) / sizeof(*edge), CASES = 9 * 24 };
+	u32 seed = 0x2545f491;
+	unsigned routine = 0, handler = 0, want_routine = 0, want_handler = 0;
+	struct dpcs_case last;
+
+	memset(&last, 0, sizeof(last));
+
+	for (unsigned b = 0; b < CASES / 9; b++) {
+		disable_stalls = b & 1;
+		unsigned batch_mvs = 0;
+
+		cop2_n = 0;
+		emit_word(LUI(4, 0x8002));
+		for (unsigned k = 0; k < 9; k++) {
+			unsigned i = 9 * b + k;
+			struct dpcs_case c;
+
+			if (i < EDGES)
+				c = edge[i];
+			else {
+				for (unsigned j = 0; j < 3; j++) {
+					unsigned r = gte_rand(&seed) % 4;
+
+					c.fc[j] = r == 0 ? (s32)gte_rand(&seed) : r == 1
+						? rtps_pick(&seed, -0x40000000, 0x3fffffff)
+						: rtps_pick(&seed, -0x2000, 0x2000);
+					c.ir[j] = (s16)gte_rand(&seed);
+				}
+				c.rgbc = gte_rand(&seed);
+				c.ir0 = gte_rand(&seed) % 2 ? (s16)gte_rand(&seed) : (s16)rtps_pick(&seed, 0, 0x1000);
+				c.lm = gte_rand(&seed) % 8 == 0;
+				c.keep = k && gte_rand(&seed) % 4 == 0;
+				c.mv = gte_rand(&seed) % 6 == 0;
+			}
+			if (c.keep)
+				memcpy(c.fc, k ? last.fc : c.fc, sizeof(c.fc));
+			if (!k)
+				c.keep = 0;
+			dpcs_case_emit(&c, gte_rand(&seed), k);
+			batch_mvs += c.mv;
+			if (!c.lm && rtps_on) {
+				want_routine++;
+				want_handler += !dpcs_fc_small(c.fc);
+			} else
+				want_handler++;
+			last = c;
+		}
+		stop_cycle = 60000;
+		gte_direct_calls = 0;
+		contract_calls[RV32_CALL_DPCS] = 0;
+		assert(run_gte(NULL, 0) == 9 + batch_mvs);
+		routine += contract_calls[RV32_CALL_DPCS];
+		/* MVMVA calls its handler without the routine (rtps off) */
+		handler += gte_direct_calls - (rtps_on ? mvmva_handler_calls : batch_mvs);
+	}
+	printf("dpcs: %u commands, %u in the routine, %u through the handler\n", CASES, routine, handler);
+	assert(routine == want_routine && handler == want_handler);
+	assert(!rtps_on || routine > 0);
+}
+
+/* RTPT (sf = 1, lm 0 and 1) through the routine, against the
+   interpreter: edges, MAC3 = 2 VZ at 0x7ffe-0x8002 on each vertex in
+   turn (FLAG bit 22 from one vertex), DQA and DQB at and past their
+   ranges, then random states as gte_rtps. */
+static void rtpt_case_emit(const struct rtps_case *c, const s16 v[3][3], u32 lm, u32 seed,
+			   unsigned k)
 {
 	u32 s = seed;
 
@@ -8562,24 +10885,19 @@ static void rtps_case_emit(const struct rtps_case *c, u32 seed, unsigned k)
 	emit_word(CTC2(8, 27));
 	emit_li(8, c->dqb);
 	emit_word(CTC2(8, 28));
-	emit_li(8, gte_rand(&s));
-	emit_word(MTC2(8, 0));
-	emit_li(8, gte_rand(&s));
-	emit_word(MTC2(8, 1));
-	emit_word(RTPS);
-	emit_li(8, (u32)(u16)c->v[1] << 16 | (u16)c->v[0]);
-	emit_word(MTC2(8, 0));
-	emit_li(8, (u32)(u16)c->v[2] | gte_rand(&s) << 16);
-	emit_word(MTC2(8, 1));
+	for (unsigned j = 0; j < 3; j++) {
+		emit_li(8, (u32)(u16)v[j][1] << 16 | (u16)v[j][0]);
+		emit_word(MTC2(8, 2 * j));
+		emit_li(8, (u32)(u16)v[j][2] | gte_rand(&s) << 16);
+		emit_word(MTC2(8, 2 * j + 1));
+	}
 	for (unsigned r = 12; r <= 19; r++) {
 		if (r == 15)
 			continue;
 		emit_li(8, gte_rand(&s));
 		emit_word(MTC2(8, r));
 	}
-	if (c->mv)
-		emit_word(GTE(1u << 19 | 3u << 13, 0x12));
-	emit_word(RTPS);
+	emit_word(GTE(1u << 19 | lm << 10, 0x30));
 	static const u8 out[] = { 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 24, 25, 26, 27 };
 	for (unsigned j = 0; j < sizeof(out); j++) {
 		emit_word(MFC2(2, out[j]));
@@ -8589,12 +10907,305 @@ static void rtps_case_emit(const struct rtps_case *c, u32 seed, unsigned k)
 	emit_word(SW(3, 64 * k + 60, 4));
 }
 
-/* A value in [lo, hi]; any s32 for the whole range */
-static s32 rtps_pick(u32 *s, s32 lo, s32 hi)
+static void check_gte_rtpt(void)
 {
-	u32 n = (u32)hi - (u32)lo + 1;
+	static const s16 z[] = { 0x3fff, 0x4000, 0x4001, 0x3ffe };
+	/* DQA, DQB: MAC0 past the 32-bit limits, at and past the ranges */
+	static const s32 dq[8][2] = {
+		{32767, 0x7ffffff0}, {-32768, (s32)0x80000000}, {0x3fff, 0x3fffffff},
+		{-0x4000, -0x40000000}, {0x4000, 0}, {0, 0x40000000}, {-0x4001, -0x40000001},
+		{-100, 0x1400000},
+	};
+	enum { CASES = 9 * 24 };
+	u32 seed = 0x2545f491;
+	unsigned routine = 0, handler = 0, n = 0;
 
-	return (s32)((u32)lo + (n ? gte_rand(s) % n : gte_rand(s)));
+	for (int stalls = 0; stalls < 2; stalls++)
+		for (unsigned b = 0; b < CASES / 9; b++) {
+			disable_stalls = (b + stalls) & 1;
+			cop2_n = 0;
+			emit_word(LUI(4, 0x8002));
+			for (unsigned k = 0; k < 9; k++) {
+				unsigned i = 9 * b + k;
+				struct rtps_case c = {{4096, 0, 0, 0, 4096, 0, 0, 0, 8192}, {0, 0, 0}, {0, 0}, 0x100,
+						      1, 0, {0, 0, 0}, 0};
+				s16 v[3][3];
+				u32 lm = i & 1;
+
+				if (i < 64 && !stalls) {
+					/* MAC3 = 2 VZ: 0x7ffc-0x8002, one pattern per vertex */
+					for (unsigned j = 0; j < 3; j++) {
+						v[j][0] = (s16)(10 * j - 7);
+						v[j][1] = (s16)(5 - 3 * j);
+						v[j][2] = z[(i >> (1 + 2 * j)) & 3];
+					}
+				} else if (i < 72 && !stalls) {
+					for (unsigned j = 0; j < 3; j++) {
+						v[j][0] = (s16)(10 * j - 7);
+						v[j][1] = (s16)(5 - 3 * j);
+						v[j][2] = (s16)(0x1000 + j);
+					}
+					c.dqa = (s16)dq[i - 64][0];
+					c.dqb = dq[i - 64][1];
+				} else {
+					s32 mlim = gte_rand(&seed) % 8 ? 16383 : 32767;
+					s32 tlim = gte_rand(&seed) % 8 ? 0x3fffffff : 0x7fffffff;
+
+					for (unsigned j = 0; j < 9; j++)
+						c.m[j] = (s16)rtps_pick(&seed, -mlim - 1, mlim);
+					for (unsigned j = 0; j < 3; j++)
+						c.tr[j] = gte_rand(&seed) % 2 ? rtps_pick(&seed, -tlim - 1, tlim)
+							: rtps_pick(&seed, -70000, 70000);
+					for (unsigned j = 0; j < 2; j++)
+						c.of[j] = gte_rand(&seed) % 4 ? rtps_pick(&seed, -0x4000000, 0x4000000)
+							: (s32)gte_rand(&seed);
+					c.h = gte_rand(&seed) % 2 ? (u16)gte_rand(&seed) : (u16)rtps_pick(&seed, 100, 1000);
+					c.dqa = gte_rand(&seed) % 4 ? (s16)rtps_pick(&seed, -0x4000, 0x3fff)
+						: (s16)gte_rand(&seed);
+					c.dqb = gte_rand(&seed) % 2 ? (s32)gte_rand(&seed)
+						: rtps_pick(&seed, -0x1000000, 0x1000000);
+					for (unsigned j = 0; j < 3; j++)
+						for (unsigned e = 0; e < 3; e++)
+							v[j][e] = gte_rand(&seed) % 2 ? (s16)gte_rand(&seed)
+								: (s16)rtps_pick(&seed, -2000, 2000);
+				}
+				rtpt_case_emit(&c, v, lm, gte_rand(&seed), k);
+			}
+			stop_cycle = 60000;
+			gte_direct_calls = 0;
+			contract_calls[RV32_CALL_RTPT] = 0;
+			run_gte(NULL, 0);
+			routine += contract_calls[RV32_CALL_RTPT];
+			handler += gte_direct_calls;
+			n += 9;
+		}
+	/* Each RTPT ran in the routine (with rtps on), the handler only for
+	   states the routine does not take */
+	if (rtps_on)
+		assert(routine == n && handler < n);
+	else
+		assert(!routine);
+	printf("rtpt: %u commands, %u through the handler\n", n, handler);
+	disable_stalls = 0;
+}
+
+/* rv32rec_gte_known groups (rv32rec_gte_group()) against the interpreter:
+   each program leaves a range known, then a CTC2 puts it out of range
+   (row sums past 32 bits) before the next command. The CTC2 sits in a
+   delay slot or at a join (both branch ways), or in the light group;
+   commands also run with only part of a group known (MVMVA records the
+   matrix and vector, not OF or DQ), and DPCS after RTPS knows byte 0. */
+static void gk_ctc2(unsigned reg, u32 v)
+{
+	emit_li(8, v);
+	emit_word(CTC2(8, reg));
+}
+
+static void gk_mtc2(unsigned reg, u32 v)
+{
+	emit_li(8, v);
+	emit_word(MTC2(8, reg));
+}
+
+/* Small matrices and vectors; V0 = (-0x8000, -0x8000, 0) */
+static void gk_base(void)
+{
+	static const u32 c[29] = {
+		0x1000, 0, 0x1000, 0, 0x1000, 10, 20, 1000,
+		0x800, 0, 0x800, 0, 0x800, 30, 40, 50,
+		0x400, 0, 0x400, 0, 0x400, 60, 70, 80,
+		160 << 16, 120 << 16, 200, (u32)-100, 0x1400000,
+	};
+
+	cop2_n = 0;
+	emit_word(LUI(4, 0x8002));
+	for (unsigned r = 0; r < 29; r++)
+		gk_ctc2(r, c[r]);
+	gk_mtc2(0, 0x80008000);
+	gk_mtc2(1, 0);
+}
+
+/* gk_base() for RTPS only (control registers 0-7, 24-28) after a first
+   branch (the first entry has no budget, see gte_start()): the rest is
+   one block, where branches join inside */
+static void gk_rtps_base(void)
+{
+	static const u8 r[] = { 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28 };
+	static const u32 c[] = { 0x1000, 0, 0x1000, 0, 0x1000, 10, 20, 1000,
+		160 << 16, 120 << 16, 200, (u32)-100, 0x1400000 };
+
+	cop2_n = 0;
+	emit_word(BEQ(0, 0, 1));
+	emit_word(0);
+	emit_word(LUI(4, 0x8002));
+	for (unsigned k = 0; k < sizeof(r); k++)
+		gk_ctc2(r[k], c[k]);
+	gk_mtc2(0, 0x80008000);
+	gk_mtc2(1, 0);
+}
+
+#define GK_MVMVA(mx, cv)	GTE(1u << 19 | (u32)(mx) << 17 | (u32)(cv) << 13, 0x12)
+#define GK_RTPT	0x4a280030
+#define GK_DPCS	GTE(1u << 19, 0x10)
+
+static void check_gte_known(void)
+{
+	unsigned handler = 0;
+
+	stop_cycle = 60000;
+	/* A CTC2 in a delay slot, the branch taken or not */
+	for (unsigned taken = 0; taken < 2; taken++) {
+		gk_base();
+		emit_word(RTPS);
+		emit_li(12, 0x80008000);
+		/* 0x1234 from RAM (run_check()): not a constant at translation */
+		emit_word(LW(13, 0, 4));
+		emit_word(0);
+		if (taken)
+			emit_word(ADDIU(13, 13, -0x1234));
+		emit_word(BEQ(13, 0, 2));
+		emit_word(CTC2(12, 0));
+		emit_word(RTPS);
+		emit_word(RTPS);
+		handler += run_gte(NULL, 0);
+	}
+	/* The light group: its matrix, then BK out of range after MVMVA;
+	   a rotation CTC2 between keeps it */
+	for (unsigned k = 0; k < 2; k++) {
+		gk_base();
+		emit_word(GK_MVMVA(1, 1));
+		gk_ctc2(0, 0x1000);
+		if (k)
+			gk_ctc2(13, 0x7fffffff);
+		else
+			gk_ctc2(8, 0x80008000);
+		emit_word(GK_MVMVA(1, 1));
+		handler += run_gte(NULL, 0);
+	}
+	/* The vector of the site: TR or BK out of range, the matrix small */
+	for (unsigned cv = 0; cv < 2; cv++) {
+		gk_base();
+		gk_ctc2(5 + 8 * cv, 0x7fffffff);
+		gk_mtc2(0, 0x10001000);
+		gk_mtc2(1, 0x1000);
+		emit_word(GK_MVMVA(cv, cv));
+		handler += run_gte(NULL, 0);
+	}
+	/* MVMVA records the rotation matrix and TR; DQB out of range for
+	   RTPS and RTPT (MAC0 past 32 bits), then OFX for RTPS */
+	for (unsigned k = 0; k < 3; k++) {
+		gk_base();
+		if (k < 2) {
+			gk_ctc2(27, 0x7fff);
+			gk_ctc2(28, 0x7fff0000);
+		} else
+			gk_ctc2(24, 0x7fffffff);
+		gk_mtc2(0, 0x00100010);
+		gk_mtc2(2, 0x00200020);
+		gk_mtc2(4, 0x00300030);
+		emit_word(GK_MVMVA(0, 0));
+		emit_word(k == 1 ? GK_RTPT : RTPS);
+		handler += run_gte(NULL, 0);
+	}
+	/* DPCS after RTPS (byte 0 known), FC out of range (FC - (R << 4)
+	   past 32 bits) */
+	gk_base();
+	emit_word(RTPS);
+	gk_ctc2(21, 0x80000000);
+	gk_mtc2(6, 0x00808080);
+	gk_mtc2(8, 0x1000);
+	emit_word(GK_DPCS);
+	handler += run_gte(NULL, 0);
+	/* A join after a CTC2 to the same group: the branch way reaches it
+	   with the range RTPS recorded; the join stays in the block */
+	for (unsigned taken = 0; taken < 2; taken++) {
+		unsigned join;
+
+		gk_rtps_base();
+		/* 0x1234 from RAM (run_check()): not a constant at translation */
+		emit_word(LW(13, 0, 4));
+		emit_word(0);
+		if (taken)
+			emit_word(ADDIU(13, 13, -0x1234));
+		emit_word(RTPS);
+		emit_li(10, 0x1000);
+		emit_li(12, 0x80008000);
+		emit_word(BEQ(13, 0, 2));
+		emit_word(0);
+		emit_word(CTC2(10, 1));
+		join = cop2_n;
+		emit_word(CTC2(12, 0));
+		emit_word(RTPS);
+		handler += run_gte(NULL, 0);
+		assert(!find_block(0x80010000 + 4 * join));
+	}
+	/* RTPS in a delay slot (the branch not taken) records the range;
+	   the CTC2 after it clears it again */
+	gk_rtps_base();
+	emit_word(LW(13, 0, 4));
+	emit_word(0);
+	emit_li(12, 0x80008000);
+	emit_word(BEQ(13, 0, 3));
+	emit_word(RTPS);
+	emit_word(CTC2(12, 0));
+	emit_word(RTPS);
+	emit_word(0);
+	handler += run_gte(NULL, 0);
+	/* The rows in q4-q6 do not outlive an entry: RTPS (RTPT), then a
+	   request (MFC0, the dispatcher and a new entry), then the same
+	   command with the ranges still known */
+	pie_scramble = 1;
+	for (unsigned t = 0; t < 2; t++) {
+		gk_rtps_base();
+		gk_mtc2(0, 0x00400020);
+		gk_mtc2(1, 0x0100);
+		gk_mtc2(2, 0x00200040);
+		gk_mtc2(3, 0x0200);
+		gk_mtc2(4, 0x00300030);
+		gk_mtc2(5, 0x0300);
+		emit_word(t ? GK_RTPT : RTPS);
+		emit_word(0x40026000);	/* mfc0 v0, SR */
+		emit_word(0);
+		emit_word(t ? GK_RTPT : RTPS);
+		handler += run_gte(NULL, 0);
+	}
+	pie_scramble = 0;
+	/* Each MVMVA routine entry's slow tail (sf, lm, v, cv): matrices out
+	   of range, results stored */
+	for (unsigned mx = 0; mx < 3; mx++) {
+		unsigned k = 0;
+
+		gk_base();
+		for (unsigned r = 0; r < 5; r++)
+			gk_ctc2(8 * mx + r, r & 1 ? 0xc0004000 : 0x4000c000);
+		gk_mtc2(0, 0x7000f000);
+		gk_mtc2(1, 0x0300);
+		gk_mtc2(2, 0x90002000);
+		gk_mtc2(3, 0x8100);
+		gk_mtc2(4, 0x10007fff);
+		gk_mtc2(5, 0x0800);
+		gk_mtc2(9, 0x4000);
+		gk_mtc2(10, (u32)-0x6000);
+		gk_mtc2(11, 0x2000);
+		for (unsigned sf = 0; sf < 2; sf++)
+			for (unsigned lm = 0; lm < 2; lm++)
+				for (unsigned v = 0; v < 4; v++)
+					for (unsigned cv = 0; cv < 4; cv++, k++) {
+						static const u8 out[] = { 9, 10, 11, 25, 26, 27 };
+
+						if (cv == 2)
+							continue;
+						emit_word(GTE(sf << 19 | mx << 17 | v << 15 | cv << 13 | lm << 10, 0x12));
+						for (unsigned j = 0; j < sizeof(out); j++) {
+							emit_word(MFC2(2, out[j]));
+							emit_word(SW(2, 32 * k + 4 * j, 4));
+						}
+						emit_word(CFC2(3, 31));
+						emit_word(SW(3, 32 * k + 28, 4));
+					}
+		handler += run_gte(NULL, 0);
+	}
+	printf("gte_known: %u handler calls\n", handler);
 }
 
 static void check_gte_rtps(void)
@@ -8643,6 +11254,22 @@ static void check_gte_rtps(void)
 		/* The same with a TR whose row sum wraps in 32 bits */
 		{{4096, 0, 0, 0, 4096, 0, 0, 0, 4096}, {0x7fffff00, -0x7fffff00, 1000}, {0, 0}, 200, 1, 0,
 		 {32767, -32768, 3}, 1},
+		/* DQ in range (known), then DQA, DQB alone with MAC0 past
+		   the 32-bit limits (cases 22-26, one batch) */
+		{{4096, 0, 0, 0, 4096, 0, 0, 0, 4096}, {0, 0, 300}, {160 << 16, 120 << 16}, 200,
+		 -100, 0x1400000, {100, -50, 0}, 0},
+		{{0}, {0}, {0}, 0, 32767, 0x7ffffff0, {100, -50, 0}, 2},
+		{{4096, 0, 0, 0, 4096, 0, 0, 0, 4096}, {0, 0, 300}, {160 << 16, 120 << 16}, 200,
+		 -100, 0x1400000, {100, -50, 0}, 0},
+		{{0}, {0}, {0}, 0, -32768, (s32)0x80000000, {100, -50, 0}, 2},
+		{{0}, {0}, {0}, 0, 0x3fff, 0x3fffffff, {100, -50, 0}, 2},
+		/* DQA, DQB at the range ends (cases 27-31, one batch) */
+		{{4096, 0, 0, 0, 4096, 0, 0, 0, 4096}, {0, 0, 300}, {160 << 16, 120 << 16}, 200,
+		 -0x4000, -0x40000000, {100, -50, 0}, 0},
+		{{0}, {0}, {0}, 0, 0x4000, 0, {100, -50, 0}, 2},
+		{{0}, {0}, {0}, 0, 0, 0x40000000, {100, -50, 0}, 2},
+		{{0}, {0}, {0}, 0, -0x4001, -0x40000001, {100, -50, 0}, 2},
+		{{0}, {0}, {0}, 0, 0x3fff, 0x3fffffff, {100, -50, 0}, 2},
 	};
 	enum { EDGES = sizeof(edge) / sizeof(*edge), CASES = 9 * 40 };
 	u32 seed = 0x6b8b4567;
@@ -8675,14 +11302,15 @@ static void check_gte_rtps(void)
 						c.of[j] = gte_rand(&seed) % 4 ? rtps_pick(&seed, -0x4000000, 0x4000000)
 							: (s32)gte_rand(&seed);
 					c.h = gte_rand(&seed) % 2 ? (u16)gte_rand(&seed) : (u16)rtps_pick(&seed, 100, 1000);
-					c.dqa = (s16)gte_rand(&seed);
+					c.dqa = gte_rand(&seed) % 4 ? (s16)rtps_pick(&seed, -0x4000, 0x3fff)
+						: (s16)gte_rand(&seed);
 					c.dqb = gte_rand(&seed) % 2 ? (s32)gte_rand(&seed) : rtps_pick(&seed, -0x1000000, 0x1000000);
 					for (unsigned j = 0; j < 3; j++)
 						c.v[j] = gte_rand(&seed) % 2 ? (s16)gte_rand(&seed) : (s16)rtps_pick(&seed, -2000, 2000);
 					c.mv = gte_rand(&seed) % 8 == 0;
 				}
 				rtps_case_emit(&c, gte_rand(&seed), k);
-				batch_mvs += c.mv;
+				batch_mvs += c.mv == 1;
 			}
 			stop_cycle = 60000;
 			gte_direct_calls = 0;
@@ -8691,12 +11319,15 @@ static void check_gte_rtps(void)
 			assert(run_gte(NULL, 0) == 18 + batch_mvs);
 			routine += contract_calls[RV32_CALL_RTPS];
 			/* MVMVA calls its handler too */
-			handler += gte_direct_calls - batch_mvs;
+			handler += gte_direct_calls - (rtps_on ? mvmva_handler_calls : batch_mvs);
 			mvs += batch_mvs;
 		}
-	/* Each RTPS ran in the routine; about half took the handler. */
+	/* Each RTPS ran in the routine; 820 with this seed took the handler:
+	   the matrix or TR out of range, or OFX/OFY, DQB out of [-2^30, 2^30)
+	   or DQA out of [-2^14, 2^14), which the routine checks before any
+	   output. */
 	if (rtps_on)
-		assert(routine == 4 * CASES && handler >= 2 * CASES && handler < 3 * CASES);
+		assert(routine == 4 * CASES && handler == 820);
 	else
 		assert(!routine && handler == 4 * CASES);
 	printf("rtps: %u commands (%u after an MVMVA), %u through the handler; routine %u bytes\n", 4 * CASES, mvs, handler,
@@ -8759,7 +11390,7 @@ static void check_rtps_trace(const char *path, int kept)
    past room keep a canary. */
 static void check_shared_room(void)
 {
-    static u8 buf[8192];
+    static u8 buf[32768];
     int saved = rtps_on;
 
     for (int on = 1; on >= 0; on--) {
@@ -8873,7 +11504,9 @@ static void check_gte_nf(void)
         stop_cycle = 20000;
         /* MFC2 then a command in its load delay slot runs as a request. */
         assert(run_gte(NULL, 0) == 3);
-        assert(gte_nf_calls == (nf_on ? 2 : 0));
+        /* Native MVMVA (rtps_on) gives FLAG exactly: fewer handler runs */
+        assert(rtps_on ? gte_nf_calls <= (nf_on ? 2u : 0u)
+            : gte_nf_calls == (nf_on ? 2u : 0u));
         /* Each barrier keeps FLAG live. */
         for (unsigned k = 0; k < sizeof(barrier) / sizeof(*barrier); k++) {
             cop2_n = 0;
@@ -8972,7 +11605,8 @@ static void check_gte_nf(void)
             stop_cycle = 40000;
             run_gte(NULL, 0);
 #if RV32REC_INSN_ROOM >= 384
-            assert(gte_nf_calls == (nf_on && len < 100 ? 1 : 0));
+            assert(rtps_on ? gte_nf_calls <= (nf_on && len < 100 ? 1u : 0u)
+                : gte_nf_calls == (nf_on && len < 100 ? 1u : 0u));
 #endif
         }
     }
@@ -9325,7 +11959,7 @@ static void check_busy_retry(void)
         gte_start();
         emit_word(LUI(8, 0x1f80));
         emit_word(GTE(0, 0x16));	/* NCDT, 44 cycles */
-        emit_word(LW(11, p ? 0x1074 : 0x1040, 8));	/* I/O: a stub */
+        emit_word(LW(11, p ? 0x1044 : 0x1040, 8));	/* I/O: a stub */
         emit_word(MFC2(12, 24));
         run_gte(NULL, 0);
         assert(RV32REC_SLOW_MAX > 48 ? rec.builds && !rec.build_retries
@@ -9643,7 +12277,9 @@ static void check_gte_join(void)
        below 0x4000, 8 cycles pass (left = 0); from 0x4000, 9 pass (busy 1
        cycle past). A call shows which by busy before and after it; the
        threshold may skip the call when busy is past. 16 start fractions
-       give 4 and 12 per way. */
+       give 4 and 12 per way. Where the phase check has the command's busy
+       (way B), busy - now is at most 0 whatever the fraction, so no check
+       is emitted. */
     cycle_mult = 175;
     gte_busy = 0;
     gte_setup = jb_set_sub;
@@ -9667,7 +12303,9 @@ static void check_gte_join(void)
         }
         printf("gte_join way %c: %u left 0, %u past 1 (%u skipped)\n",
             sel ? 'A' : 'B', left0, past, skipped);
-        assert(left0 == 4 && past == 12);
+        /* Way B keeps the command's busy fact: no check; way A checks
+           through the routine */
+        assert(sel ? left0 == 4 && past == 12 : left0 == 0 && past == 16 && skipped == 16);
     }
     gte_setup = NULL;
     cycle_mult = CYCLE_MULT_DEFAULT;
@@ -9703,7 +12341,7 @@ static void check_gte_static(void)
         }
         gte_busy = 0;
         /* MTC2, NCLIP (8 cycles), d - 1 adds, MFC2: MFC2 is checked below
-           8 words and unless d instructions take over 8 cycles. busy is
+           8 words and while d instructions take under 8 cycles. busy is
            past at MTC2. */
         for (unsigned d = 1; d <= 10; d++) {
             u32 step = 0x10000 * cycle_mult / 100;
@@ -9715,7 +12353,8 @@ static void check_gte_static(void)
                 emit_word(ADDIU(9, 9, 1));
             emit_word(MFC2(10, 24));
             assert(gte_cycletab[NCLIP & 0x3f] == 8);
-            assert(run_gte_checks(NULL) == (d < 8 && (u64)d * step >> 16 <= 8));
+            /* At d step >> 16 = 8, busy - now <= 0: no check emitted */
+            assert(run_gte_checks(NULL) == (d < 8 && (u64)d * step >> 16 < 8));
         }
         /* A join after a transfer, reached from a branch 3 words after
            NCLIP: the check stays and stalls on that path. */
@@ -9862,6 +12501,251 @@ static void links_full(void)
     rec.link_free = NO_LINK;
 }
 
+/* JR ra cache ways of SUB lead to the return blocks in MAIN's page.
+   jrc_run() fills them; jrc_links() collects SUB's linked records. */
+static void jrc_run(void)
+{
+    enum { MAIN = 0x80010000, SUB = 0x80012000 };
+    const u32 sub[] = {ADDIU(2, 2, 1), JR(31), 0};
+    u32 src[16];
+    unsigned n = 0, loop;
+
+    src[n++] = ADDIU(8, 0, 30);
+    loop = n;
+    for (unsigned k = 0; k < 3; k++) {
+        src[n++] = JAL(SUB);
+        src[n++] = 0;
+    }
+    src[n++] = ADDIU(8, 8, -1);
+    src[n] = BNE(8, 0, (int)loop - (int)n - 1);
+    n++;
+    src[n++] = 0;
+    src[n++] = BEQ(0, 0, -1);
+    src[n++] = 0;
+    load_words(MAIN, src, n);
+    load_words(SUB, sub, 3);
+    stop_cycle = 4000;
+    rec.stats.jrc_fills = 0;
+    run_check(MAIN, 0, data_on);
+    assert(rec.stats.jrc_fills == jrc_ways);
+}
+
+static unsigned jrc_links(u32 id, struct link **out, int linked)
+{
+    unsigned n = 0;
+
+    for (u32 i = rec.spans[id].out; i != NO_OUT; i = rec.links[i].out_next)
+        if ((rec.links[i].target & ~0xfffu) == 0x80010000 && (!linked || rec.links[i].linked))
+            out[n++] = &rec.links[i];
+    return n;
+}
+
+/* A live owner's ways into an invalidated page are cleared; a dormant
+   owner's ways stay, and its revival clears those whose targets are gone. */
+static void check_kept_jrc(void)
+{
+    struct link *l[8];
+    u32 id, word;
+    unsigned n;
+
+    if (!jrc_ways)
+        return;
+    jrc_run();
+    id = span_at(find_block(0x80012000) - rec.code);
+    n = jrc_links(id, l, 1);
+    assert(n >= 1);
+    rec_clear(0x80010000, 1);
+    assert(rec.spans[id].kind == SP_BLOCK && !jrc_links(id, l, 1));
+    regions_check();
+    data_off();
+
+    jrc_run();
+    id = span_at(find_block(0x80012000) - rec.code);
+    n = jrc_links(id, l, 1);
+    assert(n >= 1);
+    rec_clear(0x80012000, 1);
+    rec_clear(0x80010000, 1);
+    assert(rec.spans[id].kind == SP_DORMANT && jrc_links(id, l, 1) == n);
+    for (u32 s = 1; s < rec.span_count; s++)
+        if (rec.spans[s].kind == SP_DORMANT && ram_word(rec.spans[s].pc, &word)
+            && word / PAGE_WORDS == (0x10000 >> 2) / PAGE_WORDS)
+            retire(s, 1);
+    drain();
+    load_words(0x80014000, (const u32[]){ADDIU(2, 2, 1), BEQ(0, 0, -2), 0}, 3);
+    compile_at(0x80014000);
+    compile_at(0x80012000);
+    assert(rec.spans[id].kind == SP_BLOCK && !jrc_links(id, l, 1) && jrc_links(id, l, 0) == n);
+    regions_check();
+    data_off();
+}
+
+/* Forward joins (4b-join): random blocks of ALU work, loads and forward
+   branches to labels, in a loop, against the interpreter. Pool registers
+   kept over a label must hold the same guest register on every arrival. */
+static u32 js_seed;
+
+static u32 js_rand(unsigned n)
+{
+    js_seed = js_seed * 1103515245u + 12345u;
+    return (js_seed >> 8) % n;
+}
+
+/* 4b-join: pool slot s0 holds r9 on the first branch arrival at L and on
+   the fall arrival, r17 on the second (the pool takes slots in turn). The
+   label keeps no register that differs between arrivals; the second branch
+   is taken, so a kept r9 would read r17. */
+static void check_join_arrivals(void)
+{
+    enum { PC0 = 0x80010000, PC = 0x80010100 };
+    u32 src[32];
+    unsigned n = 0;
+
+    load_words(PC0, (const u32[]){ADDIU(10, 0, 0), ADDIU(18, 0, 1), ADDIU(9, 0, 5),
+        ADDIU(17, 0, 99), 0x08000000 | (PC >> 2 & 0x3ffffff), 0}, 6);
+    src[n++] = ADDIU(9, 9, 1);
+    src[n++] = BNE(10, 0, 17);
+    src[n++] = 0;
+    for (unsigned r = 11; r <= 17; r++)
+        src[n++] = ADDU(r, r, 0);
+    src[n++] = BNE(18, 0, 8);
+    src[n++] = 0;
+    for (unsigned r = 19; r <= 24; r++)
+        src[n++] = ADDU(r, r, 0);
+    src[n++] = ADDU(9, 9, 0);
+    assert(n == 19);
+    src[n++] = ADDU(25, 9, 0);	/* L */
+    src[n++] = BEQ(0, 0, -1);
+    src[n++] = 0;
+    load_words(PC, src, n);
+    stop_cycle = 200;
+    run_check(PC0, 0, NULL);
+    assert(psxRegs.GPR.r[25] == 6);
+}
+
+/* 4b-join: as check_join_arrivals(), but the second branch has a load in
+   its slot, an arrival the join does not see: with arrivals missing the
+   label keeps nothing. */
+static void check_join_unseen(void)
+{
+    enum { PC0 = 0x80010000, PC = 0x80010100 };
+    u32 src[32];
+    unsigned n = 0;
+
+    load_words(PC0, (const u32[]){ADDIU(10, 0, 0), ADDIU(18, 0, 1), ADDIU(9, 0, 5),
+        ADDIU(17, 0, 99), 0x08000000 | (PC >> 2 & 0x3ffffff), 0}, 6);
+    src[n++] = ADDIU(9, 9, 1);
+    src[n++] = BNE(10, 0, 17);
+    src[n++] = 0;
+    for (unsigned r = 11; r <= 17; r++)
+        src[n++] = ADDU(r, r, 0);
+    src[n++] = BNE(18, 0, 8);
+    src[n++] = LW(27, 0x100, 0);
+    for (unsigned r = 19; r <= 24; r++)
+        src[n++] = ADDU(r, r, 0);
+    src[n++] = ADDU(9, 9, 0);
+    assert(n == 19);
+    src[n++] = ADDU(25, 9, 0);	/* L */
+    src[n++] = BEQ(0, 0, -1);
+    src[n++] = 0;
+    load_words(PC, src, n);
+    stop_cycle = 200;
+    run_check(PC0, 0, NULL);
+    assert(psxRegs.GPR.r[25] == 6);
+}
+
+/* 4b-join keeps pool registers over a label only when the words after it
+   up to the next branch are plain ALU work: not before a load. */
+static void check_join_plain(void)
+{
+    enum { PC = 0x80010000 };
+
+    for (int load = 0; load < 2; load++) {
+        const u32 src[] = {
+            ADDIU(9, 9, 1),
+            BEQ(10, 0, 2),
+            0,
+            ADDIU(11, 11, 1),
+            load ? LW(12, 0, 28) : ADDU(12, 9, 11),
+            ADDU(13, 9, 12),
+            BEQ(0, 0, -1),
+            0,
+        };
+        unsigned kept = rv32rec_join_kept;
+
+        load_words(PC, src, 8);
+        program_pc = PC;
+        setup_program();
+        jit_setup();
+        compile_at(PC);
+        assert(load ? rv32rec_join_kept == kept : rv32rec_join_kept > kept);
+        jit_free();
+        psxInt.Shutdown();
+    }
+}
+
+static void check_join_stress(void)
+{
+    static const u8 regs[] = {6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+    enum { NR = sizeof(regs), PC = 0x80010000, MAX = 96 };
+
+    js_seed = 1;
+    for (unsigned prog = 0; prog < 400; prog++) {
+        u32 src[MAX + 8];
+        u8 slot[MAX + 8] = {0};
+        unsigned n = 0, top;
+        int pend[MAX + 8];
+
+        for (unsigned k = 0; k < MAX + 8; k++)
+            pend[k] = -1;
+        src[n++] = LUI(28, 0x8002);
+        for (unsigned k = 0; k < 6; k++)
+            src[n++] = ADDIU(regs[js_rand(NR)], 0, (int)js_rand(64) - 32);
+        top = n;
+        while (n < MAX - 12) {
+            unsigned c = js_rand(10), a = regs[js_rand(NR)], b = regs[js_rand(NR)];
+
+            if (c < 4)
+                src[n++] = ADDU(regs[js_rand(NR)], a, b);
+            else if (c < 6)
+                src[n++] = ADDIU(a, b, (int)js_rand(8) - 4);
+            else if (c < 7)
+                src[n++] = LW(a, 4 * (int)js_rand(16), 28);
+            else {
+                /* A branch to a word that is no delay slot: often one of a
+                   few shared labels, sometimes backward */
+                unsigned to = js_rand(4) ? 16 + 16 * js_rand(5) : n + 3 + js_rand(10);
+                unsigned d = js_rand(4);
+
+                if (to <= n + 1 && (js_rand(3) || to <= top))
+                    to = n + 3 + js_rand(6);
+                while (to < MAX - 8 && slot[to])
+                    to++;
+                if (to >= MAX - 8 || to == n + 1)
+                    continue;
+                src[n] = (c & 1 ? BEQ(a, b, 0) : BNE(a, b, 0)) | ((to - n - 1) & 0xffff);
+                pend[n] = (int)to;
+                n++;
+                slot[n] = 1;
+                /* No load in the slot: a frame that ends at the branch
+                   would leave it pending. */
+                src[n++] = d == 0 ? 0 : ADDU(regs[js_rand(NR)], a, b);
+            }
+        }
+        /* Targets past the end land on the loop branch. */
+        for (unsigned k = 0; k < n; k++)
+            if (pend[k] >= (int)n || slot[pend[k] >= 0 ? pend[k] : 0])
+                src[k] = (src[k] & 0xffff0000u) | ((n - k - 1) & 0xffff);
+        src[n] = BEQ(0, 0, 0) | (((int)top - (int)n - 1) & 0xffff);
+        n++;
+        src[n++] = ADDIU(regs[js_rand(NR)], regs[js_rand(NR)], 1);
+        load_words(PC, src, n);
+        for (unsigned k = 0; k < 16; k++)
+            ((u32 *)ram)[(0x20000 >> 2) + k] = js_rand(1u << 16) - (1u << 15);
+        stop_cycle = 400 + js_rand(400);
+        run_check(PC, 0, NULL);
+    }
+}
+
 /* JR ra code cache (RV32REC_TEST_JRC ways): a callee returns to three
    call sites in a loop, also with ra written in its delay slot and with a
    pending load to ra there, and after its return block was rewritten. All
@@ -9918,22 +12802,26 @@ static void check_jrc(void)
         if (v == 0)
             for (stop_cycle = 120; stop_cycle < 700; stop_cycle += 23)
                 run_check(MAIN, 0, NULL);
-        /* With the link pool full the ways fill but stay unlinked: the
-           compare matches and the code goes on to the lookup. */
+        /* With the link pool full a way gets no record: it stays unfilled
+           (the lookup trains it again later) and the code goes on to the
+           lookup. */
         if (v == 0) {
-            u32 full = rec.stats.link_full;
+            u32 full;
 
+            /* With records: each way fills once */
             stop_cycle = 4000;
+            rec.stats.jrc_fills = 0;
+            run_check(MAIN, 0, NULL);
+            assert(rec.stats.jrc_fills == jrc_ways);
+            full = rec.stats.link_full;
             rec.stats.jrc_fills = 0;
             run_check(MAIN, 0, links_full);
             assert(psxRegs.GPR.r[2] == 90 && rec.stats.link_full > full);
-            assert(rec.stats.jrc_fills == jrc_ways);
+            assert(!rec.stats.jrc_fills);
         }
         assert(rec.stats.jrc_fills <= 3 * jrc_ways);
         if (!jrc_ways)
             assert(!rec.stats.jrc_fills && !rec.stats.jrc_trains);
-        else if (v == 0)
-            assert(rec.stats.jrc_fills == jrc_ways);
         if (v == 2)
             assert(!rec.stats.jrc_fills);
     }
@@ -9995,11 +12883,12 @@ static void check_jrc3(void)
         assert(!rec.stats.jrc_fills && !rec.stats.jrc_trains);
 }
 
-/* Before the translated run: four 8 KiB code regions */
+/* Before the translated run: four 16 KiB code regions, each large enough
+   for the shared routine copy and room for blocks */
 static void jrc_regions(void)
 {
-    rec.region_size = 8 << 10;
-    rec.code_end = rec.code_start + (32 << 10);
+    rec.region_size = 16 << 10;
+    rec.code_end = rec.code_start + (64 << 10);
     flush_all();
     assert(rec.regions == 4);
 }
@@ -10136,7 +13025,7 @@ static void jlf_hook(void)
         jlf_hi = hi;
         jlf_region = region_of(code_addr(lo), 0);
         if (rec.region == jlf_region)
-            code_room(rec.region_end - rec.code_ptr + 1);
+            next_region();
         fix_watch[0] = code_addr(jlf_slot);
         memset(fix_seen, 0, sizeof(fix_seen));
         jlf_stage = 1;
@@ -10149,7 +13038,7 @@ static void jlf_hook(void)
             if ((r = (r + 1) % rec.regions) == (u32)region_of(code_addr(sim_body), 0))
                 return;
         do
-            code_room(rec.region_end - rec.code_ptr + 1);
+            next_region();
         while (rec.region != jlf_region);
         assert(!find_block(JRC_SUB));
         for (u32 pg = 0; pg < PAGES; pg++)
@@ -10409,9 +13298,9 @@ static void link_fail_before(void)
 }
 
 /* Link patches stop at the first failed publication: unlink_block(),
-   walk_links() clearing a page or setting links to a block, and add_link()
-   publish nothing after it. Three blocks of MAIN's page call SUB, so three
-   links lead to SUB. Then the same loop with JR ra code cache training runs
+   walk_links() clearing a page, link_to() setting links to a block, and
+   add_link() publish nothing after it. Three blocks of MAIN's page call
+   SUB, so three links lead to SUB. Then the same loop with JR ra code cache training runs
    with each of its publications failing in turn: once rec.failed is set,
    nothing but the recovery's routine copies is published, and the run
    matches the interpreter. Then jrc_train() on the last way: its link
@@ -10443,23 +13332,23 @@ static void check_link_fail(void)
         body = find_block(SUB);
         if (k == 2) {
             /* All unlinked first; setting them again fails. */
-            unlink_block(page, SUB);
+            unlink_block(SUB);
             assert(!rec.failed && !links_to(SUB));
         }
         publish_left = 1;
         pub_calls = 0;
         if (k == 0)
-            unlink_block(page, SUB);
+            unlink_block(SUB);
         else if (k == 1)
-            walk_links(page, 0, NULL);
+            walk_links(page);
         else if (k == 2)
-            walk_links(page, SUB, body);
+            link_to(SUB, body);
         else {
             /* After a failure: nothing published, no record */
             u32 used = rec.link_used, free = rec.link_free;
 
             rec.failed = 1;
-            add_link(rec.code_ptr, rec.blocks[word], word, SUB, 0);
+            add_link(rec.code_ptr, span_at(rec.blocks[word] - rec.code_addr), SUB, 0);
             assert(!pub_calls && rec.link_used == used && rec.link_free == free);
             pub_calls = 1;
         }
@@ -10554,11 +13443,13 @@ static void check_link_fail(void)
             flush_all();
             assert(rec.regions == 2);
             compile_at(SUB);
-            code_room(rec.region_end - rec.code_ptr + 1);
+            /* No free room left in SUB's region: the next block retires it. */
+            cursor_skip(0, 0);
+            next_region();
             assert(rec.region == 1);
             compile_at(MAIN);
             assert(links_to(SUB) == 1);
-            rec.build_ptr = rec.code_ptr + 64;
+            cursor_skip(rec.spans[rec.cursor].size - 64, 0);
             publish_left = 1;
             pub_calls = pub_after_fail = 0;
             assert(ram_word(MAIN + 8, &w));
@@ -10608,7 +13499,7 @@ static void check_link_fail(void)
             rec.region_size = sizeof(code_buf);
             flush_all();
             assert(rec.regions == 1);
-            rec.build_ptr = rec.code_ptr + 64;
+            cursor_skip(rec.spans[rec.cursor].size - 64, 0);
             flushes = rec.full_flushes;
             rec.failed = 1;
             pub_calls = 0;
@@ -10642,6 +13533,78 @@ static void thr_setup(void)
     psxRegs.subCycle = thr_phase;
     if (thr_md)
         psxRegs.muldivBusyCycle = psxRegs.cycle + thr_md;
+}
+
+/* The phase stall check between two GTE commands (stall_phase()): each
+   latency, d words between, steps 1x..2.25x and start phases on both sides
+   of each 0x4000 step (the check's x = 2^16 - dl - 1 and 2^16 - dl), so
+   the constant (dl = 0), certain (left > 1) and SLTU forms all run; the
+   run matches the interpreter. */
+static void check_gte_phase_edges(void)
+{
+    static const u32 mults[] = {100, 125, 150, 175, 200, 225};
+    static const u32 phases[] = {0, 1, 0x3fff, 0x4000, 0x7fff, 0x8000, 0xbfff, 0xc000, 0xffff};
+
+    ff_on = 0;
+    gte_setup = thr_setup;
+    thr_md = 0;
+    for (unsigned m = 0; m < sizeof(mults) / sizeof(*mults); m++)
+    for (unsigned ph = 0; ph < sizeof(phases) / sizeof(*phases); ph++) {
+        u32 seen = 0;
+
+        cycle_mult = mults[m];
+        thr_phase = phases[ph];
+        for (unsigned f = 0; f < 64; f++) {
+            u32 lat = gte_cycletab[f];
+
+            if (!lat || seen >> (lat & 31) & 1)
+                continue;
+            seen |= 1u << (lat & 31);
+            for (unsigned d = 0; d < lat + 3; d++) {
+                gte_start();
+                emit_word(ADDIU(9, 0, 1));
+                emit_word(GTE(0, f));
+                for (unsigned k = 0; k < d; k++)
+                    emit_word(ADDIU(10, 10, 1));
+                emit_word(NCLIP);
+                emit_word(MFC2(11, 24));
+                run_gte_checks(NULL);
+            }
+        }
+    }
+    gte_setup = NULL;
+    cycle_mult = CYCLE_MULT_DEFAULT;
+}
+
+/* Stalls while the next event (the test's stop_cycle) comes from far
+   above the budget cap down through it: a loop of two commands (the
+   phase check) and a transfer (the stall routine) runs from stop_cycle =
+   cap + 0x1000 + j, so the stalls see next - cycle above the cap by up to
+   0x1000, at it and below it; with j in steps of one cycle the cap and
+   cap + 1 fall on stalls. At each return of a stall routine its s4 and
+   budget word are budget() (the CF_SETS_BUDGET check in sim_enter()). */
+static void check_gte_stall_cap(void)
+{
+    ff_on = 0;
+    for (unsigned m = 0; m < 2; m++)
+    for (u32 j = 0; j < 24; j++) {
+        unsigned l;
+
+        cycle_mult = m ? 175 : 100;
+        gte_start();
+        stop_cycle = RV32REC_BUDGET_CYCLES + 0x1000 + j;
+        emit_word(ADDIU(9, 0, 0x7fff));
+        l = cop2_n;
+        emit_word(NCLIP);
+        emit_word(NCLIP);
+        emit_word(MFC2(11, 24));
+        emit_word(ADDIU(9, 9, -1));
+        emit_word(BNE(9, 0, l - (cop2_n + 1)));
+        emit_word(0);
+        run_gte_checks(NULL);
+        assert(stall_add_calls > 0);
+    }
+    cycle_mult = CYCLE_MULT_DEFAULT;
 }
 
 /* A producer, a join, then its user d instructions after the join, at
@@ -11995,8 +14958,25 @@ static void check_early_cover(void)
     }
 }
 
-/* L; N, a load that is a request for a join after it: L is still
-   written at once, and only N runs in the interpreter. */
+/* A branch with a load in its slot to a store into the KUSEG scratchpad
+   (tested against P1): the store completes in the block, no exit per
+   pass. */
+static void check_slot_load_spad_store(void)
+{
+    const u32 src[] = {LUI(4, 0x1f80), LUI(5, 0x8002),
+        BEQ(0, 0, 1), LW(8, 0, 5),
+        SW(9, 0x10, 4), ADDIU(3, 3, 1), BEQ(0, 0, -5), 0};
+
+    load_words(0x80010000, src, 8);
+    stop_cycle = 600;
+    memset(rec.stats.reason, 0, sizeof(rec.stats.reason));
+    run_check(0x80010000, 0, NULL);
+    assert(psxRegs.GPR.r[3] >= 10 && rec.stats.reason[RV32REC_X_BRANCH] < 4);
+}
+
+/* L; N, a load that is a request for a join after it: both are
+   translated (a failing T1 guard may run its access in the
+   interpreter). */
 static void check_early_load_next(void)
 {
     for (int k = 0; k < 2; k++) {
@@ -12008,7 +14988,7 @@ static void check_early_load_next(void)
         stop_cycle = 200;
         exec_calls = 0;
         run_check(0x80010000, 0, NULL);
-        assert(exec_calls == 1);
+        assert(EXEC_CALLS(0));
     }
 }
 
@@ -12060,7 +15040,7 @@ static void check_direct(void)
         const u32 src[] = {LW(8, 0, 4), ADDU(9, 8, 0), ADDIU(3, 3, 1),
             BEQ(0, 0, -4), 0, BNE(0, 0, -5), 0};
 
-        assert(direct_run(src, 7, 0x80010000, RV32REC_X_EXEC, 0) >= 1);
+        assert(direct_run(src, 7, 0x80010000, RV32REC_X_EXEC, 0) == 0);
     }
     /* A branch whose slot is a request (mtc0 zero, BPC), JR with one,
        BREAK */
@@ -12112,7 +15092,8 @@ static void check_direct(void)
     /* compile() publishes the first word with the block: from the start
        of its space to the end of the code. */
     {
-        u8 *start, *body;
+        u8 *start, *header, *body;
+        size_t pad;
 
         load_words(0x80010000, (const u32[]){0x40096000, 0}, 2);
         program_pc = 0x80010000;
@@ -12120,9 +15101,15 @@ static void check_direct(void)
         jit_setup();
         start = rec.code_ptr;
         body = compile(0x80010000, 0x10000 / 4);
-        assert(body == start + SIZE_WORD + BLOCK_FIRST + RV32REC_BODY);
+        assert(body);
+        header = body - RV32REC_BODY - BLOCK_FIRST - SIZE_WORD;
+        pad = header - start;
+        assert(pad < 128 && !(pad & 3));
+        assert(!(code_addr(body - RV32REC_BODY + RV32REC_CHECK) & 127));
+        if (pad)
+            assert(*(u32 *)start == (pad | STEP_BIT));
         assert(block_first(body) == 2 * RV32REC_X_COP0);
-        assert(*(u32 *)start == (u32)(rec.code_ptr - start));
+        assert(*(u32 *)header == (u32)(rec.code_ptr - header));
         assert(pub_code == start && pub_size > SIZE_WORD + BLOCK_FIRST + RV32REC_BODY);
         assert(pub_code + pub_size <= rec.code_ptr && rec.code_ptr - (pub_code + pub_size) < 4);
         jit_free();
@@ -12216,12 +15203,12 @@ static void check_early_load(void)
         early_stop(cond, 7, 0x80010000);
     }
 
-    /* The store is a join: the load runs in the interpreter. */
+    /* The store is a join: the load is still translated. */
     {
         const u32 join[] = {LW(8, 0, 9), SW(3, 0, 4), ADDU(10, 8, 0),
             BEQ(0, 0, -1), 0, BEQ(0, 0, -5), 0};
 
-        assert(early_stop(join, 7, 0x80010000) >= 1);
+        assert(early_stop(join, 7, 0x80010000) == 0);
     }
 
     /* Safe next instructions keep the early write: no request. */
@@ -12245,6 +15232,7 @@ static void check_early_load(void)
     }
     check_early_cover();
     check_early_load_next();
+    check_slot_load_spad_store();
 }
 
 #ifdef RV32REC_TEST_BIOS
@@ -12674,7 +15662,7 @@ static void check_resident(void)
 static void check_resident_layout(void)
 {
     /* The routine, the shared routines and the scratch slots */
-    static u8 copy[8192];
+    static u8 copy[32768];
     u8 *routine, *start;
     size_t size;
 
@@ -12751,18 +15739,6 @@ static void lz_count(void)
     memset(gpr_reg_loads, 0, sizeof(gpr_reg_loads));
 }
 
-/* MFC2 and CFC2 at the last word of a 128-word block run in the
-   interpreter: their delay slot is in the next block. */
-static unsigned lz_cut_loads(void)
-{
-    unsigned n = 0;
-
-    for (unsigned w = 127; w < cop2_n; w += 128)
-        if ((cop2_src[w] & 0xffa00000) == 0x48000000)
-            n++;
-    return n;
-}
-
 /* MTC2 to LZCS and MFC2 from LZCR run in generated code; a GTE stall
    (gteBusyCycle - cycle <= 44 at the transfer) runs their helper. */
 static void check_cop2_lz(void)
@@ -12797,7 +15773,7 @@ static void check_cop2_lz(void)
             emit_word(SW(10, 0x200 + 4 * i, 4));
         }
         assert(run_gte(lz_count, 0) == 0);
-        assert(cop2_calls == 0 && EXEC_CALLS(lz_cut_loads()));
+        assert(cop2_calls == 0 && EXEC_CALLS(0));
         seed = 0x2545f491;
         for (unsigned i = 0; i < nv; i++) {
             u32 v = i < ne ? edge[i] : (seed = seed * 1664525 + 1013904223), lz, cs;
@@ -13137,8 +16113,8 @@ static void check_cop2_inline(void)
                 emit_word(SW(9, 0x80 + 4 * r, 4));
             }
             /* MFC2 from SXYP, the IRGB, ORGB and FLAG transfers call their
-               helper; the CFC2 at word 255 runs in the interpreter. */
-            assert(run_cop2() == 5 && EXEC_CALLS(1));
+               helper; the CFC2 at word 255 is translated too. */
+            assert(run_cop2() == 5 && EXEC_CALLS(0));
         }
 
     gte_setup = lz_setup;
@@ -13832,9 +16808,14 @@ static void check_ff_meta(void)
             ((u32 *)ram)[dep] = 0x24420001;
             rec_clear(alias[m] + 0x10008, 1);
             assert(!find_block(pc + 0x40));
-            begin = rec.code_ptr;
-            assert(compile(pc + 0x40, word));
-            d = ff_find_desc(begin, rec.code_ptr);
+            /* The new block may take the old one's freed place. */
+            body = compile(pc + 0x40, word);
+            assert(body);
+            {
+                const struct span *t = &rec.spans[span_at(body - rec.code)];
+
+                d = ff_find_desc(rec.code + t->start, rec.code + t->start + t->size);
+            }
             assert(d->delta == 1);
             jit_free();
             psxInt.Shutdown();
@@ -14106,16 +17087,12 @@ static void check_rvc(void)
     rvc_on = 1;
 }
 
-/* Code at p is in a region and below its fill. */
+/* Code at p is in an owner span that is not freed yet. */
 static int code_live(const u8 *p)
 {
-    for (u32 r = 0; r < rec.regions; r++) {
-        const u8 *end = r == rec.region ? rec.code_ptr : rec.region_fill[r];
+    u32 id = p >= rec.code_start && p < rec.code_end ? span_at(p - rec.code) : 0;
 
-        if (p >= region_code(r) && p < end)
-            return 1;
-    }
-    return 0;
+    return id && rec.spans[id].kind != SP_FREE && rec.spans[id].kind != SP_CHILD;
 }
 
 /* Bodies of the translations in the regions, with bit 0 set for step
@@ -14139,20 +17116,30 @@ static void regions_check(void)
 {
     live_n = 0;
     for (u32 r = 0; r < rec.regions; r++) {
-        const u8 *p = region_code(r), *end = r == rec.region ? rec.code_ptr : rec.region_fill[r];
+        u32 at = region_code(r) - rec.code, prev = 0;
 
-        assert(end <= region_limit(r));
-        while (p < end) {
-            u32 size = *(const u32 *)p;
+        /* Spans tile the region in order; free neighbors are joined. */
+        for (u32 id = rec.region_first[r]; id; prev = id, id = rec.spans[id].next) {
+            const struct span *t = &rec.spans[id];
 
-            assert(live_n < sizeof(live_body) / sizeof(*live_body));
-            live_body[live_n++] = size & STEP_BIT
-                ? (uintptr_t)(p + SIZE_WORD + RV32REC_BODY) | 1
-                : (uintptr_t)(p + SIZE_WORD + BLOCK_FIRST + RV32REC_BODY);
-            p += size & ~STEP_BIT;
+            assert(t->start == at && t->region == r && t->prev == prev && t->size);
+            assert(span_at(t->start) == id && span_at(t->start + t->size - 1) == id);
+            assert(!(t->kind == SP_FREE && prev && rec.spans[prev].kind == SP_FREE));
+            /* Each granule that starts in the span points at it. */
+            for (u32 g = (t->start + (1u << GRAN_SHIFT) - 1) >> GRAN_SHIFT;
+                 g << GRAN_SHIFT < t->start + t->size; g++)
+                assert(rec.gran[g] == id);
+            if (t->kind == SP_BLOCK || t->kind == SP_STEP) {
+                assert(live_n < sizeof(live_body) / sizeof(*live_body));
+                live_body[live_n++] = (uintptr_t)span_body(t) | (t->kind == SP_STEP);
+            }
+            at += t->size;
         }
-        assert(p == end);
+        assert(rec.code + at == region_limit(r));
     }
+    /* The cursor is a free span of code (or none). */
+    assert(!rec.cursor || (rec.spans[rec.cursor].kind == SP_FREE && rec.spans[rec.cursor].size
+        && (!rec.data_region || rec.spans[rec.cursor].region != rec.data_region)));
     /* Pages without translated code have no blocks. */
     for (u32 w = 0; w < RAM_WORDS; w++) {
         if (!(rec.page_code[w / PAGE_WORDS] & RV32REC_PAGE_CODE)) {
@@ -14172,9 +17159,13 @@ static void regions_check(void)
             u8 *body;
 
             assert(code_live(l->slot));
-            if (!l->linked)
+            /* Dormant owners' links are checked at revival; retired
+               owners are not entered again. */
+            if (!l->linked || !link_live(l))
                 continue;
-            /* jal, or lui and jalr */
+            if ((w & 3) != 3)
+                w = rv32rec_rvc_expand(w & 0xffff);
+            /* jal or c.j, or lui and jalr */
             if ((w & 0x7f) == 0x6f)
                 dest = code_addr(l->slot) + ((s32)(w & 0x80000000) >> 11 | (w & 0xff000)
                     | (w >> 9 & 0x800) | (w >> 20 & 0x7fe));
@@ -14183,6 +17174,64 @@ static void regions_check(void)
             body = find_block(l->target);
             assert(body && dest == code_addr(l->check ? body - (RV32REC_BODY - RV32REC_CHECK) : body));
         }
+    /* Each record is in its target pc's chain once, and the chains hold
+       the records of the page lists. */
+    u32 listed = 0, chained = 0;
+
+#ifdef __GLIBC__
+    assert((u8 *)(link_chains() + TCHAINS) <= (u8 *)rec.links + malloc_usable_size(rec.links));
+#endif
+    for (u32 pg = 0; pg < PAGES; pg++)
+        for (u32 i = rec.link_head[pg], prev = NO_LINK, w; i != NO_LINK;
+             prev = i, i = rec.links[i].next) {
+            assert(rec.links[i].prev == prev && ram_word(rec.links[i].target, &w)
+                && w / PAGE_WORDS == pg && listed < LINKS
+                && rec.spans[rec.links[i].owner].kind != SP_DORMANT);
+            listed++;
+        }
+    for (u32 c = 0; c < TCHAINS; c++)
+        for (u32 i = link_chains()[c], prev = NO_LINK; i != NO_LINK;
+             prev = i, i = rec.links[i].tnext) {
+            assert(TCHAIN(rec.links[i].target) == c && rec.links[i].tprev == prev
+                && chained < LINKS);
+            chained++;
+        }
+    /* Dormant owners' records are out of the lists; retired owners'
+       records leave them at the retirement or stay until drain(). */
+    u32 detached = 0;
+
+    for (u32 id = 1; id < rec.span_count; id++) {
+        u8 kind = rec.spans[id].kind;
+
+        if (kind != SP_BLOCK && kind != SP_STEP && kind != SP_DORMANT && kind != SP_DEAD)
+            continue;
+        for (u32 i = rec.spans[id].out; i != NO_OUT; i = rec.links[i].out_next) {
+            assert(rec.links[i].owner == id && detached < LINKS);
+            if (rec.links[i].prev == LINK_DETACHED)
+                detached++;
+            else
+                assert(kind != SP_DORMANT);
+        }
+    }
+    assert(listed + detached == rec.link_n && chained == listed);
+    /* Each dormant block is in the list of its first word's group once. */
+    u32 dormant = 0, kept = 0;
+
+#ifdef __GLIBC__
+    assert((u8 *)(rec.t1_sigs + T1_SIG_N) <= (u8 *)rec.spans + malloc_usable_size(rec.spans));
+#endif
+    for (u32 id = 1; id < rec.span_count; id++)
+        dormant += rec.spans[id].kind == SP_DORMANT;
+    for (u32 g = 0; g < DGROUPS; g++)
+        for (u32 id = rec.dormant[g], prev = 0; id; prev = id, id = rec.spans[id].bnext) {
+            u32 w;
+
+            assert(rec.spans[id].kind == SP_DORMANT && rec.spans[id].bprev == prev
+                && kept < rec.span_count);
+            assert(ram_word(rec.spans[id].pc, &w) && w / DGROUP_WORDS == g);
+            kept++;
+        }
+    assert(kept == dormant);
 }
 
 static unsigned regions_checks;
@@ -14211,7 +17260,7 @@ static void regions_second(void)
 {
     rec.env.cu2 = psxRegs.CP0.n.SR >> 30 & 1;	/* no flush at entry */
     regions_small();
-    code_room(rec.region_end - rec.code_ptr + 1);
+    next_region();
     assert(rec.region == 1);
 }
 
@@ -14221,7 +17270,7 @@ static void code_far(void)
     rec.env.cu2 = psxRegs.CP0.n.SR >> 30 & 1;	/* no flush at entry */
     rec.region_size = sizeof(code_buf);
     flush_all();
-    rec.code_ptr += 3 << 19;
+    cursor_skip(3 << 19, 0);
 }
 
 /* Region FIFO: a loop through 160 blocks of 118 adds or, in every fifth
@@ -14673,7 +17722,7 @@ static void check_t1_tables(void)
     flush_all();
     assert(!rec_t1_off && !rec_t1_flush_fails && !t1_marked(p, p + 4));
     t1_fail(p, p + 8);
-    region_drop(0);
+    region_retire(0);
     assert(t1_marked(p, p + 8));
     rv32rec_t1_on = 0;
 }
@@ -15800,12 +18849,18 @@ static void check_t1_f2(void)
    after the run. */
 static Rcnt rc_init[4], rc_expected[4];
 static int rc_runs;
+static u32 rc_page = 0x1f80;
 
 static void rc_prepare(void)
 {
     if (rc_runs++ & 1)
         memcpy(rc_expected, rcnts, sizeof(rcnts[0]) * 4);
     memcpy(rcnts, rc_init, sizeof(rcnts[0]) * 4);
+    psxRegs.GPR.r[8] = rc_page << 16;
+    psxRegs.GPR.r[9] = 0x9f800000;
+    psxRegs.GPR.r[10] = 0xbf800000;
+    psxHu32ref(0x1070) = SWAP32(0x87654321);
+    psxHu32ref(0x1074) = SWAP32(0x12345678);
 }
 
 static void check_timer_reads(void)
@@ -15851,6 +18906,42 @@ static void check_timer_reads(void)
             assert(on ? helper_calls == 30 : helper_calls == 30 * 9);
         }
     rcnt_on = 1;
+    for (unsigned r = 0; r < sizeof(rates) / sizeof(*rates); r++)
+    for (unsigned page = 0; page < 3; page++) {
+        static const u32 pages[] = {0x1f80, 0x9f80, 0xbf80};
+        static const u32 ops[] = {0x24, 0x25, 0x23};
+        static const u32 offs[] = {0x1070, 0x1071, 0x1072, 0x1074, 0x1075,
+            0x1104, 0x1105, 0x1110, 0x1111, 0x1114, 0x1115, 0x1120, 0x1121,
+            0x1124, 0x1125};
+        u32 dynamic[192];
+        unsigned n = 0;
+
+        rc_page = pages[page];
+        for (unsigned i = 0; i < 3; i++) {
+            rc_init[i].rate = rates[r][i];
+            rc_init[i].mode = 0x98d8 + i;
+            rc_init[i].cycleStart = -(0xffe0 * (rates[r][i] > 1 ? rates[r][i] : 1));
+        }
+        for (unsigned k = 0; k < sizeof(ops) / sizeof(*ops); k++)
+        for (unsigned a = 0; a < sizeof(offs) / sizeof(*offs); a++) {
+            if (k >= 1 && (offs[a] & (k == 2 ? 3 : 1)))
+                continue;
+            dynamic[n++] = t1_i(ops[k], 8, 11, offs[a]);
+            dynamic[n++] = 0;
+            dynamic[n++] = t1_addu(4, 4, 11);
+        }
+        dynamic[n++] = 0x1000ffff;
+        dynamic[n++] = 0;
+        rc_runs = 0;
+        prepare = rc_prepare;
+        stop_cycle = 1000;
+        helper_calls = 0;
+        check_program(dynamic, n, 0x80010000, 0);
+        prepare = NULL;
+        assert(rc_runs == 2 && !memcmp(rcnts, rc_expected, sizeof(rcnts[0]) * 4));
+        assert(helper_calls == 0);
+    }
+    rc_page = 0x1f80;
 }
 
 static void check_t1_cop2(void)
@@ -16299,6 +19390,636 @@ static void check_spill_irq(void)
     branch_hook = NULL;
 }
 
+static void link_counts_check(void);
+
+/* Link record shortage (RV32REC_LINKS small). The records come from
+   real compiles: an old region (1) with no record or one, then jump
+   blocks in region 2 until the table is full, then the cursor goes to
+   region 0 (or all of it in the cursor region). */
+static void link_seed(unsigned old_links, int cursor_only, int data)
+{
+    const u32 jump[] = {ADDIU(2, 2, 1), 0x08078000, 0};
+    const u32 indirect[] = {JR(25), 0};
+
+    program_pc = 0x80010000;
+    setup_program();
+    jit_setup();
+    if (data)
+        data_on();
+    rec.region_size = 768 << 10;
+    flush_all();
+    /* The data region, when on, is not a code region */
+    assert(code_regions() >= 3);
+    if (!cursor_only) {
+        cursor_set(rec.region_first[1]);
+        load_words(0x80010000, old_links ? jump : indirect, old_links ? 3 : 2);
+        compile_at(0x80010000);
+        assert(rec.link_n == old_links);
+        cursor_set(rec.region_first[2]);
+    }
+    for (unsigned k = old_links; rec.link_n < LINKS; k++) {
+        u32 pc = 0x80020000 + 32 * k, before = rec.link_n;
+
+        load_words(pc, jump, 3);
+        compile_at(pc);
+        assert(rec.link_n == before + 1);
+    }
+    assert(rec.link_n == LINKS && !rec.link_short);
+    if (!cursor_only)
+        cursor_set(rec.region_first[0]);
+    link_counts_check();
+    regions_check();
+}
+
+/* The records of block id: every exit has one */
+static unsigned link_outs(u32 id)
+{
+    unsigned n = 0;
+
+    for (u32 i = rec.spans[id].out; i != NO_OUT; i = rec.links[i].out_next)
+        n++;
+    return n;
+}
+
+/* rec.region_links matches the records of the owners in each region */
+static void link_counts_check(void)
+{
+    u32 count[REGIONS_MAX] = {0}, total = 0;
+
+    for (u32 id = 1; id < rec.span_count; id++)
+        if (rec.spans[id].kind != SP_FREE)
+            for (u32 i = rec.spans[id].out; i != NO_OUT; i = rec.links[i].out_next) {
+                assert(rec.links[i].owner == id);
+                count[rec.spans[id].region]++;
+                total++;
+            }
+    assert(total == rec.link_n);
+    for (u32 r = 0; r < REGIONS_MAX; r++)
+        assert(count[r] == region_links()[r]);
+}
+
+static void link_case_end(void)
+{
+    link_counts_check();
+    regions_check();
+    jit_free();
+    psxInt.Shutdown();
+}
+
+/* Built through block_at() or run_step() when the table is full: the
+   recovery frees records first, so no exit is lost. */
+static void check_link_recover(const char *name)
+{
+    const u32 branch[] = {BEQ(2, 3, 127), 0, ADDIU(2, 2, 1), 0x08078000, 0};
+    const u32 pc = 0x80014000;
+    int step = !strcmp(name, "step_only");
+    u32 full;
+
+    link_seed(!strcmp(name, "one_link"), !strcmp(name, "cursor_only"), 0);
+    full = rec.link_full_n;
+    load_words(pc, branch, 5);
+    psxRegs.pc = pc;
+    if (step) {
+        psxRegs.dloadReg[0] = 8;
+        psxRegs.dloadVal[0] = 1;
+        run_step(&psxRegs);
+        psxRegs.dloadReg[0] = psxRegs.dloadReg[1] = 0;
+    } else
+        assert(block_at(&psxRegs));
+    assert(rec.link_full_n == full && rec.link_recovers == 1);
+    assert(LINKS - rec.link_n >= RV32REC_MAX_EXITS);
+    if (!strcmp(name, "cursor_only"))
+        assert(!rec.link_retires);
+    else if (!step)
+        assert(rec.link_retires && link_outs(span_at(find_block(pc) - rec.code)) >= 2);
+    link_case_end();
+}
+
+/* A block whose exits found no record is retired by the next recovery
+   (also when it went dormant first); built again, it has its records.
+   A flush forgets the lost owners. */
+static void check_link_lost(void)
+{
+    const u32 branch[] = {BEQ(2, 3, 127), 0, ADDIU(2, 2, 1), 0x08078000, 0};
+    const u32 pc = 0x80014000;
+    u32 id;
+
+    for (int mode = 0; mode < 3; mode++) {
+        link_seed(0, 0, mode == 1);
+        load_words(pc, branch, 5);
+        compile_at(pc);
+        id = span_at(find_block(pc) - rec.code);
+        assert(rec.link_short && rec.link_lost_n == 1 && !link_outs(id));
+        if (mode == 2) {
+            flush_all();
+            assert(!rec.link_short && !rec.link_lost_n && !rec.link_n);
+            for (u32 r = 0; r < REGIONS_MAX; r++)
+                assert(!region_links()[r]);
+            link_case_end();
+            continue;
+        }
+        if (mode == 1) {
+            rec_clear(pc, 4);
+            assert(rec.spans[id].kind == SP_DORMANT);
+        }
+        psxRegs.pc = 0x80010000;
+        block_at(&psxRegs);
+        assert(!rec.link_short && rec.link_retires && !find_block(pc));
+        assert(rec.spans[id].kind != SP_DORMANT && rec.spans[id].kind != SP_BLOCK);
+        if (mode == 1)
+            load_words(pc, branch, 5);
+        psxRegs.pc = pc;
+        assert(block_at(&psxRegs));
+        assert(link_outs(span_at(find_block(pc) - rec.code)) >= 2 && !rec.revivals);
+        if (mode == 1)
+            data_off();
+        link_case_end();
+    }
+}
+
+/* Records spread over regions of 40 each and the cursor's: one region's
+   worth is not enough; the recovery goes on until RV32REC_MAX_EXITS are
+   free (here through a flush, as the rest is the cursor's). */
+static void check_link_dense(void)
+{
+    const u32 jump[] = {ADDIU(2, 2, 1), 0x08078000, 0};
+    unsigned k = 0;
+
+    program_pc = 0x80010000;
+    setup_program();
+    jit_setup();
+    rec.region_size = 768 << 10;
+    flush_all();
+    assert(code_regions() == 4);
+    for (u32 r = 1; r <= 4 && rec.link_n < LINKS; r++) {
+        cursor_set(rec.region_first[r % 4]);
+        for (unsigned n = 0; (r < 4 ? n < 40 : 1) && rec.link_n < LINKS; n++, k++) {
+            load_words(0x80020000 + 32 * k, jump, 3);
+            compile_at(0x80020000 + 32 * k);
+        }
+    }
+    assert(rec.link_n == LINKS && rec.region == 0 && !rec.link_short);
+    retire(span_at(find_block(0x80020000) - rec.code), 0);
+    drain();
+    assert(LINKS - rec.link_n < RV32REC_MAX_EXITS && LINKS / 8 < RV32REC_MAX_EXITS);
+    psxRegs.pc = 0x80010000;
+    block_at(&psxRegs);
+    assert(rec.link_recovers == 1 && LINKS - rec.link_n >= RV32REC_MAX_EXITS);
+    link_case_end();
+}
+
+static u8 *link_jrc_desc(u32 pc, struct rv32rec_jrc *d)
+{
+    u8 *body = find_block(pc), *desc = NULL;
+    assert(body);
+    u8 *start = body - RV32REC_BODY - BLOCK_FIRST - SIZE_WORD;
+    for (u8 *p = body; p + sizeof(*d) <= start + *(u32 *)start; p += 2) {
+        memcpy(d, p, sizeof(*d));
+        if (d->pc == pc && d->ways == 1 && d->gate && d->gate <= p - start
+            && d->way[0] && d->way[0] <= p - start) {
+            assert(!desc);
+            desc = p;
+        }
+    }
+    assert(desc);
+    memcpy(d, desc, sizeof(*d));
+    return desc;
+}
+
+/* A JR ra way that gets no record stays unfilled and its gate shut;
+   after the recovery the source is built again and the way fills and
+   links (from reviewer 2) */
+static void check_link_jrc(void)
+{
+    const u32 srcpc = 0x80010000, dstpc = 0x80012000;
+    const u32 src[] = {ADDIU(2, 2, 1), JR(31), 0};
+    const u32 dst[] = {ADDIU(3, 3, 1), JUMP(0x801e0000), 0};
+    struct rv32rec_jrc d;
+    program_pc = srcpc;
+    jrc_ways = 1;
+    setup_program();
+    jit_setup();
+    rec.region_size = 768 << 10;
+    flush_all();
+    load_words(srcpc, src, 3);
+    load_words(dstpc, dst, 3);
+    compile_at(srcpc);
+    compile_at(dstpc);
+    assert(rec.link_n == 1);
+    cursor_set(rec.region_first[2]);
+    for (unsigned k = 0; rec.link_n < LINKS; k++) {
+        u32 pc = 0x80020000 + 32 * k;
+        load_words(pc, dst, 3);
+        compile_at(pc);
+    }
+    cursor_set(rec.region_first[0]);
+    u8 *desc = link_jrc_desc(srcpc, &d);
+    u32 gate = rd32(desc - d.gate), full = rec.link_full_n;
+    assert(!d.filled && !rec.link_short);
+    jrc_train(code_addr(desc), dstpc);
+    memcpy(&d, desc, sizeof(d));
+    assert(!d.filled && gate == rd32(desc - d.gate));
+    assert(rec.link_full_n == full + 1 && rec.link_short && rec.link_lost_n == 1);
+    psxRegs.pc = srcpc;
+    assert(block_at(&psxRegs) && !rec.link_short);
+    desc = link_jrc_desc(srcpc, &d);
+    assert(!d.filled && find_block(dstpc));
+    jrc_train(code_addr(desc), dstpc);
+    memcpy(&d, desc, sizeof(d));
+    assert(d.filled == 1 && rec.link_full_n == full + 1);
+    u32 owner = span_at(find_block(srcpc) - rec.code);
+    struct link *l = out_link(owner, dstpc);
+    assert(l && l->linked);
+    link_case_end();
+}
+
+/* A failed publication during a recovery stops it at once and keeps
+   rec.failed; the flush then clears the lost owners (from reviewer 2) */
+static void check_link_publish_fail(void)
+{
+    const u32 victim = 0x80020000, source = 0x80014000, lost = 0x80016000;
+    const u32 src[] = {ADDIU(3, 3, 1), JUMP(victim), 0};
+    const u32 bad[] = {BEQ(2, 3, 127), 0, JUMP(victim), 0};
+    link_seed(0, 0, 0);
+    retire(span_at(find_block(victim + 32) - rec.code), 0);
+    drain();
+    load_words(source, src, 3);
+    compile_at(source);
+    assert(rec.link_n == LINKS && links_to(victim) == 1);
+    load_words(lost, bad, 4);
+    compile_at(lost);
+    assert(rec.link_short && rec.link_lost_n);
+    psxRegs.pc = source;
+    publish_left = 1;
+    pub_calls = pub_after_fail = 0;
+    assert(!block_at(&psxRegs));
+    assert(rec.failed && publish_failed && pub_calls == 1 && !pub_after_fail);
+    assert(rec.link_short && rec.link_lost_n);
+    link_counts_check();
+    pub_calls = 0;
+    link_recover();
+    assert(!pub_calls);
+    publish_left = 0;
+    flush_all();
+    assert(rec.failed && !rec.link_short && !rec.link_lost_n && !rec.link_lost_over && !rec.link_n);
+    link_counts_check();
+    publish_failed = 0;
+    link_case_end();
+}
+
+/* Two step blocks that run each other with no ordinary compile: the
+   recovery comes from run_step(); the second pass builds nothing (from
+   reviewer 2) */
+static void check_link_step_loop(void)
+{
+    const u32 a = 0x80014000, b = 0x80015000;
+    const u32 wa[] = {JUMP(b), LW(8, 0, 4)}, wb[] = {JUMP(a), LW(9, 4, 4)};
+    int keep;
+    link_seed(0, 0, 0);
+    load_words(a, wa, 2);
+    load_words(b, wb, 2);
+    assert(compile_step(a, (a & 0x1fffff) / 4, &keep));
+    assert(compile_step(b, (b & 0x1fffff) / 4, &keep));
+    assert(rec.link_short && rec.link_lost_n == 2);
+    u32 blocks = rec.block_count, full = rec.link_full_n;
+    psxRegs.pc = a;
+    psxRegs.dloadReg[0] = 8;
+    psxRegs.dloadVal[0] = 1;
+    for (unsigned pass = 0; pass < 2; pass++) {
+        u32 compiles = rec.compiles, steps = rec.stats.steps;
+        psxRegs.stop = 0;
+        stop_cycle = psxRegs.cycle + 20000;
+        psxRegs.event_cycles[PSXINT_SIO] = stop_cycle;
+        psxRegs.next_interupt = stop_cycle;
+        rec_execute(&psxRegs);
+        printf("step loop pass %u: compiles %u->%u steps_delta=%u blocks_delta=%u short=%u recoveries=%u\n",
+               pass, compiles, rec.compiles, rec.stats.steps - steps,
+               rec.block_count - blocks, rec.link_short, rec.link_recovers);
+        assert(!rec.link_short && rec.link_full_n == full && rec.link_recovers == 1);
+        assert(rec.block_count == blocks && rec.stats.steps - steps > 1000);
+        if (pass)
+            assert(rec.compiles == compiles);
+    }
+    link_case_end();
+}
+
+/* An island exit resumes its block only while that block stays the
+   one dispatch finds; here the code's own entry invalidates its page and
+   changes the next addiu (from the review's owner probe). */
+static u32 resume_pc;
+static u32 resume_span;
+
+static void resume_invalidate(void)
+{
+    enter_hook = NULL;
+    *(u32 *)(ram + (resume_pc & 0x1fffff) + 16) = 0x24840007;
+    rec_clear(resume_pc, 1);
+    assert(rec.spans[resume_span].kind == SP_DORMANT);
+}
+
+static u32 resume_trial(int inval, int try_resume)
+{
+    const u32 src[] = {0x24420001, 0x14400002, 0, 0x24630001,
+        0x24840001, 0, 0x1000ffff, 0};
+    unsigned long long n = rec_resumes;
+    u8 *body;
+
+    program_pc = resume_pc = 0x80010000;
+    stop_cycle = 1000;
+    load_words(program_pc, src, sizeof(src) / sizeof(src[0]));
+    setup_program();
+    jit_setup();
+    data_on();
+    psxRegs.GPR.r[2] = 0;
+    body = block_at(&psxRegs);
+    resume_span = span_at(body - rec.code);
+    assert(rec.spans[resume_span].kind == SP_BLOCK);
+    psxRegs.next_interupt = 1;
+    enter_hook = inval ? resume_invalidate : NULL;
+    run_code(&psxRegs, body, NULL);
+    if (try_resume && resume_ok(&psxRegs)) {
+        rec_resumes++;
+        run_block(&psxRegs, rec.code + rv32rec_resume_body);
+    } else {
+        resume.valid = 0;
+        run_block(&psxRegs, block_at(&psxRegs));
+    }
+    /* A resume happens exactly when nothing invalidated the block */
+    assert((rec_resumes != n) == (try_resume && !inval));
+    psxInt.Shutdown();
+    return psxRegs.GPR.r[4];
+}
+
+/* Resume controls: an island exit that may resume, then one change that
+   must make it fall back to dispatch */
+static void resume_exit(int due_at_entry)
+{
+    const u32 src[] = {0x24420001, 0x14400002, 0, 0x24630001,
+        0x24840001, 0, 0x1000ffff, 0};
+    u8 *body;
+
+    program_pc = resume_pc = 0x80010000;
+    stop_cycle = 1000;
+    load_words(program_pc, src, sizeof(src) / sizeof(src[0]));
+    setup_program();
+    jit_setup();
+    data_on();
+    psxRegs.GPR.r[2] = 0;
+    body = block_at(&psxRegs);
+    resume_span = span_at(body - rec.code);
+    psxRegs.next_interupt = due_at_entry ? psxRegs.cycle : 1;
+    enter_hook = NULL;
+    /* due_at_entry: in at the head check, as a link after a branch */
+    run_code(&psxRegs, due_at_entry ? body - RV32REC_BODY + RV32REC_CHECK : body, NULL);
+}
+
+static void resume_ctl_gpr(void) { psxRegs.GPR.r[3] ^= 1; }
+static void resume_ctl_lo(void) { psxRegs.GPR.r[32]++; }
+static void resume_ctl_hi(void) { psxRegs.GPR.r[33]++; }
+static void resume_ctl_pc(void) { psxRegs.pc += 4; }
+static void resume_ctl_load0(void) { psxRegs.dloadReg[0] = 3; }
+static void resume_ctl_load1(void) { psxRegs.dloadReg[1] = 3; }
+static void resume_ctl_cycle(void) { psxRegs.cycle++; }
+static void resume_ctl_sub(void) { psxRegs.subCycle ^= 1; }
+static void resume_ctl_step(void) { psxRegs.subCycleStep++; }
+static void resume_ctl_gte(void) { psxRegs.gteBusyCycle++; }
+static void resume_ctl_md(void) { psxRegs.muldivBusyCycle++; }
+static void resume_ctl_stop(void) { psxRegs.stop = 1; }
+static void resume_ctl_depth(void) { rec_depth = 1; }
+static void resume_ctl_callback(void) { rec_callback = 1; }
+static void resume_ctl_map(void)
+{
+    /* The write map of another page changes without a code flush */
+    u32 p = 0x100000 / (PAGE_WORDS * 4);
+
+    page_set(p, rec.page_code[p] ^ RV32REC_PAGE_NOWRITE);
+}
+static void resume_ctl_isolate(void) { rec_notify(R3000ACPU_NOTIFY_CACHE_ISOLATED, NULL); }
+static void resume_ctl_rebuilt(void)
+{
+    /* The block's page is invalidated and dispatch builds a new block
+       at the resume pc; the old span stays dormant (no reuse of its
+       address or generation) */
+    rec_clear(resume_pc, 1);
+    drain();
+    assert(rec.spans[resume_span].kind == SP_DORMANT);
+    assert(block_at(&psxRegs));
+}
+
+/* Blocks leaving dispatch after the exit: the island's own (retire,
+   dormant, retire and free) or another one's; each changes only the epoch */
+static void resume_ctl_retire(void) { retire(resume_span, 0); }
+static void resume_ctl_dormant(void)
+{
+    dormant(resume_span);
+    assert(rec.spans[resume_span].kind == SP_DORMANT || rec.spans[resume_span].kind == SP_DEAD);
+}
+static void resume_ctl_free(void)
+{
+    retire(resume_span, 0);
+    drain();
+}
+static void resume_ctl_other(void)
+{
+    /* A block elsewhere, built and retired after the exit */
+    static const u32 o[] = {0x24a50001, 0x03e00008, 0};
+    u32 pc = psxRegs.pc, word;
+
+    load_words(0x80014000, o, 3);
+    psxRegs.pc = 0x80014000;
+    assert(block_at(&psxRegs));
+    psxRegs.pc = pc;
+    resume.epoch = rec_epoch;
+    assert(ram_word(0x80014000, &word));
+    retire(span_at(rec.blocks[word] - rec.code_addr), 0);
+}
+static void resume_ctl_flush(void) { flush_all(); }
+
+static void check_resume_controls(void)
+{
+    static const struct { const char *name; void (*change)(void); } c[] = {
+        {"pc", resume_ctl_pc},
+        {"load0", resume_ctl_load0}, {"load1", resume_ctl_load1}, {"cycle", resume_ctl_cycle},
+        {"subcycle", resume_ctl_sub}, {"step", resume_ctl_step}, {"gte busy", resume_ctl_gte},
+        {"md busy", resume_ctl_md}, {"stop", resume_ctl_stop}, {"depth", resume_ctl_depth},
+        {"callback", resume_ctl_callback}, {"write map", resume_ctl_map},
+        {"isolate", resume_ctl_isolate}, {"rebuilt", resume_ctl_rebuilt},
+    };
+
+    for (unsigned k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
+        resume_exit(0);
+        if (!resume_ok(&psxRegs)) {
+            fprintf(stderr, "resume %s: no resume before the change\n", c[k].name);
+            abort();
+        }
+        c[k].change();
+        if (resume_ok(&psxRegs)) {
+            fprintf(stderr, "resume %s: resume after the change\n", c[k].name);
+            abort();
+        }
+        rec_depth = 0;
+        rec_callback = 0;
+        resume.valid = 0;
+        psxInt.Shutdown();
+    }
+    /* GPR, LO and HI are not resume conditions: no C on the way changes them
+       (resume_ok() relies on it). A change it rules out is caught by the
+       test builds' watch, not refused. */
+    {
+        static void (*const broken[])(void) = { resume_ctl_gpr, resume_ctl_lo, resume_ctl_hi };
+
+        for (unsigned k = 0; k < 3; k++) {
+            unsigned n = rv32rec_resume_watch_breaks;
+
+            resume_exit(0);
+            broken[k]();
+            rv32rec_resume_watch_expect = 1;
+            if (!resume_ok(&psxRegs) || rv32rec_resume_watch_breaks != n + 1) {
+                fprintf(stderr, "resume contract watch %u: not caught\n", k);
+                abort();
+            }
+            rv32rec_resume_watch_expect = 0;
+            resume.valid = 0;
+            psxInt.Shutdown();
+        }
+    }
+    /* A due exit from a head check leaves no token */
+    resume_exit(1);
+    if (resume.valid || psxRegs.pc != resume_pc) {
+        fprintf(stderr, "resume head exit: token\n");
+        abort();
+    }
+    psxInt.Shutdown();
+    printf("resume controls: %u changes refused, GPR/LO/HI contract watch, head exit without token\n",
+        (unsigned)(sizeof(c) / sizeof(c[0])));
+}
+
+/* A block leaving dispatch after the exit refuses the resume: the
+   island's own (retire, dormant, retire and free), another one, a flush,
+   and across the epoch's wrap. Only the epoch changes: the state checks
+   pass after each change. */
+static void check_resume_removed(void)
+{
+    static const struct { const char *name; void (*change)(void); } c[] = {
+        {"retire", resume_ctl_retire}, {"dormant", resume_ctl_dormant}, {"free", resume_ctl_free},
+        {"other retire", resume_ctl_other}, {"flush", resume_ctl_flush},
+    };
+    __typeof__(resume) s0;
+
+    for (unsigned k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
+        resume_exit(0);
+        if (!resume_ok(&psxRegs)) {
+            fprintf(stderr, "resume %s: no resume before the change\n", c[k].name);
+            abort();
+        }
+        s0 = resume;
+        c[k].change();
+        /* Nothing else that the resume compares changed */
+        if (psxRegs.pc != s0.pc || psxRegs.cycle != s0.cycle
+            || resume_slots()[RV32REC_RESUME_WORDS - 1] != s0.token) {
+            fprintf(stderr, "resume %s: state changed\n", c[k].name);
+            abort();
+        }
+        if (resume_ok(&psxRegs) || rec_epoch == s0.epoch) {
+            fprintf(stderr, "resume %s: resume after the change (epoch %u/%u)\n", c[k].name, rec_epoch, s0.epoch);
+            abort();
+        }
+        resume.valid = 0;
+        psxInt.Shutdown();
+    }
+    /* The epoch across its wrap */
+    for (int removed = 0; removed < 2; removed++) {
+        resume_exit(0);
+        rec_epoch = resume.epoch = 0xffffffffu;
+        if (removed)
+            retire(resume_span, 0);
+        if (resume_ok(&psxRegs) != !removed || (removed && rec_epoch != 0)) {
+            fprintf(stderr, "resume wrap %d: epoch %08x\n", removed, rec_epoch);
+            abort();
+        }
+        resume.valid = 0;
+        psxInt.Shutdown();
+    }
+    printf("resume removed: %u changes refused, epoch wrap\n", (unsigned)(sizeof(c) / sizeof(c[0])));
+}
+
+/* A new block in the owner's freed native bytes; the token then
+   points into other code, which the epoch refuses */
+static void check_resume_reuse(void)
+{
+    const u32 src[] = {0x24420001, 0x14400002, 0, 0x24630001,
+        0x24840001, 0, 0x1000ffff, 0};
+    u32 off, id, start, pc, e0;
+
+    resume_exit(0);
+    assert(resume_ok(&psxRegs));
+    off = resume.token - rec.code_addr;
+    start = rec.spans[resume_span].start;
+    pc = psxRegs.pc;
+    rec_clear(resume_pc, 1);
+    retire(resume_span, 0);
+    drain();
+    e0 = rec_epoch;
+    /* The same code elsewhere: a block of the same size */
+    load_words(0x80012000, src, sizeof(src) / sizeof(src[0]));
+    psxRegs.pc = 0x80012000;
+    assert(block_at(&psxRegs));
+    psxRegs.pc = pc;
+    id = span_at(off);
+    fprintf(stderr, "resume reuse: span %u start %u (old %u) pc %08x\n",
+        id, id ? rec.spans[id].start : 0, start, id ? rec.spans[id].pc : 0);
+    if (!id || rec.spans[id].start != start || rec.spans[id].pc == resume_pc) {
+        fprintf(stderr, "resume reuse: the bytes were not reused\n");
+        abort();
+    }
+    /* The token points into the new block; the new translation changes
+       the epoch on its own */
+    if (rec_epoch == e0 || rec_epoch == resume.epoch) {
+        fprintf(stderr, "resume reuse: epoch %u/%u/%u\n", rec_epoch, e0, resume.epoch);
+        abort();
+    }
+    if (resume_ok(&psxRegs)) {
+        fprintf(stderr, "resume reuse: resume into the new block\n");
+        abort();
+    }
+    resume.valid = 0;
+    psxInt.Shutdown();
+}
+
+/* A due exit to the HLE vsync check leaves no token */
+static void check_resume_bios(void)
+{
+    const u32 src[] = {0x24840001, 0x1000fffe, 0};
+    u8 *body;
+    int ret;
+
+    program_pc = 0x80010000;
+    stop_cycle = 1000;
+    load_words(program_pc, src, sizeof(src) / sizeof(src[0]));
+    setup_program();
+    jit_setup();
+    data_on();
+    psxRegs.biosBranchCheck = program_pc;
+    rec.env.bios_check = program_pc;
+    body = block_at(&psxRegs);
+    psxRegs.next_interupt = 1;
+    ret = run_code(&psxRegs, body, NULL);
+    if (ret >> 1 != RV32REC_X_DUE || resume.valid || psxRegs.pc != program_pc) {
+        fprintf(stderr, "resume bios: ret %d valid %d pc %08x\n", ret >> 1, resume.valid, psxRegs.pc);
+        abort();
+    }
+    psxInt.Shutdown();
+    printf("resume bios: due exit to the vsync check, no token\n");
+}
+
+static void check_resume_owner(void)
+{
+    u32 a = resume_trial(1, 0), b = resume_trial(1, 1), c = resume_trial(0, 0), d = resume_trial(0, 1);
+
+    printf("resume owner: invalidated %08x/%08x, kept %08x/%08x\n", a, b, c, d);
+    assert(a == b && c == d);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -16415,6 +20136,10 @@ int main(int argc, char **argv)
         check_dload();
     } else if (!strcmp(argv[1], "entry")) {
         check_entry();
+        check_mfc0_direct();
+        check_step_request();
+        check_fetch_mismatch();
+        check_step_link_gates();
     } else if (!strcmp(argv[1], "step_change")) {
         check_step_change();
     } else if (!strcmp(argv[1], "replay_link")) {
@@ -16423,6 +20148,7 @@ int main(int argc, char **argv)
         check_load_irq();
     } else if (!strcmp(argv[1], "load_lookahead")) {
         check_lookahead();
+        check_outside_lookahead();
     } else if (!strcmp(argv[1], "load_coverage")) {
         check_load_coverage();
     } else if (!strcmp(argv[1], "jr_hle")) {
@@ -16488,6 +20214,12 @@ int main(int argc, char **argv)
         check_shared_room();
     } else if (!strcmp(argv[1], "gte_rtps")) {
         check_gte_rtps();
+    } else if (!strcmp(argv[1], "gte_rtpt")) {
+        check_gte_rtpt();
+    } else if (!strcmp(argv[1], "gte_known")) {
+        check_gte_known();
+    } else if (!strcmp(argv[1], "gte_dpcs")) {
+        check_gte_dpcs();
     } else if (!strcmp(argv[1], "gte_nclip")) {
         check_gte_nclip();
     } else if (!strcmp(argv[1], "gte_nclip_obs")) {
@@ -16504,8 +20236,87 @@ int main(int argc, char **argv)
         check_gte_join();
     } else if (!strcmp(argv[1], "gte_wrap")) {
         check_gte_wrap();
+    } else if (!strcmp(argv[1], "cursor_exact")) {
+        check_cursor_exact();
+    } else if (!strcmp(argv[1], "lazy_saved")) {
+        check_lazy_saved();
+    } else if (!strcmp(argv[1], "kept_same_page")) {
+        check_kept_same_page();
+    } else if (!strcmp(argv[1], "kept_same_place")) {
+        check_kept_same_place();
+    } else if (!strcmp(argv[1], "kept_live_owner")) {
+        check_kept_live_owner();
+    } else if (!strcmp(argv[1], "kept_detached")) {
+        check_kept_detached();
+    } else if (!strcmp(argv[1], "link_zero") || !strcmp(argv[1], "one_link")
+               || !strcmp(argv[1], "cursor_only") || !strcmp(argv[1], "step_only")) {
+        check_link_recover(argv[1]);
+    } else if (!strcmp(argv[1], "link_lost")) {
+        check_link_lost();
+    } else if (!strcmp(argv[1], "link_dense")) {
+        check_link_dense();
+    } else if (!strcmp(argv[1], "link_jrc")) {
+        check_link_jrc();
+    } else if (!strcmp(argv[1], "link_publish_fail")) {
+        check_link_publish_fail();
+    } else if (!strcmp(argv[1], "link_step_loop")) {
+        check_link_step_loop();
+    } else if (!strcmp(argv[1], "kept_cycle")) {
+        check_kept_cycle();
+    } else if (!strcmp(argv[1], "kept_publish_fail")) {
+        check_kept_publish_fail();
+    } else if (!strcmp(argv[1], "store_same")) {
+        check_store_same();
+    } else if (!strcmp(argv[1], "kept_freed_target")) {
+        check_kept_freed_target();
+    } else if (!strcmp(argv[1], "kept_step_owner")) {
+        check_kept_step_owner();
+    } else if (!strcmp(argv[1], "kept_jrc")) {
+        check_kept_jrc();
+    } else if (!strcmp(argv[1], "kept_running")) {
+        check_kept_running();
+    } else if (!strcmp(argv[1], "smc_dormant")) {
+        check_smc_dormant();
+    } else if (!strcmp(argv[1], "dormant_spill")) {
+        check_dormant_spill();
+    } else if (!strcmp(argv[1], "dormant_aba")) {
+        check_dormant_aba();
+    } else if (!strcmp(argv[1], "hole_short")) {
+        check_hole_short();
+    } else if (!strcmp(argv[1], "victim")) {
+        check_victim();
+    } else if (!strcmp(argv[1], "span_join")) {
+        check_span_join();
+    } else if (!strcmp(argv[1], "t1_sig")) {
+        check_t1_sig();
+    } else if (!strcmp(argv[1], "data_region")) {
+        check_data_region();
+    } else if (!strcmp(argv[1], "pressure")) {
+        check_pressure();
+    } else if (!strcmp(argv[1], "trim")) {
+        check_trim();
+    } else if (!strcmp(argv[1], "span_reuse")) {
+        check_span_reuse();
+    } else if (!strcmp(argv[1], "dormant_group_list")) {
+        check_dormant_group_list();
+    } else if (!strcmp(argv[1], "dormant_flush")) {
+        check_dormant_flush();
+    } else if (!strcmp(argv[1], "unlink_chain")) {
+        check_unlink_chain();
+    } else if (!strcmp(argv[1], "dormant_owner_link")) {
+        check_dormant_owner_link();
+    } else if (!strcmp(argv[1], "dormant")) {
+        check_dormant();
     } else if (!strcmp(argv[1], "link_fail")) {
         check_link_fail();
+    } else if (!strcmp(argv[1], "join_arrivals")) {
+        check_join_arrivals();
+    } else if (!strcmp(argv[1], "join_unseen")) {
+        check_join_unseen();
+    } else if (!strcmp(argv[1], "join_plain")) {
+        check_join_plain();
+    } else if (!strcmp(argv[1], "join_stress")) {
+        check_join_stress();
     } else if (!strcmp(argv[1], "jrc")) {
         check_jrc();
     } else if (!strcmp(argv[1], "jrc2")) {
@@ -16516,8 +20327,22 @@ int main(int argc, char **argv)
         check_emit_bound();
     } else if (!strcmp(argv[1], "busy_thresholds")) {
         check_busy_thresholds();
+    } else if (!strcmp(argv[1], "gte_phase_edges")) {
+        check_gte_phase_edges();
+    } else if (!strcmp(argv[1], "gte_stall_cap")) {
+        check_gte_stall_cap();
     } else if (!strcmp(argv[1], "busy_state")) {
         check_busy_state();
+    } else if (!strcmp(argv[1], "resume_owner")) {
+        check_resume_owner();
+    } else if (!strcmp(argv[1], "resume_controls")) {
+        check_resume_controls();
+    } else if (!strcmp(argv[1], "resume_removed")) {
+        check_resume_removed();
+    } else if (!strcmp(argv[1], "resume_reuse")) {
+        check_resume_reuse();
+    } else if (!strcmp(argv[1], "resume_bios")) {
+        check_resume_bios();
     } else if (!strcmp(argv[1], "busy_exits")) {
         check_busy_exits(0);
     } else if (!strcmp(argv[1], "busy_exits_no_path")) {
@@ -16558,6 +20383,9 @@ int main(int argc, char **argv)
         check_cop2_fold();
     } else if (!strcmp(argv[1], "ram_direct")) {
         check_ram_direct();
+        check_addr_copy();
+        check_addr_slow();
+        check_addr_guard();
     } else if (!strcmp(argv[1], "const_loads")) {
         check_const_loads();
     } else if (!strcmp(argv[1], "stores")) {

@@ -33,35 +33,68 @@ _Static_assert(RV32_HLE_COUNT == hleop_count_, "HLE op count");
 #define HAVE_JIT 0
 #endif
 
-/* State that the core expects from a recompiler build. */
+/* State that the core expects from a recompiler build. With
+   PCSX_CPU0_STACK_REGS the board places psxRegs (main/cpu0_stack.S). */
+#ifndef PCSX_CPU0_STACK_REGS
 psxRegisters psxRegs;
+#else
+_Static_assert(sizeof(psxRegisters) <= RV32REC_KNOWN_AT && RV32REC_KNOWN_AT + 8 <= 896,
+	"CPU0_REGS and CPU0_GTE_KNOWN in main/cpu0_stack.h");
+#endif
 Rcnt rcnts[4];
 struct ndrc_globals ndrc_g;
 
 #define RAM_WORDS	(0x200000 / 4)
 /* Blocks start in one page and may take the first SPILL_WORDS words of
-   the next one (spill), so a load or branch near a page's end keeps the
-   words it needs: a load whose user is a branch needs that branch's slot
-   too. Invalidating a page drops every block that starts in it. */
+   the next one, up to SPILL_MAX for a load or branch run (spill), so a
+   load or branch near a page's end keeps the words it needs: a load whose
+   user is a branch needs that branch's slot too. Invalidating a page drops
+   every block that starts in it. */
 #define PAGE_WORDS	1024
 #define SPILL_WORDS	2
+/* A load or branch run there takes up to SPILL_MAX words. */
+#define SPILL_MAX	8
 #define PAGES		(RAM_WORDS / PAGE_WORDS)
+/* Dormant blocks are listed by the 64-word group of their first word. */
+#define DGROUP_WORDS	64
+#define DGROUPS		(RAM_WORDS / DGROUP_WORDS)
 #ifndef RV32REC_CODE_KB
 #define RV32REC_CODE_KB	2048
 #endif
 #define CODE_SIZE	(RV32REC_CODE_KB * 1024)
-/* Link records. With none free, a new exit stays unlinked and returns
-   to the dispatcher. */
-#define LINKS		16384
-#define NO_LINK		0xffffffffu
+/* Link records, about as many as the code cache holds at a usual 3.5
+   per KiB, at least 16384. A new exit without one stays unlinked until
+   link_recover() frees records and builds its owner again. */
+#ifdef RV32REC_LINKS
+#define LINKS		RV32REC_LINKS	/* host tests */
+#else
+#define LINKS		(RV32REC_CODE_KB * 7 / 2 > 16384 ? RV32REC_CODE_KB * 7 / 2 : 16384)
+#endif
+#define NO_LINK		0xffffu
+/* Link records by target pc: chain heads after the records */
+#define TCHAINS		16384
+/* Owners whose new exits found no record, for link_recover() */
+#define LINK_LOST	64
+#define TCHAIN(pc)	((((pc) >> 2) ^ ((pc) >> 14)) & (TCHAINS - 1))
+#define link_chains()	((u16 *)(rec.links + LINKS))
+#define link_chain(pc)	(link_chains()[TCHAIN(pc)])
+/* Records held by the owners of each code region, after the chains */
+#define region_links()	((u16 *)(link_chains() + TCHAINS))
+/* LINK_LOST owners (id, gen) that lost an exit, after the region counts */
+#define link_lost()	((u16 (*)[2])(region_links() + REGIONS_MAX))
+#define LINKS_ALLOC	(LINKS * sizeof(struct link) + TCHAINS * sizeof(u16) \
+			 + REGIONS_MAX * sizeof(u16) + LINK_LOST * 2 * sizeof(u16))
 /* Step blocks for pcs entered with pending loads, direct-mapped by pc */
 #define STEPS		256
-/* Code regions: filled in turn; the next one is dropped whole when the
-   current one is full. One region flushes everything instead. */
+/* Code regions, each with a copy of the shared routines at its start.
+   The code after the copy is split into spans (struct span). One region
+   flushes everything when full. */
 #ifndef RV32REC_REGION_KB
 #define RV32REC_REGION_KB	1024
 #endif
 #define REGIONS_MAX	64
+/* Keep block check and body entries on the same cache line. */
+#define BLOCK_ALIGN	128
 /* Slow paths built on first use go below the top of the region being
    filled, which keeps this much room for them. Without room they go to
    a scratch slot per nesting depth. */
@@ -70,17 +103,81 @@ struct ndrc_globals ndrc_g;
 /* The second word of a stub that was not patched (addi x0, x0, 0) */
 #define RV32_NOP_WORD	0x00000013u
 
-/* A link slot with a constant guest target, listed under the target page.
-   A link whose source block is gone is dropped on the next walk. */
+/* A link slot with a constant guest target, listed under the target page,
+   under its target pc's chain and under its source (owner span). Records
+   go with their owner. */
 struct link {
 	u8 *slot;
-	u32 from;		/* source block body address */
-	u32 from_word;
 	u32 target;
-	u32 next;
+	u16 next, prev;		/* in the target page's list */
+	u16 tnext, tprev;	/* in the target pc's chain */
+	u16 owner, gen;		/* source span and its generation */
+	u16 out_next;		/* next link of the owner */
 	u8 check;		/* enters the target at its event check */
 	u8 linked;
+	u16 prepare;
 };
+#define NO_OUT		0xffffu
+_Static_assert(LINKS < 0xfffe && LINKS < NO_OUT, "link index fits u16 below LINK_DETACHED");
+
+/* Spans of code in address order within a region: free, an owner (block
+   or step block) or a slow path built for an owner (child). A retired
+   owner (SP_DEAD) is queued and freed with its children at depth 0. A
+   block of an invalidated page is kept (SP_DORMANT, listed by the word
+   group of its pc in bprev/bnext) with the guest words it was built
+   from (struct saved), and runs again when those words are back;
+   free neighbors join. Free spans are kept in bins by region and size
+   class, except the cursor, the span new code goes to first. */
+enum { SP_FREE, SP_BLOCK, SP_STEP, SP_CHILD, SP_DEAD, SP_DORMANT };
+struct span {
+	u32 start, size;	/* offset in rec.code, bytes */
+	u32 pc;			/* owner's guest pc */
+	u16 prev, next;		/* address order, 0 for none */
+	u16 bprev, bnext;	/* bin list; retire queue (bnext) */
+	u16 child;		/* owner: first child; child: next child */
+	u16 out;		/* owner: first outgoing link, NO_OUT */
+	u16 gen;
+	u8 kind, region;
+};
+/* Span records per code byte; span id 0 is none */
+#ifndef RV32REC_SPAN_BYTES
+#define RV32REC_SPAN_BYTES	512
+#endif
+#define SPANS_MAX	0xffffu
+/* Span of each 256-byte granule start */
+#define GRAN_SHIFT	8
+#define BINS		16
+/* A free span taken as the cursor */
+#define CURSOR_MIN	(64 * 1024)
+/* Free spans kept for a translation's growth: holes are taken for the
+   last size of the pc plus this */
+#define HOLE_SLACK	(3 * RV32REC_INSN_ROOM + BLOCK_ALIGN)
+#define HINTS		4096
+/* Regions from which the last one holds saved words */
+#ifndef RV32REC_DATA_REGIONS
+#define RV32REC_DATA_REGIONS	10
+#endif
+/* The pc of a child span that holds saved words (struct saved) */
+#define SAVED_PC	1u
+/* A region retired within this many compiles of the one before starts
+   as many compiles without dormant blocks (with RV32REC_PRESSURE_RETIRES
+   1, any region retire does) */
+#ifndef RV32REC_PRESSURE_COMPILES
+#define RV32REC_PRESSURE_COMPILES	4096
+#endif
+#ifndef RV32REC_PRESSURE_RETIRES
+#define RV32REC_PRESSURE_RETIRES	1
+#endif
+/* Dormant blocks give back link records when a block's exits would take
+   the records over this share of LINKS (%): by default when they would
+   run out */
+#ifndef RV32REC_LINK_TRIM
+#define RV32REC_LINK_TRIM	100
+#endif
+/* Region victim: see victim_region() */
+#ifndef RV32REC_VICTIM_LIVE
+#define RV32REC_VICTIM_LIVE	2
+#endif
 
 /* A step block, for a pc entered with pending loads */
 struct step {
@@ -102,28 +199,71 @@ static struct {
 	u32 *code_bits;		/* RAM words read by translated blocks */
 	u8 page_code[PAGES];	/* RV32REC_PAGE_* */
 	u8 page_pair[PAGES];	/* page_code[p] | page_code[p + 1] */
-	/* Some block of the page covers words of the next page (below
-	   SPILL_WORDS); cleared only when the page is invalidated */
+	/* The next page's first words that blocks of the page cover (at
+	   most SPILL_MAX); cleared only when the page is invalidated */
 	u8 spill[PAGES];
 	struct link *links;
-	u32 link_head[PAGES];
+	u16 link_head[PAGES];
 	u32 link_free, link_used;
+	u32 link_n;		/* records in use */
+	struct span *spans;
+	u16 *gran;
+	struct hint { u32 pc, size; } *hints;
+	u32 span_count, span_free_n;
+	u16 span_free;		/* free span records, by bnext */
+	u16 cursor;
+	u16 dead_head, dead_tail;
+	/* Free spans by region and size class; each region's first span.
+	   Both after the span records. */
+	u16 (*bins)[BINS];
+	u16 *region_first;
+	/* When the cursor last entered each region; the oldest is retired */
+	u32 *region_age, age;
+	u32 used;		/* bytes in owner and child spans */
+	/* Translations to a hole, those that did not fit the hole, cursor
+	   moves, owners retired, children built in a hole of their owner's
+	   region, span records short */
+	u32 hole_fits, hole_shorts, cursor_moves, retires, child_holes, span_short;
+	/* Dormant blocks of each word group; their bytes; blocks revived,
+	   and dormant blocks whose words changed */
+	u16 *dormant;
+	u8 *inv_seen;		/* pages invalidated since the flush */
+	/* By T1_SIG_SLOT(block): mixes of the failed T1 guards recorded in
+	   rec_t1_no for blocks of that slot (t1_sig()) */
+	u32 *t1_sigs;
+	u32 dormant_bytes, revivals, revive_misses, saved_total, link_full_n;
+	/* An exit found no record since the last link_recover(); the owners
+	   in link_lost() (link_lost_n of them, more when link_lost_over) */
+	u8 link_short, link_lost_over;
+	u16 link_lost_n;
+	u32 link_recovers, link_retires;
+	/* Bytes of saved words held; dormant blocks retired on a shortage */
+	u32 saved_bytes, trim_retires;
+	/* The last region holds only saved words when there are at least
+	   rv32rec_data_regions regions (code_regions() fewer for code); 0
+	   for none. Saved words not kept because it was full */
+	u32 data_region, saved_full;
+	/* Exits linked when blocks were revived, and links into them */
+	u32 revive_links, revive_in, revive_visits;
+	u32 walk_visits;	/* link records visited by walk_links(), link_to() */
+	u32 link_sets;		/* link_set() calls */
+	u32 dormant_page;	/* next page whose dormant blocks go on shortage */
+	/* Compiles until which no block is kept dormant: set when a region
+	   is retired, as the code then does not fit */
+	u32 pressure_until;
+	u32 retire_at;		/* compiles at the last region retire */
 	struct rv32rec_env env;
 	int enabled, failed;
 	u32 full_flushes;	/* flushes because the code cache was full */
 	u32 recycles;		/* regions dropped to make room */
-	/* Region size asked for and used, region count, the current region */
+	/* Region size asked for and used, region count, the cursor's region */
 	u32 region_size, region_step, regions, region;
-	u8 *region_end;		/* end of the current region */
-	/* Built slow paths fill the current region down from its end to
-	   here; translations stop below it. */
+	/* The cursor span: translations go up from code_ptr, slow paths of
+	   its region's owners down from build_ptr. */
 	u8 *build_ptr;
 	u8 *scratch;		/* SCRATCH_SLOTS slots of RV32REC_SLOW_MAX bytes */
 	u32 scratch_slots;	/* slots in use, one per nesting depth */
 	u32 builds, build_bytes, build_fallbacks, build_retries;
-	u8 *region_fill[REGIONS_MAX];	/* end of the code in each region */
-	/* start of the built slow paths at each region's top */
-	u8 *region_built[REGIONS_MAX];
 	u32 copy_size;		/* shared routine copy at each region start */
 	u32 compiles;	/* blocks and step blocks translated */
 	u32 block_count, guest_words, covered_words;	/* since the last flush */
@@ -166,6 +306,15 @@ static u8 rec_dirty;
 /* Generated frames running. Code is not built and the interpreter does
    not run while one is. */
 static int rec_depth;
+
+/* See rec.data_region; tests set it before a flush. */
+unsigned rv32rec_data_regions = RV32REC_DATA_REGIONS;
+
+/* Regions for code: all but the saved word region */
+static u32 code_regions(void)
+{
+	return rec.data_region ? rec.regions - 1 : rec.regions;
+}
 
 /* Callback ExecuteBlock calls running. Generated code then has a budget
    of 0, so every unit boundary leaves to C or to the callback entry. */
@@ -252,13 +401,13 @@ static int publish(void *code, size_t size)
 	return !rec.failed && rv32rec_exec_publish(code, size);
 }
 
-static void publish_slot(u8 *slot)
+static void publish_slot_range(u8 *slot, unsigned prepare)
 {
 #ifdef RV32REC_STATS
 	s64 t = rv32rec_now_us();
 #endif
 	/* The dispatcher drops all code after a failure. */
-	if (!publish(slot, RV32REC_SLOT))
+	if (!publish(slot - prepare, prepare + RV32REC_SLOT))
 		rec.failed = 1;
 	STAT(publishes, 1);
 	STAT(publish_us, rv32rec_now_us() - t);
@@ -268,79 +417,158 @@ static void link_set(struct link *l, u8 *body)
 {
 	u8 *dest = l->check ? body - (RV32REC_BODY - RV32REC_CHECK) : body;
 
-	rv32rec_link(l->slot, code_addr(l->slot), code_addr(dest));
-	publish_slot(l->slot);
+	(rec.env.rvc ? rv32rec_link_rvc : rv32rec_link)(l->slot, code_addr(l->slot),
+		code_addr(dest));
+	if (l->prepare)
+		rv32rec_step_gate(l->slot - l->prepare, l->prepare, 1);
+	publish_slot_range(l->slot, l->prepare);
 	l->linked = 1;
+#ifdef RV32REC_STATS
+	rec.link_sets++;
+#endif
 	STAT(links, 1);
+}
+
+/* Whether linked record l leads to body: its slot holds what link_set()
+   would write. */
+static int link_leads(const struct link *l, u8 *body)
+{
+	u8 *dest = l->check ? body - (RV32REC_BODY - RV32REC_CHECK) : body;
+	u32 w[2];
+
+	(rec.env.rvc ? rv32rec_link_rvc : rv32rec_link)(w, code_addr(l->slot),
+		code_addr(dest));
+	return !memcmp(w, l->slot, sizeof(w));
 }
 
 static void link_clear(struct link *l)
 {
+	if (l->prepare)
+		rv32rec_step_gate(l->slot - l->prepare, l->prepare, 0);
 	rv32rec_unlink(l->slot);
-	publish_slot(l->slot);
+	publish_slot_range(l->slot, l->prepare);
 	l->linked = 0;
 	STAT(unlinks, 1);
 }
 
-/* Walks the links into a page and drops those from dead blocks. Links
-   pending for pc are set to body; with body NULL, all are cleared. Link
-   patches stop at a failed publication (rec.failed): the dispatcher
-   drops all code before any runs. */
-static void walk_links(u32 page, u32 pc, u8 *body)
+static int link_live(const struct link *l)
 {
-	u32 *next = &rec.link_head[page], i;
+	const struct span *o = &rec.spans[l->owner];
+
+	return o->gen == l->gen && (o->kind == SP_BLOCK || o->kind == SP_STEP);
+}
+
+/* Sets the pending links to pc whose owner is live to body. */
+static void link_to(u32 pc, u8 *body)
+{
 	struct link *l;
 
-	while (!rec.failed && (i = *next) != NO_LINK) {
+	for (u32 i = link_chain(pc); i != NO_LINK && !rec.failed; i = l->tnext) {
 		l = &rec.links[i];
-		if (rec.blocks[l->from_word] != l->from) {
-			*next = l->next;
-			l->next = rec.link_free;
-			rec.link_free = i;
-			continue;
-		}
-		if (!body) {
-			if (l->linked)
-				link_clear(l);
-		} else if (!l->linked && l->target == pc)
+#ifdef RV32REC_STATS
+		rec.walk_visits++;
+#endif
+		if (!l->linked && l->target == pc && link_live(l))
 			link_set(l, body);
-		next = &l->next;
 	}
 }
 
-/* Drops the link records whose slots are in [lo, hi), without
-   touching the slots. */
-static void links_drop(const u8 *lo, const u8 *hi)
+/* Clears the links into a page from live owners. Dormant owners' links
+   are out of the lists (link_detach()) and stay for revive() to check;
+   retired owners are not entered again.
+   Link patches stop at a failed publication (rec.failed), here and in
+   link_to(): the dispatcher drops all code before any runs. */
+static void walk_links(u32 page)
 {
-	for (u32 p = 0; p < PAGES; p++) {
-		u32 *next = &rec.link_head[p], i;
+	struct link *l;
 
-		while ((i = *next) != NO_LINK) {
-			struct link *l = &rec.links[i];
-
-			if (l->slot >= lo && l->slot < hi) {
-				*next = l->next;
-				l->next = rec.link_free;
-				rec.link_free = i;
-			} else
-				next = &l->next;
-		}
+	for (u32 i = rec.link_head[page]; i != NO_LINK && !rec.failed; i = l->next) {
+		l = &rec.links[i];
+#ifdef RV32REC_STATS
+		rec.walk_visits++;
+#endif
+		if (l->linked && link_live(l))
+			link_clear(l);
 	}
 }
 
-/* Clears the links to a block that another block at the same RAM word
-   replaces. Its own links are then dropped as dead. */
-static void unlink_block(u32 page, u32 pc)
+/* prev of a record out of its page list and chain: its owner is
+   dormant (link_detach()) */
+#define LINK_DETACHED	0xfffeu
+
+/* Puts record i at the head of its target page's list and pc's chain. */
+static void link_attach(u32 i)
+{
+	struct link *l = &rec.links[i];
+	u32 word = 0;
+	u16 *head;
+
+	/* Records have RAM targets. */
+	ram_word(l->target, &word);
+	head = &rec.link_head[word / PAGE_WORDS];
+	l->prev = NO_LINK;
+	l->next = *head;
+	if (*head != NO_LINK)
+		rec.links[*head].prev = i;
+	*head = i;
+	head = &link_chain(l->target);
+	l->tprev = NO_LINK;
+	l->tnext = *head;
+	if (*head != NO_LINK)
+		rec.links[*head].tprev = i;
+	*head = i;
+}
+
+/* Takes record i out of its page list and chain; the slot stays. */
+static void link_detach(u32 i)
+{
+	struct link *l = &rec.links[i];
+	u32 word = 0;
+
+	if (l->prev == LINK_DETACHED)
+		return;
+	ram_word(l->target, &word);
+	if (l->prev != NO_LINK)
+		rec.links[l->prev].next = l->next;
+	else
+		rec.link_head[word / PAGE_WORDS] = l->next;
+	if (l->next != NO_LINK)
+		rec.links[l->next].prev = l->prev;
+	if (l->tprev != NO_LINK)
+		rec.links[l->tprev].tnext = l->tnext;
+	else
+		link_chain(l->target) = l->tnext;
+	if (l->tnext != NO_LINK)
+		rec.links[l->tnext].tprev = l->tprev;
+	l->prev = LINK_DETACHED;
+}
+
+/* Drops record i, without touching the slot. */
+static void link_del(u32 i)
+{
+	struct link *l = &rec.links[i];
+
+	link_detach(i);
+	region_links()[rec.spans[l->owner].region]--;
+	l->next = rec.link_free;
+	rec.link_free = i;
+	rec.link_n--;
+}
+
+/* Clears the links to the block at pc. */
+static void unlink_block(u32 pc)
 {
 	u32 i;
 
-	for (i = rec.link_head[page]; i != NO_LINK && !rec.failed; i = rec.links[i].next)
+	for (i = link_chain(pc); i != NO_LINK && !rec.failed; i = rec.links[i].tnext)
 		if (rec.links[i].linked && rec.links[i].target == pc)
 			link_clear(&rec.links[i]);
 }
 
-static void add_link(u8 *slot, u32 from, u32 from_word, u32 target, int check)
+static void add_link_prepare(u8 *slot, u32 owner, u32 target, int check,
+	unsigned prepare)
 {
+	struct span *o = &rec.spans[owner];
 	struct link *l;
 	u32 word, i;
 	u8 *body;
@@ -353,21 +581,42 @@ static void add_link(u8 *slot, u32 from, u32 from_word, u32 target, int check)
 	} else if (rec.link_used < LINKS)
 		i = rec.link_used++;
 	else {
+		rec.link_full_n++;
 		STAT(link_full, 1);
+		/* Built again with records after link_recover() */
+		rec.link_short = 1;
+		/* Once per owner: its exits come one after another */
+		if (rec.link_lost_n && link_lost()[rec.link_lost_n - 1][0] == owner
+		    && link_lost()[rec.link_lost_n - 1][1] == o->gen)
+			;
+		else if (rec.link_lost_n < LINK_LOST) {
+			link_lost()[rec.link_lost_n][0] = owner;
+			link_lost()[rec.link_lost_n++][1] = o->gen;
+		} else
+			rec.link_lost_over = 1;
 		return;
 	}
+	rec.link_n++;
+	region_links()[o->region]++;
 	l = &rec.links[i];
 	l->slot = slot;
-	l->from = from;
-	l->from_word = from_word;
+	l->owner = owner;
+	l->gen = o->gen;
 	l->target = target;
 	l->check = check;
 	l->linked = 0;
-	l->next = rec.link_head[word / PAGE_WORDS];
-	rec.link_head[word / PAGE_WORDS] = i;
+	l->prepare = prepare;
+	link_attach(i);
+	l->out_next = o->out;
+	o->out = i;
 	body = find_block(target);
 	if (body)
 		link_set(l, body);
+}
+
+static void add_link(u8 *slot, u32 owner, u32 target, int check)
+{
+	add_link_prepare(slot, owner, target, check, 0);
 }
 
 static u8 *region_start(u32 r)
@@ -386,8 +635,661 @@ static u8 *region_code(u32 r)
 	return region_start(r) + rec.copy_size;
 }
 
-/* Splits the code area after the shared code into regions and writes a
-   copy of the shared routines at each region start. */
+/* The routine copy that code in region r calls */
+static u32 region_copy(u32 r)
+{
+	return rec.copy_size ? code_addr(region_start(r)) : 0;
+}
+
+#ifndef SPAN_FREED
+#define SPAN_FREED(s)	((void)0)
+#endif
+
+static unsigned bin_class(u32 size)
+{
+	int c = 31 - __builtin_clz(size | 1) - 5;
+
+	return c < 0 ? 0 : c >= BINS ? BINS - 1 : c;
+}
+
+static void bin_put(u32 id)
+{
+	struct span *s = &rec.spans[id];
+	u16 *head = &rec.bins[s->region][bin_class(s->size)];
+
+	s->bprev = 0;
+	s->bnext = *head;
+	if (*head)
+		rec.spans[*head].bprev = id;
+	*head = id;
+}
+
+/* Before the span's size changes */
+static void bin_del(u32 id)
+{
+	struct span *s = &rec.spans[id];
+
+	if (s->bprev)
+		rec.spans[s->bprev].bnext = s->bnext;
+	else
+		rec.bins[s->region][bin_class(s->size)] = s->bnext;
+	if (s->bnext)
+		rec.spans[s->bnext].bprev = s->bprev;
+}
+
+static u32 span_new(void)
+{
+	u32 id = rec.span_free;
+
+	if (id) {
+		rec.span_free = rec.spans[id].bnext;
+		rec.span_free_n--;
+	}
+	return id;
+}
+
+/* Changes with the page write map, T1 state, flushes, notes, translation
+   and blocks leaving dispatch: what a resumed island's code relies on */
+static u32 rec_epoch;
+
+static void span_drop(u32 id)
+{
+	struct span *s = &rec.spans[id];
+
+	s->gen++;
+	s->kind = SP_FREE;
+	s->size = 0;
+	s->bnext = rec.span_free;
+	rec.span_free = id;
+	rec.span_free_n++;
+}
+
+/* Points the granules that start in [start, start + size) at span id. */
+static void gran_set(u32 start, u32 size, u32 id)
+{
+	for (u32 g = (start + (1u << GRAN_SHIFT) - 1) >> GRAN_SHIFT;
+	     g << GRAN_SHIFT < start + size; g++)
+		rec.gran[g] = id;
+}
+
+/* The span holding code offset off, or 0 */
+static u32 span_at(u32 off)
+{
+	u32 id = rec.gran[off >> GRAN_SHIFT];
+
+	if (!id || rec.spans[id].start > off) {
+		u32 r = (off - (u32)(rec.code_start - rec.code)) / rec.region_step;
+
+		id = rec.region_first[r < rec.regions ? r : rec.regions - 1];
+	}
+	while (id && off >= rec.spans[id].start + rec.spans[id].size)
+		id = rec.spans[id].next;
+	return id && off >= rec.spans[id].start ? id : 0;
+}
+
+static void cursor_sync(void)
+{
+	const struct span *s = &rec.spans[rec.cursor];
+
+	/* No cursor (span 0 has no bytes) until room_take() finds one */
+	if (!rec.cursor) {
+		rec.build_ptr = rec.code_ptr;
+		return;
+	}
+
+	rec.code_ptr = rec.code + s->start;
+	rec.build_ptr = rec.code_ptr + s->size;
+	rec.region = s->region;
+	rec.env.copy = region_copy(s->region);
+}
+
+/* Makes free span id the cursor; the old one goes to its bin. */
+static void cursor_set(u32 id)
+{
+	u32 old = rec.cursor;
+
+	if (old != id) {
+		if (old && rec.spans[old].kind == SP_FREE && rec.spans[old].size)
+			bin_put(old);
+		bin_del(id);
+		rec.cursor = id;
+		if (rec.spans[id].region != rec.region)
+			rec.region_age[rec.spans[id].region] = ++rec.age;
+	}
+	cursor_sync();
+}
+
+/* Splits n bytes off the front (or the back) of free span f, which is in
+   no bin; returns the span of those bytes, f itself when n is its size.
+   Needs a free span record when n is less. */
+static u32 carve(u32 f, u32 n, int back)
+{
+	struct span *s = &rec.spans[f], *c;
+	u32 id;
+
+	if (n == s->size)
+		return f;
+	id = span_new();
+	assert(id);
+	c = &rec.spans[id];
+	s = &rec.spans[f];
+	c->region = s->region;
+	c->size = n;
+	c->pc = 0;
+	c->child = 0;
+	c->out = NO_OUT;
+	c->kind = SP_FREE;
+	if (!back) {
+		c->start = s->start;
+		s->start += n;
+		c->prev = s->prev;
+		c->next = f;
+		if (s->prev)
+			rec.spans[s->prev].next = id;
+		else
+			rec.region_first[s->region] = id;
+		s->prev = id;
+	} else {
+		c->start = s->start + s->size - n;
+		c->prev = f;
+		c->next = s->next;
+		if (s->next)
+			rec.spans[s->next].prev = id;
+		s->next = id;
+	}
+	s->size -= n;
+	gran_set(c->start, n, id);
+	return id;
+}
+
+/* Joins spans a and b, a ending where b starts; the larger keeps its
+   record, so only the smaller one's granules are written. Returns the
+   joined span. */
+static u32 absorb(u32 a, u32 b)
+{
+	struct span *x = &rec.spans[a], *y = &rec.spans[b];
+
+	if (x->size >= y->size) {
+		x->size += y->size;
+		x->next = y->next;
+		if (y->next)
+			rec.spans[y->next].prev = a;
+		gran_set(y->start, y->size, a);
+		span_drop(b);
+		return a;
+	}
+	y->start = x->start;
+	y->size += x->size;
+	y->prev = x->prev;
+	if (x->prev)
+		rec.spans[x->prev].next = b;
+	else
+		rec.region_first[x->region] = b;
+	gran_set(x->start, x->size, b);
+	span_drop(a);
+	return b;
+}
+
+/* Frees span id and joins it with its free neighbors. */
+static void span_free(u32 id)
+{
+	struct span *s = &rec.spans[id];
+	u32 p = s->prev, n;
+
+	SPAN_FREED(s);
+	if (s->kind != SP_FREE)
+		rec.used -= s->size;
+	if (s->kind == SP_CHILD && s->pc == SAVED_PC)
+		rec.saved_bytes -= s->size;
+	s->kind = SP_FREE;
+	s->pc = 0;
+	s->child = 0;
+	s->out = NO_OUT;
+	if (p && rec.spans[p].kind == SP_FREE) {
+		int cursor = p == rec.cursor;
+
+		if (!cursor)
+			bin_del(p);
+		id = absorb(p, id);
+		if (cursor)
+			rec.cursor = id;
+	}
+	n = rec.spans[id].next;
+	if (n && rec.spans[n].kind == SP_FREE) {
+		int cursor = n == rec.cursor || id == rec.cursor;
+
+		if (n != rec.cursor)
+			bin_del(n);
+		id = absorb(id, n);
+		if (cursor)
+			rec.cursor = id;
+	}
+	if (id != rec.cursor)
+		bin_put(id);
+	else
+		cursor_sync();
+}
+
+/* The smallest free span of at least need bytes in region r (all regions
+   for r < 0), from the first entries of each bin; 0 if none */
+static u32 bin_fit(int r, u32 need)
+{
+	u32 lo = r < 0 ? 0 : r, hi = r < 0 ? code_regions() : (u32)r + 1, best = 0;
+
+	for (unsigned c = bin_class(need); c < BINS && !best; c++)
+		for (u32 q = lo; q < hi; q++)
+			for (u32 id = rec.bins[q][c], k = 0; id && k < 16;
+			     id = rec.spans[id].bnext, k++)
+				if (rec.spans[id].size >= need
+				    && (!best || rec.spans[id].size < rec.spans[best].size))
+					best = id;
+	return best;
+}
+
+/* The largest free span of at least CURSOR_MIN bytes in the first
+   region that has one, from the cursor's region on (near code links
+   in fewer instructions); 0 if none */
+static u32 cursor_find(void)
+{
+	u32 best = 0;
+
+	for (u32 k = 0; k < code_regions() && !best; k++) {
+		u32 q = (rec.region + k) % code_regions();
+
+		for (int c = BINS - 1; c >= (int)bin_class(CURSOR_MIN); c--)
+			for (u32 id = rec.bins[q][c]; id; id = rec.spans[id].bnext)
+				if (rec.spans[id].size >= CURSOR_MIN
+				    && (!best || rec.spans[id].size > rec.spans[best].size))
+					best = id;
+	}
+	return best;
+}
+
+/* Takes used bytes from the front of free span id, a hole or the cursor,
+   for a translation; returns their span. A cursor taken whole is no
+   longer the cursor. */
+static u32 take(u32 id, u32 used)
+{
+	u32 owner;
+
+	if (id != rec.cursor) {
+		bin_del(id);
+		owner = carve(id, used, 0);
+		if (owner != id)
+			bin_put(id);
+		rec.hole_fits++;
+		return owner;
+	}
+	owner = carve(id, used, 0);
+	if (owner == id)
+		rec.cursor = 0;
+	cursor_sync();
+	return owner;
+}
+
+/* Owner span to an owner, used bytes */
+static void span_own(u32 id, u8 kind, u32 pc)
+{
+	struct span *s = &rec.spans[id];
+
+	s->kind = kind;
+	s->pc = pc;
+	s->child = 0;
+	s->out = NO_OUT;
+	rec.used += s->size;
+}
+
+/* The body of owner s */
+static u8 *span_body(const struct span *s)
+{
+	u8 *p = rec.code + s->start;
+
+	if (s->kind == SP_STEP)
+		return p + SIZE_WORD + RV32REC_BODY;
+	/* Padding is a record with the step bit */
+	if (*(const u32 *)p & STEP_BIT)
+		p += *(const u32 *)p & ~STEP_BIT;
+	return p + SIZE_WORD + BLOCK_FIRST + RV32REC_BODY;
+}
+
+static struct step *step_set(u32 pc);
+
+/* Guest words a block was built from, in a child span of the block
+   (pc SAVED_PC) in the saved word region: the words it marks in
+   code_bits. */
+struct saved {
+	u16 covered, count;	/* from the block's word */
+	u16 ff_n;		/* ff words from ff_lo */
+	u8 t1;			/* env.t1 at the build */
+	u8 pad;
+	u32 ff_lo;		/* RAM word */
+	u32 t1_sig;		/* t1_sig() of the pc at the build */
+	u32 words[];		/* first words, then ff words */
+};
+
+/* The next page's words given past the covered ones (spill reads):
+   [*lo, word + count) */
+static u32 spill_n(u32 word, u32 covered, u32 count, u32 *lo)
+{
+	u32 end = (word / PAGE_WORDS + 1) * PAGE_WORDS;
+
+	*lo = word + covered > end ? word + covered : end;
+	return word + count > *lo ? word + count - *lo : 0;
+}
+
+/* Saved words: the covered ones, the spill reads, the ff words */
+static u32 saved_n(u32 word, u32 covered, u32 count, u32 ff_n)
+{
+	u32 lo;
+
+	return covered + spill_n(word, covered, count, &lo) + ff_n;
+}
+
+static void saved_put(u32 *dst, u32 word, u32 covered, u32 count, u32 ff_lo, u32 ff_n)
+{
+	const u32 *ram = (const u32 *)psxRegs.ptrs.psxM;
+	u32 lo, n = spill_n(word, covered, count, &lo);
+
+	memcpy(dst, ram + word, covered * 4);
+	memcpy(dst + covered, ram + lo, n * 4);
+	memcpy(dst + covered + n, ram + ff_lo, ff_n * 4);
+}
+
+static int saved_same(const struct saved *v, u32 word)
+{
+	const u32 *ram = (const u32 *)psxRegs.ptrs.psxM;
+	u32 lo, n = spill_n(word, v->covered, v->count, &lo);
+
+	return !memcmp(v->words, ram + word, v->covered * 4)
+		&& !memcmp(v->words + v->covered, ram + lo, n * 4)
+		&& !memcmp(v->words + v->covered + n, ram + v->ff_lo, v->ff_n * 4);
+}
+
+static u32 t1_sig(u32 pc);
+
+/* Keeps the words block id was built from in a child span in the saved
+   word region, apart from code. Without one or without room the block
+   is not kept dormant later. */
+static void saved_keep(u32 id, u32 word, u32 covered, u32 count, u32 ff_lo, u32 ff_n)
+{
+	struct span *o = &rec.spans[id];
+	u32 size = sizeof(struct saved) + 4 * saved_n(word, covered, count, ff_n), f = 0, c;
+	struct saved *v;
+
+	if (!rec.data_region || rec.span_free_n < 2)
+		return;
+	if (!(f = bin_fit(rec.data_region, size))) {
+		rec.saved_full++;
+		return;
+	}
+	bin_del(f);
+	c = carve(f, size, 0);
+	if (c != f)
+		bin_put(f);
+	rec.spans[c].kind = SP_CHILD;
+	rec.spans[c].pc = SAVED_PC;
+	rec.spans[c].child = o->child;
+	o->child = c;
+	rec.used += size;
+	rec.saved_total += size;
+	rec.saved_bytes += size;
+	v = (struct saved *)(rec.code + rec.spans[c].start);
+	v->covered = covered;
+	v->count = count;
+	v->t1 = rec.env.t1;
+	v->pad = 0;
+	v->t1_sig = t1_sig(o->pc);
+	v->ff_lo = ff_lo;
+	v->ff_n = ff_n;
+	saved_put(v->words, word, covered, count, ff_lo, ff_n);
+}
+
+/* The saved words of block s, or NULL */
+static struct saved *span_saved(const struct span *s)
+{
+	for (u32 c = s->child; c; c = rec.spans[c].child)
+		if (rec.spans[c].pc == SAVED_PC)
+			return (struct saved *)(rec.code + rec.spans[c].start);
+	return NULL;
+}
+
+/* Bytes of dormant block s with its built paths, without saved words */
+static u32 dormant_size(const struct span *s)
+{
+	u32 n = s->size;
+
+	for (u32 c = s->child; c; c = rec.spans[c].child)
+		if (rec.spans[c].pc != SAVED_PC)
+			n += rec.spans[c].size;
+	return n;
+}
+
+static void dormant_del(u32 id)
+{
+	struct span *s = &rec.spans[id];
+	u32 word = 0;
+
+	/* Dormant blocks have RAM pcs. */
+	ram_word(s->pc, &word);
+	if (s->bprev)
+		rec.spans[s->bprev].bnext = s->bnext;
+	else
+		rec.dormant[word / DGROUP_WORDS] = s->bnext;
+	if (s->bnext)
+		rec.spans[s->bnext].bprev = s->bprev;
+	rec.dormant_bytes -= dormant_size(s);
+}
+
+static void retire(u32 id, int unlinked);
+
+/* Keeps block id of an invalidated page; the caller cleared the links
+   into it. */
+static void dormant(u32 id)
+{
+	struct span *s = &rec.spans[id];
+	u16 *head;
+	u32 word;
+
+	if (!id || s->kind != SP_BLOCK || !ram_word(s->pc, &word))
+		return;
+	if (!span_saved(s) || (s32)(rec.compiles - rec.pressure_until) < 0) {
+		retire(id, 1);
+		return;
+	}
+	if (rec.blocks[word] == code_addr(span_body(s)))
+		rec.blocks[word] = 0;
+	s->kind = SP_DORMANT;
+	rec_epoch++;
+	/* Its links leave the lists that invalidations and new blocks walk;
+	   revive() puts them back. */
+	for (u32 i = s->out; i != NO_OUT; i = rec.links[i].out_next)
+		link_detach(i);
+	head = &rec.dormant[word / DGROUP_WORDS];
+	s->bprev = 0;
+	s->bnext = *head;
+	if (*head)
+		rec.spans[*head].bprev = id;
+	*head = id;
+	rec.dormant_bytes += dormant_size(s);
+}
+
+/* Retires owner id: takes it out of the block or step table and clears
+   the links into it (unless the caller did: unlinked), so nothing new
+   reaches it. Its bytes, children and outgoing link records stay until
+   drain(): code may still run in it. */
+static void retire(u32 id, int unlinked)
+{
+	struct span *s = &rec.spans[id];
+	u8 *body;
+	u32 word;
+
+	if (!id || (s->kind != SP_BLOCK && s->kind != SP_STEP && s->kind != SP_DORMANT))
+		return;
+	body = span_body(s);
+	if (s->kind == SP_DORMANT)
+		dormant_del(id);
+	else if (s->kind == SP_BLOCK) {
+		if (ram_word(s->pc, &word) && rec.blocks[word] == code_addr(body)) {
+			rec.blocks[word] = 0;
+			if (!unlinked)
+				unlink_block(s->pc);
+		}
+	} else {
+		struct step *set = step_set(s->pc);
+
+		for (int k = 0; k < 2; k++)
+			if (set[k].valid && set[k].body == body)
+				set[k].valid = 0;
+	}
+	s->kind = SP_DEAD;
+	rec_epoch++;
+	s->bnext = 0;
+	if (rec.dead_tail)
+		rec.spans[rec.dead_tail].bnext = id;
+	else
+		rec.dead_head = id;
+	rec.dead_tail = id;
+	rec.retires++;
+}
+
+/* Frees the retired owners, with their children and outgoing link
+   records, when no generated code runs. After a failed publication the
+   bytes stay; the dispatcher flushes. */
+static void drain(void)
+{
+	u32 id;
+
+	if (rec.failed || rec_depth)
+		return;
+	while ((id = rec.dead_head)) {
+		struct span *s = &rec.spans[id];
+		u32 c, n;
+
+		rec.dead_head = s->bnext;
+		if (!rec.dead_head)
+			rec.dead_tail = 0;
+		for (u32 i = s->out; i != NO_OUT; i = rec.links[i].out_next)
+			link_del(i);
+		for (c = s->child; c; c = n) {
+			n = rec.spans[c].child;
+			span_free(c);
+		}
+		span_free(id);
+	}
+}
+
+/* Retires all owners of region r and frees them. */
+static void region_retire(u32 r)
+{
+	for (u32 id = rec.region_first[r]; id; id = rec.spans[id].next)
+		retire(id, 0);
+	drain();
+}
+
+static u32 hint_get(u32 pc)
+{
+	const struct hint *h = &rec.hints[pc >> 2 & (HINTS - 1)];
+
+	return h->pc == pc ? h->size : 0;
+}
+
+static void hint_put(u32 pc, u32 size)
+{
+	struct hint *h = &rec.hints[pc >> 2 & (HINTS - 1)];
+
+	h->pc = pc;
+	h->size = size;
+}
+
+/* Live bytes of region r: blocks, step blocks and built paths */
+static u32 region_live(u32 r)
+{
+	u32 live = 0;
+
+	for (u32 q = rec.region_first[r]; q; q = rec.spans[q].next)
+		if (rec.spans[q].kind == SP_BLOCK || rec.spans[q].kind == SP_STEP
+		    || (rec.spans[q].kind == SP_CHILD && rec.spans[q].pc != SAVED_PC))
+			live += rec.spans[q].size;
+	return live;
+}
+
+/* The code region to retire for room, not the cursor's: with
+   RV32REC_VICTIM_LIVE 0 the one the cursor left longest ago; 1 the one
+   with the fewest live bytes (dormant ones go first); 2 that among the
+   older half. Ties go to the older one. */
+static u32 victim_region(void)
+{
+	u32 n = code_regions(), id = (rec.region + 1) % n, best = ~0u;
+
+	for (u32 r = 0; r < n; r++) {
+		u32 live = 0, older = 0;
+
+		if (r == rec.region)
+			continue;
+		if (RV32REC_VICTIM_LIVE == 2) {
+			for (u32 q = 0; q < n; q++)
+				older += q != rec.region && q != r && rec.region_age[q] < rec.region_age[r];
+			/* Not among the older half of the n - 1 candidates */
+			if (older >= n / 2)
+				continue;
+		}
+		if (RV32REC_VICTIM_LIVE)
+			live = region_live(r);
+		if (live < best || (live == best && rec.region_age[r] < rec.region_age[id])) {
+			best = live;
+			id = r;
+		}
+	}
+	return id;
+}
+
+/* The free span for a translation: the cursor when it has need bytes
+   and the lazy reserve; else, with fit, a hole of fit bytes; else a new
+   cursor: the largest free span, or the next region once its code is
+   retired. Returns 0 when the cache must be flushed. */
+static u32 room_take(size_t need, u32 fit)
+{
+	size_t reserve = rec.env.lazy ? BUILD_RESERVE : 0;
+	u32 id;
+
+	for (u32 tries = 0; tries <= rec.regions && !rec.failed; tries++) {
+		if (rec.span_free_n >= 4) {
+			if (rec.spans[rec.cursor].size >= need + reserve)
+				return rec.cursor;
+			if (fit && (id = bin_fit(-1, fit)))
+				return id;
+			if ((id = cursor_find())) {
+				cursor_set(id);
+				rec.cursor_moves++;
+				continue;
+			}
+		} else
+			rec.span_short++;
+		if (code_regions() < 2)
+			break;
+		id = victim_region();
+		region_retire(id);
+		if (rec.failed)
+			break;
+		/* A region just emptied takes code without the lazy reserve. */
+		reserve = 0;
+		if (RV32REC_PRESSURE_RETIRES < 2
+		    || rec.compiles - rec.retire_at < RV32REC_PRESSURE_COMPILES)
+			rec.pressure_until = rec.compiles + RV32REC_PRESSURE_COMPILES;
+		rec.retire_at = rec.compiles;
+		rec.recycles++;
+		STAT(recycles, 1);
+		/* One free span unless a child outlived its owner */
+		id = rec.region_first[id];
+		if (rec.spans[id].kind == SP_FREE)
+			cursor_set(id);
+	}
+	return 0;
+}
+
+/* Splits the code area after the shared code into regions, writes a
+   copy of the shared routines at each region start and makes each
+   region's code one free span. */
 static void regions_reset(void)
 {
 	size_t total = rec.code_end - rec.code_start;
@@ -412,12 +1314,43 @@ static void regions_reset(void)
 		n = (n + 3) & ~(size_t)3;
 		assert(!r || n == rec.copy_size);
 		rec.copy_size = n;
-		rec.region_fill[r] = region_code(r);
-		rec.region_built[r] = region_limit(r);
 	}
-	rec.region = 0;
-	rec.region_end = rec.build_ptr = region_limit(0);
-	rec.env.copy = rec.copy_size ? code_addr(region_start(0)) : 0;
+	memset(rec.gran, 0, (((rec.code_end - rec.code) >> GRAN_SHIFT) + 1) * sizeof(*rec.gran));
+	memset(rec.bins, 0, REGIONS_MAX * sizeof(*rec.bins));
+	rec.span_free = 0;
+	rec.span_free_n = 0;
+	for (u32 id = rec.span_count - 1; id; id--) {
+		memset(&rec.spans[id], 0, sizeof(rec.spans[id]));
+		span_drop(id);
+	}
+	for (u32 r = 0; r < rec.regions; r++) {
+		u32 id = span_new();
+		struct span *s = &rec.spans[id];
+
+		s->start = region_code(r) - rec.code;
+		s->size = region_limit(r) - region_code(r);
+		s->region = r;
+		s->prev = s->next = s->child = 0;
+		s->out = NO_OUT;
+		rec.region_first[r] = id;
+		gran_set(s->start, s->size, id);
+		if (r)
+			bin_put(id);
+	}
+	rec.data_region = rec.regions >= rv32rec_data_regions && rec.regions > 1
+		? rec.regions - 1 : 0;
+	memset(rec.region_age, 0, REGIONS_MAX * sizeof(*rec.region_age));
+	memset(rec.dormant, 0, DGROUPS * sizeof(*rec.dormant));
+	memset(rec.inv_seen, 0, PAGES);
+	rec.dormant_bytes = 0;
+	rec.age = rec.region_age[0] = 1;
+	rec.cursor = rec.region_first[0];
+	rec.dead_head = rec.dead_tail = 0;
+	rec.used = 0;
+	rec.saved_bytes = 0;
+	rec.pressure_until = rec.compiles;
+	rec.retire_at = rec.compiles - RV32REC_PRESSURE_COMPILES;
+	cursor_sync();
 }
 
 #ifndef RV32REC_T1_ON
@@ -440,6 +1373,9 @@ static struct {
 } rec_t1_count[T1_COUNT_N];
 #define T1_FAIL_MAX	4
 #define T1_COUNT_SLOT(pc)	(((pc) >> 2) * 0x9e3779b1u >> 24)
+/* Slots of rec.t1_sigs */
+#define T1_SIG_N	4096
+#define T1_SIG_SLOT(pc)	(((pc) >> 2) * 0x9e3779b1u >> 20)
 /* After more than T1_FLUSH_FAILS counted failures within T1_WINDOW
    compiles, new blocks have no T1 until the next flush. Counted: a block
    failing again, and a failure that replaces another block's entry in
@@ -457,11 +1393,19 @@ static void t1_reset(void)
 {
 	for (unsigned k = 0; k < RV32REC_T1_NO; k++)
 		rec_t1_no[k].block = RV32REC_T1_EMPTY;
+	if (rec.t1_sigs)
+		memset(rec.t1_sigs, 0, T1_SIG_N * sizeof(*rec.t1_sigs));
 	for (unsigned k = 0; k < T1_COUNT_N; k++)
 		rec_t1_count[k].block = RV32REC_T1_EMPTY;
 	rec_t1_flush_fails = rec_t1_window = 0;
 	rec_t1_off = 0;
 	rec_t1_dropping = rec_t1_redoing = 0;
+}
+
+/* A recorded failed guard in its block's t1_sigs entry */
+static u32 t1_mix(u32 block, u32 at)
+{
+	return (block ^ at * 0x9e3779b1u) * 0x85ebca6bu + 1;
 }
 
 /* Records a failed guard; 1 when it replaced another entry. */
@@ -470,6 +1414,11 @@ static int t1_no_put(u32 block, u32 at)
 	struct rv32rec_t1_no *e = &rec_t1_no[RV32REC_T1_SLOT(block, at)];
 	int lost = e->block != RV32REC_T1_EMPTY && (e->block != block || e->at != at);
 
+	if (rec.t1_sigs) {
+		if (e->block != RV32REC_T1_EMPTY)
+			rec.t1_sigs[T1_SIG_SLOT(e->block)] ^= t1_mix(e->block, e->at);
+		rec.t1_sigs[T1_SIG_SLOT(block)] ^= t1_mix(block, at);
+	}
 	e->block = block;
 	e->at = at;
 	return lost;
@@ -482,6 +1431,7 @@ static void t1_fail(u32 p, u32 q)
 	int counted = 0;
 	u32 word;
 
+	rec_epoch++;
 	if (rec_t1_count[c].block != p) {
 		counted = rec_t1_count[c].block != RV32REC_T1_EMPTY;
 		rec_t1_count[c].block = p;
@@ -519,11 +1469,11 @@ static void t1_drop(void)
 {
 	u32 pc = rec_t1_drop, word;
 
+	rec_epoch++;
 	rec_t1_dropping = 0;
 	if (!ram_word(pc, &word) || !find_block(pc))
 		return;
-	unlink_block(word / PAGE_WORDS, pc);
-	rec.blocks[word] = 0;
+	retire(span_at(rec.blocks[word] - rec.code_addr), 0);
 	rec_t1_redo = pc;
 	rec_t1_redoing = 1;
 }
@@ -531,6 +1481,8 @@ static void t1_drop(void)
 /* The only writer of page_code; it keeps page_pair. */
 static void page_set(u32 p, u8 bits)
 {
+	if (rec.page_code[p] != bits)
+		rec_epoch++;
 	rec.page_code[p] = bits;
 	rec.page_pair[p] = bits | (p + 1 < PAGES ? rec.page_code[p + 1] : 0);
 	if (p)
@@ -539,20 +1491,25 @@ static void page_set(u32 p, u8 bits)
 
 static void flush_all(void)
 {
+	rec_epoch++;
 	/* Also after a reset or a state load */
 	rv32rec_gte_forget();
 	if (!rec.enabled)
 		return;
 	regions_reset();
-	rec.code_ptr = region_code(0);
 	memset(rec.blocks, 0, RAM_WORDS * sizeof(*rec.blocks));
 	memset(rec.code_bits, 0, RAM_WORDS / 8);
 	for (unsigned p = 0; p < PAGES; p++)
 		page_set(p, rec.page_code[p] & ~RV32REC_PAGE_CODE);
 	memset(rec.spill, 0, sizeof(rec.spill));
 	memset(rec.link_head, 0xff, sizeof(rec.link_head));
+	memset(link_chains(), 0xff, TCHAINS * sizeof(u16));
 	rec.link_free = NO_LINK;
 	rec.link_used = 0;
+	rec.link_n = 0;
+	memset(region_links(), 0, REGIONS_MAX * sizeof(u16));
+	rec.link_short = rec.link_lost_over = 0;
+	rec.link_lost_n = 0;
 	t1_reset();
 	rec.block_count = rec.guest_words = rec.covered_words = 0;
 	memset(rec.steps, 0, sizeof(rec.steps));
@@ -560,6 +1517,69 @@ static void flush_all(void)
 	/* Linked code may still be running; its next branch exits. */
 	psxRegs.next_interupt = psxRegs.cycle;
 	STAT(flushes, 1);
+}
+
+static int dormant_trim(void);
+
+/* Free records that link_recover() leaves: a block's worth, at least
+   an eighth of the table */
+#define LINK_ROOM	(RV32REC_MAX_EXITS > LINKS / 8 ? RV32REC_MAX_EXITS : LINKS / 8)
+
+/* With no generated code running and no body held: when exits found no
+   record (rec.link_short) or a block's worth is not free, retires the
+   code region whose owners hold the most records, other than the
+   cursor's, until LINK_ROOM are free; without one, flushes. Then the
+   owners that lost an exit are retired, so that they are built again
+   with records. */
+static void link_recover(void)
+{
+	if (rec_depth || rec.failed
+	    || (!rec.link_short && LINKS - rec.link_n >= RV32REC_MAX_EXITS))
+		return;
+	rec.link_recovers++;
+	drain();
+	/* Dormant blocks first, as compile() does */
+	while (!rec.failed && LINKS - rec.link_n < LINK_ROOM && dormant_trim())
+		;
+	while (!rec.failed && LINKS - rec.link_n < LINK_ROOM) {
+		u32 n = code_regions(), r = ~0u;
+
+		for (u32 q = 0; q < n; q++)
+			if (q != rec.region && region_links()[q]
+			    && (r == ~0u || region_links()[q] > region_links()[r]))
+				r = q;
+		if (r == ~0u || rec.link_lost_over) {
+			/* Also clears the lost owners */
+			flush_all();
+			return;
+		}
+		u32 before = rec.link_n;
+
+		region_retire(r);
+		rec.link_retires++;
+		/* No record came back: stop with a flush */
+		if (!rec.failed && rec.link_n >= before) {
+			flush_all();
+			return;
+		}
+	}
+	if (rec.failed)
+		return;
+	if (rec.link_lost_over) {
+		flush_all();
+		return;
+	}
+	for (u32 k = 0; k < rec.link_lost_n && !rec.failed; k++) {
+		u32 id = link_lost()[k][0];
+
+		if (rec.spans[id].gen == link_lost()[k][1])
+			retire(id, 0);
+	}
+	if (rec.failed)
+		return;
+	drain();
+	rec.link_short = 0;
+	rec.link_lost_n = 0;
 }
 
 _Static_assert(PSXM_SHIFT >= 12, "a LUT entry spans whole pages");
@@ -589,81 +1609,40 @@ static void page_write(void)
 	}
 }
 
+/* Keeps the blocks that start in page dormant and retires the step
+   blocks of its pcs. Generated code may be running: their bytes stay. */
 static void invalidate_page(u32 page)
 {
-	memset(&rec.blocks[page * PAGE_WORDS], 0, PAGE_WORDS * sizeof(*rec.blocks));
+	u32 *b = &rec.blocks[page * PAGE_WORDS];
+
+	rec.inv_seen[page] = 1;
+	for (u32 k = 0; k < PAGE_WORDS; k++)
+		if (b[k]) {
+			dormant(span_at(b[k] - rec.code_addr));
+			b[k] = 0;
+		}
+	/* After the blocks: the links of the page's own blocks stay. */
+	walk_links(page);
 	memset(&rec.code_bits[page * PAGE_WORDS / 32], 0, PAGE_WORDS / 8);
 	rec.spill[page] = 0;
 	if (page && rec.spill[page - 1]) {
 		/* Blocks of the page before still cover its first words: their
 		   writes keep going through Clear. */
-		rec.code_bits[page * PAGE_WORDS / 32] |= (1u << SPILL_WORDS) - 1;
+		rec.code_bits[page * PAGE_WORDS / 32] |= (1u << rec.spill[page - 1]) - 1;
 	} else
 		page_set(page, rec.page_code[page] & ~RV32REC_PAGE_CODE);
 	for (unsigned s = 0; s < STEPS; s++) {
 		u32 w;
 
 		if (rec.steps[s].valid && ram_word(rec.steps[s].pc, &w)
-		    && w / PAGE_WORDS == page)
+		    && w / PAGE_WORDS == page) {
+			if (rec.steps[s].body)
+				retire(span_at(rec.steps[s].body - rec.code), 1);
 			rec.steps[s].valid = 0;
+		}
 	}
-	walk_links(page, 0, NULL);
 	rec_dirty = 1;
 	STAT(pages, 1);
-}
-
-/* Drops the code in region r: blocks, step blocks and links from and to
-   them. Generated code is not running. The records of links from the
-   region go first: a block built later at the same address must not
-   take them. */
-static void region_drop(u32 r)
-{
-	u8 *p = region_code(r), *end = rec.region_fill[r];
-
-	links_drop(p, end);
-	for (unsigned s = 0; s < STEPS; s++)
-		if (rec.steps[s].valid && rec.steps[s].body >= p && rec.steps[s].body < end)
-			rec.steps[s].valid = 0;
-	while (p < end) {
-		u32 size = *(const u32 *)p;
-
-		if (!(size & STEP_BIT)) {
-			u8 *body = p + SIZE_WORD + BLOCK_FIRST + RV32REC_BODY;
-			u32 pc = block_pc(body), word;
-
-			if (ram_word(pc, &word) && rec.blocks[word] == code_addr(body)) {
-				rec.blocks[word] = 0;
-				unlink_block(word / PAGE_WORDS, pc);
-			}
-		}
-		p += size & ~STEP_BIT;
-	}
-}
-
-/* Makes room of at least need bytes at code_ptr: moves to the next
-   region and drops its code, or flushes with one region. */
-static void code_room(size_t need)
-{
-	size_t reserve = rec.env.lazy ? BUILD_RESERVE : 0;
-
-	if (rec.build_ptr - rec.code_ptr >= (ptrdiff_t)(need + reserve))
-		return;
-	if (rec.regions < 2) {
-		SysPrintf("RV32 recompiler: code cache full, flushing\n");
-		flush_all();
-		rec.full_flushes++;
-		return;
-	}
-	rec.region_fill[rec.region] = rec.code_ptr;
-	rec.region_built[rec.region] = rec.build_ptr;
-	rec.region = (rec.region + 1) % rec.regions;
-	region_drop(rec.region);
-	rec.code_ptr = region_code(rec.region);
-	rec.region_end = rec.build_ptr = rec.region_built[rec.region] = region_limit(rec.region);
-	if (rec.copy_size)
-		rec.env.copy = code_addr(region_start(rec.region));
-	rec.recycles++;
-	STAT(recycles, 1);
 }
 
 /* Schedules an IRQ/Cause check at the next branch when needed. */
@@ -748,6 +1727,124 @@ static void exec_one(psxRegisters *regs)
 	assert(!rec_depth);
 	execIOne(regs);
 	irq_check(regs);
+}
+
+/* The interpreter's instruction step up to its operation, for C that
+   runs an instruction directly: the cycle, the load slot step and pc.
+   Not with precise exceptions (breakpoint checks); 0, with nothing done,
+   unless pc is in RAM and the fetched word's bits in mask are want. */
+static int step_begin(psxRegisters *regs, u32 *code, u32 mask, u32 want)
+{
+	u32 word;
+
+	if (Config.PreciseExceptions || regs != &psxRegs || !ram_word(regs->pc, &word))
+		return 0;
+	/* The word the interpreter would fetch */
+	*code = regs->ptrs.intFetch(regs, regs->ptrs.memRLUT, regs->pc);
+	if ((*code & mask) != want)
+		return 0;
+	/* As addCycle() */
+	regs->subCycle += regs->subCycleStep;
+	regs->cycle += regs->subCycle >> 16;
+	regs->subCycle &= 0xffff;
+	{
+		int sel = regs->dloadSel;
+
+		regs->GPR.r[regs->dloadReg[sel]] = regs->dloadVal[sel];
+		regs->dloadVal[sel] = regs->dloadReg[sel] = 0;
+		regs->dloadSel ^= 1;
+		regs->GPR.r[0] = 0;
+	}
+	regs->pc += 4;
+	regs->code = *code;
+	return 1;
+}
+
+/* Applies both pending loads, as dloadFlush() */
+static void loads_flush(psxRegisters *regs)
+{
+	regs->GPR.r[regs->dloadReg[0]] = regs->dloadVal[0];
+	regs->GPR.r[regs->dloadReg[1]] = regs->dloadVal[1];
+	regs->dloadVal[0] = regs->dloadVal[1] = 0;
+	regs->dloadReg[0] = regs->dloadReg[1] = 0;
+	regs->GPR.r[0] = 0;
+}
+
+/* SYSCALL at pc as psxSYSCALL() raises it: 0 when it needs the
+   interpreter */
+static int syscall_direct(psxRegisters *regs)
+{
+	u32 code;
+
+	if (!step_begin(regs, &code, 0xfc00003f, 0x0c))
+		return 0;
+	/* As intException() */
+	loads_flush(regs);
+	regs->pc -= 4;
+	psxException(R3000E_Syscall << 2, regs->branching, &regs->CP0);
+	regs->branching = R3000A_BRANCH_NONE_OR_EXCEPTION;
+	psxBranchTest(regs);
+	return 1;
+}
+
+/* MFC0 at pc as psxMFC0() runs it, its value in a load slot: 0 for other
+   COP0 operations and registers that raise an exception */
+static int mfc0_direct(psxRegisters *regs)
+{
+	u32 word, code, rt;
+	int sel;
+
+	if (!ram_word(regs->pc, &word))
+		return 0;
+	code = SWAPu32(((u32 *)regs->ptrs.psxM)[word]);
+	/* The fetched word must be this one: its rd decides the exception */
+	if ((code & 0xffe00000) != 0x40000000
+	    || 0x00000417u >> (code >> 11 & 31) & 1
+	    || !step_begin(regs, &code, ~0u, code))
+		return 0;
+	rt = code >> 16 & 31;
+	sel = regs->dloadSel ^ 1;
+	regs->dloadReg[sel] = rt;
+	regs->dloadVal[sel] = rt ? regs->CP0.r[code >> 11 & 31] : 0;
+	if (regs->dloadReg[sel ^ 1] == rt)
+		regs->dloadVal[sel ^ 1] = regs->dloadReg[sel ^ 1] = 0;
+	return 1;
+}
+
+/* A byte, halfword or word load or store at pc as the interpreter's
+   psxLB() .. psxSW() run it, through the memory helpers: 0 for other
+   words */
+static int mem_direct(psxRegisters *regs)
+{
+	u32 word, code, op, rt, addr, v;
+	int sel;
+
+	if (!ram_word(regs->pc, &word))
+		return 0;
+	code = SWAPu32(((u32 *)regs->ptrs.psxM)[word]);
+	op = code >> 26;
+	/* LB LH LW LBU LHU SB SH SW */
+	if (op < 0x20 || op > 0x2b || !(0x00000b3bu >> (op - 0x20) & 1)
+	    || !step_begin(regs, &code, ~0u, code))
+		return 0;
+	rt = code >> 16 & 31;
+	addr = regs->GPR.r[code >> 21 & 31] + (s16)code;
+	switch (op) {
+	case 0x28: psxMemWrite8(regs, addr, regs->GPR.r[rt]); return 1;
+	case 0x29: psxMemWrite16(regs, addr, regs->GPR.r[rt]); return 1;
+	case 0x2b: psxMemWrite32(regs, addr, regs->GPR.r[rt]); return 1;
+	case 0x20: v = (s8)psxMemRead8(regs, addr); break;
+	case 0x24: v = psxMemRead8(regs, addr); break;
+	case 0x21: v = (s16)psxMemRead16(regs, addr & ~1); break;
+	case 0x25: v = psxMemRead16(regs, addr & ~1); break;
+	default: v = psxMemRead32(regs, addr & ~3); break;
+	}
+	sel = regs->dloadSel ^ 1;
+	regs->dloadReg[sel] = rt;
+	regs->dloadVal[sel] = rt ? v : 0;
+	if (regs->dloadReg[sel ^ 1] == rt)
+		regs->dloadVal[sel ^ 1] = regs->dloadReg[sel ^ 1] = 0;
+	return 1;
 }
 
 /* The HLE BIOS exception vector at 0x80 and the handler at 0xc80 up to
@@ -855,7 +1952,10 @@ static int run_vector(psxRegisters *regs)
 /* SYSCALL at pc, with the HLE vector. */
 static void exec_syscall(psxRegisters *regs)
 {
-	exec_one(regs);
+	if (syscall_direct(regs))
+		irq_check(regs);
+	else
+		exec_one(regs);
 	if (run_vector(regs))
 		STAT(vectors, 1);
 }
@@ -863,8 +1963,18 @@ static void exec_syscall(psxRegisters *regs)
 /* Runs the HLE op at pc through the core's direct HLE entry. */
 static void exec_hle(psxRegisters *regs, u32 code)
 {
+	u32 op = code & 0x03ffffff, fetched;
+
 	assert(!rec_depth);
-	execIHle(regs, code);
+	/* As execIHle() and psxHLE() without a breakpoint */
+	if (Config.HLE && op < hleop_count_
+	    && (regs->CP0.n.DCIC & 0x01800000) != 0x01800000
+	    && step_begin(regs, &fetched, ~0u, code)) {
+		loads_flush(regs);
+		psxHLEt[op]();
+		regs->branchSeen = R3000A_BRANCH_HLE_RETURN;
+	} else
+		execIHle(regs, code);
 	irq_check(regs);
 }
 
@@ -912,24 +2022,61 @@ static void raise_ov(psxRegisters *regs, int slot)
 
 /* Runs the instruction at pc for an exit with reason RV32REC_X_EXEC or
    later. */
-static void run_request(psxRegisters *regs, int reason)
+static int step_request(psxRegisters *regs);
+static u8 *step_body(psxRegisters *regs);
+
+/* Runs the request. With step set, returns the step block it needs
+   instead of running it. */
+static u8 *request(psxRegisters *regs, int reason, int step)
 {
 	u32 word, code;
 
 	if (reason == RV32REC_X_SYSCALL) {
 		RUN(syscalls);
 		request_syscall(regs);
-		return;
+		return NULL;
 	}
 	/* The HLE op may have been changed since the block was built. */
 	if (reason == RV32REC_X_HLE && ram_word(regs->pc, &word)
 	    && (code = SWAPu32(((u32 *)regs->ptrs.psxM)[word])) >> 26 == 0x3b) {
 		RUN(hles);
 		request_hle(regs, code);
-		return;
+		return NULL;
 	}
 	RUN(execs);
+	if (reason == RV32REC_X_COP0 && mfc0_direct(regs)) {
+		irq_check(regs);
+		return NULL;
+	}
+	if (reason == RV32REC_X_EXEC || reason == RV32REC_X_GUARD) {
+		/* SYSCALL in a request word, or an access whose slow path was
+		   not built or whose T1 guard failed: the memory helpers run a
+		   plain access, a step block the others */
+		if (reason == RV32REC_X_EXEC && ram_word(regs->pc, &word)
+		    && (SWAPu32(((u32 *)regs->ptrs.psxM)[word]) & 0xfc00003f) == 0x0c
+		    && syscall_direct(regs)) {
+			irq_check(regs);
+			return NULL;
+		}
+		if (mem_direct(regs)) {
+			irq_check(regs);
+			return NULL;
+		}
+		if (step) {
+			u8 *body = step_body(regs);
+
+			if (body)
+				return body;
+		} else if (step_request(regs))
+			return NULL;
+	}
 	exec_one(regs);
+	return NULL;
+}
+
+static void run_request(psxRegisters *regs, int reason)
+{
+	request(regs, reason, 0);
 }
 
 /* Memory access for generated code, as in the interpreter without
@@ -978,14 +2125,33 @@ LOAD_HELPER(load_lh, (s16)psxMemRead16(regs, addr & ~1))
 LOAD_HELPER(load_lhu, psxMemRead16(regs, addr & ~1))
 LOAD_HELPER(load_lw, psxMemRead32(regs, addr & ~3))
 
+/* Nonzero when a store of size bytes would write the bytes that memory
+   holds: psxMemWrite*() then only writes them again and clears the
+   word, and the store is dropped. Code pages send all their stores
+   here; this keeps a same-value write from invalidating the page. */
+static int store_same(psxRegisters *regs, u32 addr, u32 value, int size)
+{
+	u8 *p;
+
+	/* Unaligned stores keep their path. */
+	if ((addr & (size - 1)) || !psxm_(&p, regs, addr, 1))
+		return 0;
+	if (size == 1)
+		return *p == (u8)value;
+	if (size == 2)
+		return *(u16 *)p == SWAPu16((u16)value);
+	return *(u32 *)p == SWAPu32(value);
+}
+
 /* Stores return nonzero when the block must exit. */
-#define STORE_HELPER(name, write) \
+#define STORE_HELPER(name, write, size) \
 static int name(psxRegisters *regs, u32 addr, u32 value, u32 n) \
 { \
 	u32 cycle = regs->cycle, next = regs->next_interupt; \
  \
 	add_insns(regs, n); \
-	write(regs, addr, value); \
+	if (!store_same(regs, addr, value, size)) \
+		write(regs, addr, value); \
 	mem_done(regs, addr, n, cycle, next); \
 	return rec_dirty | regs->stop; \
 }
@@ -1113,9 +2279,9 @@ static u32 gte_handler_nf_addr(u32 code)
 	return (uintptr_t)gte_select_nf(code);
 }
 
-STORE_HELPER(store_sb, psxMemWrite8)
-STORE_HELPER(store_sh, psxMemWrite16)
-STORE_HELPER(store_sw, psxMemWrite32)
+STORE_HELPER(store_sb, psxMemWrite8, 1)
+STORE_HELPER(store_sh, psxMemWrite16, 2)
+STORE_HELPER(store_sw, psxMemWrite32, 4)
 
 /* Generated code skips psxBranchTest() until an event is due. */
 static int test_due(const psxRegisters *regs)
@@ -1155,17 +2321,38 @@ static u32 busy_counts(const psxRegisters *regs, u32 busy)
 	return (((ahead + 1) << 16) - regs->subCycle + step - 1) / step;
 }
 
-/* Runs generated code from body; returns the exit as rv32rec_enter does. */
+uint8_t *rv32rec_low;
+
+/* Runs generated code from body; returns the exit as rv32rec_enter does.
+   A nested entry keeps the outer code's slots and pushes, which share
+   the area under psxRegs. */
 static u64 enter(psxRegisters *regs, u8 *body, s32 budget)
 {
+	u8 *low = rv32rec_low ? rv32rec_low
+		: (u8 *)&psxRegs - RV32REC_SLOTS - RV32REC_LOW;
+	u8 keep[RV32REC_LOW + RV32REC_SLOTS];
+	int nested = rec_depth > 0;
 	u64 r;
 
+	/* C ran since the last exit: q4-q6 may have changed */
+	rv32rec_gte_q_forget();
+	/* sp in generated code is derived from regs */
+	if (regs != &psxRegs) {
+		SysPrintf("RV32 recompiler: entry with regs %p, not psxRegs\n", (void *)regs);
+		abort();
+	}
+	if (nested)
+		memcpy(keep, low, sizeof(keep));
 	rec_depth++;
-	rec_moved = 0;
+	/* A resume goes on with the facts of the code it left */
+	if (body != rec.code + rv32rec_resume_body)
+		rec_moved = 0;
 	r = (rec_cb.left > 0 ? rec.enter_cb : rec.enter)(regs, body, budget,
 		busy_counts(regs, regs->gteBusyCycle),
 		busy_counts(regs, regs->muldivBusyCycle));
 	rec_depth--;
+	if (nested)
+		memcpy(low, keep, sizeof(keep));
 	return r;
 }
 
@@ -1174,6 +2361,35 @@ static u64 enter(psxRegisters *regs, u8 *body, s32 budget)
    (the callback entry), *cont gets the units that went on in generated
    code. */
 static void jrc_train(u32 desc, u32 target);
+
+/* Test builds check that no C between an island exit and its resume
+   changes GPR, LO or HI; resume_ok() relies on it */
+#if defined(RV32REC_TEST) || defined(RV32REC_T1_TEST)
+#define RV32REC_RESUME_CHECK 1
+#endif
+
+/* A due exit from an island goes on in its block after the branch test of
+   the same dispatch when nothing that its code relies on has changed */
+static struct {
+	int valid;
+	u32 token, pc, cycle, sub, step, gte, md, epoch;
+#ifdef RV32REC_RESUME_CHECK
+	/* GPR, LO and HI, for the test check */
+	u32 gpr[34];
+#endif
+} resume;
+/* Resumes, for tests */
+static unsigned long long rec_resumes;
+
+static u32 resume_epoch0;
+
+static u32 *resume_slots(void)
+{
+	u8 *low = rv32rec_low ? rv32rec_low
+		: (u8 *)&psxRegs - RV32REC_SLOTS - RV32REC_LOW;
+
+	return (u32 *)low;
+}
 
 static int run_code(psxRegisters *regs, u8 *body, u32 *cont)
 {
@@ -1184,6 +2400,11 @@ static int run_code(psxRegisters *regs, u8 *body, u32 *cont)
 	rec_dirty = 0;
 	budget_set(regs);
 	rec_jrc = 0;
+	resume.valid = 0;
+	if (body != rec.code + rv32rec_resume_body)
+		resume_slots()[RV32REC_RESUME_WORDS - 1] = 0;
+	/* Taken before the code runs: its own stores may invalidate it */
+	resume_epoch0 = rec_epoch;
 	r = enter(regs, body, rec_budget);
 	ret = (int)r;
 	/* Before any observer can enter generated code again */
@@ -1214,6 +2435,22 @@ static int run_code(psxRegisters *regs, u8 *body, u32 *cont)
 	STAT(reason[ret >> 1], 1);
 	STAT(bare, ret >> 1 >= RV32REC_X_EXEC && !(r >> 32)
 		&& regs->pc == block_pc(body));
+	/* Resume state: after the count is added, before the branch test */
+	if (ret >> 1 == RV32REC_X_DUE && left <= 0 && !rec_depth && !rec_callback
+	    && !rec_dirty && resume_slots()[RV32REC_RESUME_WORDS - 1]) {
+		resume.valid = 1;
+		resume.token = resume_slots()[RV32REC_RESUME_WORDS - 1];
+		resume.pc = regs->pc;
+		resume.cycle = regs->cycle;
+		resume.sub = regs->subCycle;
+		resume.step = regs->subCycleStep;
+		resume.gte = regs->gteBusyCycle;
+		resume.md = regs->muldivBusyCycle;
+		resume.epoch = resume_epoch0;
+#ifdef RV32REC_RESUME_CHECK
+		memcpy(resume.gpr, regs->GPR.r, sizeof(resume.gpr));
+#endif
+	}
 	if ((ret & 1) && test_due(regs))
 		branch_test(regs);
 	/* As after JR in the interpreter. */
@@ -1267,13 +2504,15 @@ static void step_use(struct step *s)
 }
 
 /* Runs the instruction at pc, entered with pending loads, and a branch's
-   slot: its step block, or one interpreter instruction. Returns the exit
-   as run_code() does, or -1 after the interpreter. */
+   slot: its step block, an MFC0 in C, or one interpreter instruction.
+   Returns the exit as run_code() does, or -1 when it ran without a step
+   block. */
 static int run_step(psxRegisters *regs)
 {
 	u32 pc = regs->pc, word;
 	u8 *body = NULL;
 
+	link_recover();
 	if (!(pc & 3) && ram_word(pc, &word) && !rec.failed) {
 		struct step *s = step_find(pc);
 
@@ -1285,6 +2524,8 @@ static int run_step(psxRegisters *regs)
 			s = step_set(pc);
 			if (s[0].valid && (!s[1].valid || s[0].recent))
 				s++;
+			if (s->valid && s->body)
+				retire(span_at(s->body - rec.code), 0);
 			s->pc = pc;
 			s->body = body;
 			/* A failed publication tries again next time. */
@@ -1294,14 +2535,91 @@ static int run_step(psxRegisters *regs)
 		step_use(s);
 	}
 	if (!body || rec.failed) {
-		STAT(step_int, 1);
 		assert(!rec_depth);
+		/* An MFC0 with loads pending runs here, as the interpreter would */
+		if (mfc0_direct(regs)) {
+			irq_check(regs);
+			return -1;
+		}
+		STAT(step_int, 1);
 		execIOne(regs);
 		irq_check(regs);
 		return -1;
 	}
 	STAT(steps, 1);
 	return run_code(regs, body, NULL);
+}
+
+/* The pc whose request a step block runs, while its exit is handled:
+   one that asks again for it goes to the interpreter. */
+static u32 step_busy_pc = 1;
+
+/* The step block of pc for a request, or NULL */
+static u8 *step_body(psxRegisters *regs)
+{
+	u32 pc = regs->pc, word;
+	struct step *s;
+	u8 *body;
+	int keep;
+
+	link_recover();
+	if ((pc & 3) || pc == step_busy_pc || !ram_word(pc, &word) || rec.failed)
+		return NULL;
+	/* The step block is built from RAM: the word the interpreter would
+	   fetch must be that one. */
+	if (regs->ptrs.intFetch(regs, regs->ptrs.memRLUT, pc)
+	    != SWAPu32(((u32 *)regs->ptrs.psxM)[word]))
+		return NULL;
+	s = step_find(pc);
+	if (!s) {
+		body = compile_step(pc, word, &keep);
+		s = step_set(pc);
+		if (s[0].valid && (!s[1].valid || s[0].recent))
+			s++;
+		s->pc = pc;
+		s->body = body;
+		s->valid = keep && !rec.failed;
+	}
+	step_use(s);
+	return rec.failed ? NULL : s->body;
+}
+
+/* Runs the requested instruction at pc in its step block. Returns 1 when
+   it ran, or when a failed publication leaves it at pc for the
+   dispatcher; 0, with nothing run, when there is no step block. A request
+   that the block's exit makes runs in the loop here, not nested. */
+static int step_request(psxRegisters *regs)
+{
+	u32 prev = step_busy_pc;
+	u8 *body = step_body(regs);
+	int ret;
+
+	if (!body)
+		return 0;
+	do {
+		/* A block whose T1 guard failed is not run again. After a failed
+		   publication the dispatcher drops the code and runs the
+		   request at pc. */
+		if (rec_t1_dropping && !rec_depth) {
+			t1_drop();
+			if (rec.failed)
+				break;
+		}
+		STAT(steps, 1);
+		step_busy_pc = regs->pc;
+		ret = run_code(regs, body, NULL);
+		/* A callback unit ends at a guest branch, as the interpreter
+		   shows it in branchSeen. */
+		if (ret & 1)
+			regs->branchSeen = R3000A_BRANCH_TAKEN;
+		body = NULL;
+		if (ret >> 1 >= RV32REC_X_EXEC)
+			body = request(regs, ret >> 1, 1);
+		else
+			run_exit(regs, ret);
+	} while (body);
+	step_busy_pc = prev;
+	return 1;
 }
 
 static u8 *compile(u32 pc, u32 word);
@@ -1328,8 +2646,13 @@ static u8 *block_at(psxRegisters *regs)
 	u32 word;
 	u8 *code;
 
-	if (rec_t1_dropping && !rec_depth)
-		t1_drop();
+	if (!rec_depth) {
+		if (rec_t1_dropping)
+			t1_drop();
+		link_recover();
+		if (rec.dead_head)
+			drain();
+	}
 	if (rec.failed || (regs->pc & 3) || !ram_word(regs->pc, &word))
 		return NULL;
 	code = find_block(regs->pc);
@@ -1355,7 +2678,7 @@ static void jrc_train(u32 desc, u32 target)
 {
 	struct rv32rec_jrc d;
 	u8 *p = rec.code + (desc - rec.code_addr), *start, *body, *way;
-	u32 word, tw, k;
+	u32 word, tw, k, full;
 
 	assert(!rec_depth);
 	if (rec.failed)
@@ -1380,8 +2703,12 @@ static void jrc_train(u32 desc, u32 target)
 		rec.failed = 1;
 		return;
 	}
-	add_link(way + RV32REC_JRC_SLOT, rec.blocks[word], word, target, 1);
-	if (rec.failed)
+	full = rec.link_full_n;
+	add_link(way + RV32REC_JRC_SLOT, span_at(rec.blocks[word] - rec.code_addr),
+		target, 1);
+	/* Without a record the way stays unfilled; the source is built
+	   again (link_recover()). */
+	if (rec.failed || rec.link_full_n != full)
 		return;
 	d.filled |= 1u << k;
 	memcpy(p, &d, sizeof(d));
@@ -1401,69 +2728,215 @@ static u32 block_words(u32 word);
 size_t rv32rec_room_cap;
 #endif
 
+#ifndef RV32REC_DORMANT_HISTORY
+#define RV32REC_DORMANT_HISTORY	0
+#endif
+/* Whether a block at word keeps the words it is built from: all, or with
+   RV32REC_DORMANT_HISTORY only in pages invalidated before */
+static int save_words(u32 word)
+{
+	return rec.data_region && (s32)(rec.compiles - rec.pressure_until) >= 0
+		&& (!RV32REC_DORMANT_HISTORY || rec.inv_seen[word / PAGE_WORDS]);
+}
+
+/* On a link or span record shortage, retires the dormant blocks of the
+   next page that has some; drain() frees their records. Returns 0 when
+   there were none. */
+static int dormant_trim(void)
+{
+	if (!rec.dormant_bytes)
+		return 0;
+	for (u32 k = 0; k < PAGES; k++) {
+		u32 page = rec.dormant_page++ % PAGES, id, n = 0;
+		u16 *g = &rec.dormant[page * (PAGE_WORDS / DGROUP_WORDS)];
+
+		for (u32 j = 0; j < PAGE_WORDS / DGROUP_WORDS; j++)
+			while ((id = g[j])) {
+				retire(id, 1);
+				rec.trim_retires++;
+				n++;
+			}
+		if (!n)
+			continue;
+		drain();
+		return 1;
+	}
+	return 0;
+}
+
+/* The failed T1 guards recorded for blocks in pc's slot, among them the
+   ones pc's translation reads; 0 for none. A change for another block
+   of the slot only stops a revival. */
+static u32 t1_sig(u32 pc)
+{
+	return rec.t1_sigs[T1_SIG_SLOT(pc)];
+}
+
+/* Marks the ff words [lo, lo + n) as read. */
+static void mark_words(u32 lo, u32 n)
+{
+	for (u32 w = lo; w < lo + n; w++)
+		rec.code_bits[w / 32] |= 1u << (w % 32);
+}
+
+/* Runs the dormant block of pc again when the guest words it was built
+   from are back, as compile() would leave a new one; drops it when they
+   are not. Returns its body or NULL. */
+static u8 *revive(u32 pc, u32 word)
+{
+	struct saved *v;
+	struct span *s;
+	u8 *body;
+	u32 id, sets, visits;
+
+	for (id = rec.dormant[word / DGROUP_WORDS]; id; id = rec.spans[id].bnext)
+		if (rec.spans[id].pc == pc)
+			break;
+	if (!id)
+		return NULL;
+	s = &rec.spans[id];
+	v = span_saved(s);
+	/* T1: the failed guards of this block the same as at the build */
+	if (v->t1 != (rv32rec_t1_on && !rec_t1_off) || v->t1_sig != t1_sig(pc)
+	    || !saved_same(v, word)) {
+		retire(id, 1);
+		rec.revive_misses++;
+		return NULL;
+	}
+	dormant_del(id);
+	s->kind = SP_BLOCK;
+	for (u32 i = s->out; i != NO_OUT; i = rec.links[i].out_next)
+		link_attach(i);
+	body = span_body(s);
+	/* A mirror address of the same code */
+	if (rec.blocks[word])
+		retire(span_at(rec.blocks[word] - rec.code_addr), 0);
+	rec.blocks[word] = code_addr(body);
+	mark_covered(word, v->covered);
+	mark_spill_reads(word, v->count);
+	mark_words(v->ff_lo, v->ff_n);
+	/* Its exits to the blocks there are now; a link kept from before
+	   that still leads to the right place is not written. */
+	for (u32 i = s->out; i != NO_OUT && !rec.failed; i = rec.links[i].out_next) {
+		struct link *l = &rec.links[i];
+		u8 *to = find_block(l->target);
+
+		if (!to) {
+			if (l->linked)
+				link_clear(l);
+		} else if (!l->linked || !link_leads(l, to)) {
+			link_set(l, to);
+			rec.revive_links++;
+		}
+	}
+	sets = rec.link_sets;
+	visits = rec.walk_visits;
+	link_to(pc, body);
+	rec.revive_in += rec.link_sets - sets;
+	rec.revive_visits += rec.walk_visits - visits;
+	rec.revivals++;
+	return body;
+}
+
 static u8 *compile(u32 pc, u32 word)
 {
 	static struct rv32rec_exit exits[RV32REC_MAX_EXITS];
 	u32 count = block_words(word);
 	unsigned words, covered, nexits, e;
-	u8 *out, *body;
-	size_t n, room;
-	u32 w;
-	int first;
+	u8 *out, *body, *allocation;
+	size_t n, room, pad, used;
+	u32 hint, id, owner, ff_lo, ff_n;
+	int first, fit = 1;
 
 	assert(!rec_depth);
-	if (rec.failed)
-		return NULL;
-	code_room(SIZE_WORD + BLOCK_FIRST + 4 * RV32REC_INSN_ROOM);
-	/* A rotation unlinks the blocks it drops. */
+	rec_epoch++;
+	drain();
 	if (rec.failed)
 		return NULL;
 	if (count > RV32REC_BLOCK_INSNS)
 		count = RV32REC_BLOCK_INSNS;
-	out = rec.code_ptr + SIZE_WORD + BLOCK_FIRST;
-	rec.env.t1 = rv32rec_t1_on && !rec_t1_off;
-	/* Loop analysis may read the whole page. */
-	rv32rec_ff_page = (u32 *)psxRegs.ptrs.psxM + (word & ~(PAGE_WORDS - 1));
-	rv32rec_ff_page_pc = pc & ~0xfffu;
-	room = rec.build_ptr - out;
+	if ((body = revive(pc, word)) || rec.failed)
+		return body;
+	/* Dormant blocks give their records back first. */
+	while ((rec.link_n + RV32REC_MAX_EXITS > LINKS * RV32REC_LINK_TRIM / 100
+	        || rec.span_free_n < 64)
+	       && !rec.failed
+	       && dormant_trim())
+		;
+	hint = hint_get(pc);
+	for (;;) {
+		id = room_take(SIZE_WORD + BLOCK_FIRST + 4 * RV32REC_INSN_ROOM
+			+ BLOCK_ALIGN - 4, fit && hint ? hint + HOLE_SLACK : 0);
+		/* Retiring code unlinks it. */
+		if (rec.failed)
+			return NULL;
+		if (!id) {
+			SysPrintf("RV32 recompiler: code cache full, flushing\n");
+			flush_all();
+			rec.full_flushes++;
+			id = rec.cursor;
+		}
+		allocation = rec.code + rec.spans[id].start;
+		pad = -(code_addr(allocation) + SIZE_WORD + BLOCK_FIRST + RV32REC_CHECK)
+			& (BLOCK_ALIGN - 1);
+		out = allocation + pad + SIZE_WORD + BLOCK_FIRST;
+		rec.env.t1 = rv32rec_t1_on && !rec_t1_off;
+		/* Loop analysis may read the whole page. */
+		rv32rec_ff_page = (u32 *)psxRegs.ptrs.psxM + (word & ~(PAGE_WORDS - 1));
+		rv32rec_ff_page_pc = pc & ~0xfffu;
+		room = allocation + rec.spans[id].size - out;
 #ifdef RV32REC_T1_TEST
-	if (rv32rec_room_cap && room > rv32rec_room_cap)
-		room = rv32rec_room_cap;
+		if (rv32rec_room_cap && room > rv32rec_room_cap)
+			room = rv32rec_room_cap;
 #endif
-	n = rv32rec_translate(out, room, &rec.env, pc,
-		(u32 *)psxRegs.ptrs.psxM + word, count, &words, &covered, exits, &nexits,
-		&first);
-	rv32rec_ff_page = NULL;
+		rec.env.copy = region_copy(rec.spans[id].region);
+		n = rv32rec_translate(out, room, &rec.env, pc,
+			(u32 *)psxRegs.ptrs.psxM + word, count, &words, &covered, exits,
+			&nexits, &first);
+		rec.env.copy = region_copy(rec.region);
+		rv32rec_ff_page = NULL;
+		/* A hole takes only what ample room would give. */
+		if (id == rec.cursor || (n && !rv32rec_room_short))
+			break;
+		rec.hole_shorts++;
+		fit = 0;
+	}
 	if (!n) {
 		SysPrintf("RV32 recompiler: block %08x out of branch range\n", pc);
 		return NULL;
 	}
-	*(u32 *)rec.code_ptr = out + ((n + 3) & ~(size_t)3) - rec.code_ptr;
-	memcpy(rec.code_ptr + SIZE_WORD, &first, BLOCK_FIRST);
-	if (!publish(rec.code_ptr, SIZE_WORD + BLOCK_FIRST + n)) {
+	if (pad) {
+		/* Span scans skip padding as an unmapped record. */
+		*(u32 *)allocation = pad | STEP_BIT;
+	}
+	*(u32 *)(allocation + pad) = out + ((n + 3) & ~(size_t)3) - (allocation + pad);
+	memcpy(allocation + pad + SIZE_WORD, &first, BLOCK_FIRST);
+	if (!publish(allocation, pad + SIZE_WORD + BLOCK_FIRST + n)) {
 		SysPrintf("RV32 recompiler: code publication failed\n");
 		return NULL;
 	}
 	/* The next block head stays 4-byte aligned. */
-	rec.code_ptr = out + ((n + 3) & ~(size_t)3);
+	used = out + ((n + 3) & ~(size_t)3) - allocation;
+	hint_put(pc, used - pad);
+	ff_lo = rv32rec_ff_hi ? word + (s32)(rv32rec_ff_lo - pc) / 4 : 0;
+	ff_n = rv32rec_ff_hi ? (rv32rec_ff_hi - rv32rec_ff_lo) / 4 : 0;
+	owner = take(id, used);
+	span_own(owner, SP_BLOCK, pc);
 	body = out + RV32REC_BODY;
+	if (save_words(word))
+		saved_keep(owner, word, covered, count, ff_lo, ff_n);
 
 	mark_covered(word, covered);
 	mark_spill_reads(word, count);
 	/* Words a skipped loop pass reads; they are in this page. */
-	if (rv32rec_ff_hi)
-		for (w = word + (s32)(rv32rec_ff_lo - pc) / 4;
-		     w < word + (s32)(rv32rec_ff_hi - pc) / 4; w++)
-			rec.code_bits[w / 32] |= 1u << (w % 32);
+	mark_words(ff_lo, ff_n);
 	/* A mirror address of the same code */
 	if (rec.blocks[word])
-		unlink_block(word / PAGE_WORDS,
-			block_pc(rec.code + (rec.blocks[word] - rec.code_addr)));
+		retire(span_at(rec.blocks[word] - rec.code_addr), 0);
 	rec.blocks[word] = code_addr(body);
 	for (e = 0; e < nexits && !rec.failed; e++)
-		add_link(out + exits[e].slot, rec.blocks[word], word,
-			exits[e].target, exits[e].check);
-	walk_links(word / PAGE_WORDS, pc, body);
+		add_link(out + exits[e].slot, owner, exits[e].target, exits[e].check);
+	link_to(pc, body);
 	rec.block_count++;
 	rec.guest_words += words;
 	rec.covered_words += covered;
@@ -1482,6 +2955,13 @@ static u8 *compile(u32 pc, u32 word)
 	return body;
 }
 
+/* Records n covered words of the page after page */
+static void spill_set(u32 page, u32 n)
+{
+	if (rec.spill[page] < n)
+		rec.spill[page] = n;
+}
+
 /* Marks the RAM words [word, word + covered) as read by a block starting
    in word's page, which may cover the next page's first words */
 static void mark_covered(u32 word, u32 covered)
@@ -1492,7 +2972,7 @@ static void mark_covered(u32 word, u32 covered)
 		rec.code_bits[w / 32] |= 1u << (w % 32);
 	page_set(page, rec.page_code[page] | RV32REC_PAGE_CODE);
 	if (word + covered > (page + 1) * PAGE_WORDS) {
-		rec.spill[page] = 1;
+		spill_set(page, word + covered - (page + 1) * PAGE_WORDS);
 		page_set(page + 1, rec.page_code[page + 1] | RV32REC_PAGE_CODE);
 	}
 }
@@ -1508,18 +2988,35 @@ static void mark_spill_reads(u32 word, u32 count)
 		return;
 	for (w = end; w < word + count; w++)
 		rec.code_bits[w / 32] |= 1u << (w % 32);
-	rec.spill[page] = 1;
+	spill_set(page, word + count - end);
 	page_set(page + 1, rec.page_code[page + 1] | RV32REC_PAGE_CODE);
 }
 
+/* Whether a word needs the one after it: a load, whose user follows, or
+   a branch or jump with its delay slot */
+static int needs_next(u32 code)
+{
+	u32 op = code >> 26;
+
+	if (op == 0)
+		return (code & 0x3e) == 0x08;
+	return (op >= 0x01 && op <= 0x07) || (op >= 0x20 && op <= 0x26) || op == 0x32;
+}
+
 /* The words a block at word may cover: to its page end, and SPILL_WORDS
-   of the next page unless the page is the last of RAM (no wrap into the
+   of the next page, more while they end in a load or branch run (up to
+   SPILL_MAX), unless the page is the last of RAM (no wrap into the
    mirror) */
 static u32 block_words(u32 word)
 {
-	u32 count = PAGE_WORDS - (word & (PAGE_WORDS - 1));
+	u32 count = PAGE_WORDS - (word & (PAGE_WORDS - 1)), end = word + count, n;
+	const u32 *ram = (const u32 *)psxRegs.ptrs.psxM;
 
-	return word / PAGE_WORDS + 1 < PAGES ? count + SPILL_WORDS : count;
+	if (word / PAGE_WORDS + 1 >= PAGES)
+		return count;
+	for (n = SPILL_WORDS; n < SPILL_MAX && needs_next(SWAPu32(ram[end + n - 1])); n++)
+		;
+	return count + n;
 }
 
 /* Builds the step block for pc; see rv32rec_translate_step(). Returns
@@ -1527,27 +3024,47 @@ static u32 block_words(u32 word)
    because the publication failed. */
 static u8 *compile_step(u32 pc, u32 word, int *keep)
 {
-	u32 count = block_words(word);
-	unsigned words, covered;
-	u8 *out;
-	size_t n;
+	struct rv32rec_exit exits[3];
+	u32 count = block_words(word), id = 0, owner;
+	unsigned words, covered, nexits;
+	u8 *start, *out;
+	size_t n, need = SIZE_WORD + 4 * RV32REC_INSN_ROOM;
+	int fit = 1;
 
 	assert(!rec_depth);
-	if (!rec.failed)
-		code_room(SIZE_WORD + 4 * RV32REC_INSN_ROOM);
+	drain();
+	if (count > 2)
+		count = 2;
+	while (!rec.failed) {
+		id = room_take(need, fit ? need : 0);
+		if (rec.failed)
+			break;
+		if (!id) {
+			SysPrintf("RV32 recompiler: code cache full, flushing\n");
+			flush_all();
+			rec.full_flushes++;
+			id = rec.cursor;
+		}
+		start = rec.code + rec.spans[id].start;
+		out = start + SIZE_WORD;
+		rec.env.copy = region_copy(rec.spans[id].region);
+		n = rv32rec_translate_step_links(out, start + rec.spans[id].size - out,
+			&rec.env, pc, (u32 *)psxRegs.ptrs.psxM + word, count, &words,
+			&covered, exits, &nexits);
+		rec.env.copy = region_copy(rec.region);
+		if (id == rec.cursor || !rv32rec_room_short)
+			break;
+		rec.hole_shorts++;
+		fit = 0;
+	}
 	if (rec.failed) {
 		*keep = 0;
 		return NULL;
 	}
-	if (count > 2)
-		count = 2;
-	out = rec.code_ptr + SIZE_WORD;
-	n = rv32rec_translate_step(out, rec.build_ptr - out, &rec.env, pc,
-		(u32 *)psxRegs.ptrs.psxM + word, count, &words, &covered);
 	*keep = 1;
 	if (n)
-		*(u32 *)rec.code_ptr = (out + ((n + 3) & ~(size_t)3) - rec.code_ptr) | STEP_BIT;
-	if (n && !publish(rec.code_ptr, SIZE_WORD + n)) {
+		*(u32 *)start = (out + ((n + 3) & ~(size_t)3) - start) | STEP_BIT;
+	if (n && !publish(start, SIZE_WORD + n)) {
 		*keep = 0;
 		return NULL;
 	}
@@ -1559,9 +3076,14 @@ static u8 *compile_step(u32 pc, u32 word, int *keep)
 	mark_spill_reads(word, count);
 	if (!n)
 		return NULL;
-	rec.code_ptr = out + ((n + 3) & ~(size_t)3);
+	owner = take(id, out + ((n + 3) & ~(size_t)3) - start);
+	span_own(owner, SP_STEP, pc);
 	rec.compiles++;
 	STAT(compiles, 1);
+	for (unsigned e = 0; e < nexits && !rec.failed; e++)
+		add_link_prepare(out + exits[e].slot, owner, exits[e].target,
+			exits[e].check, exits[e].prepare);
+	STAT(exits, nexits);
 	return out + RV32REC_BODY;
 }
 
@@ -1570,9 +3092,15 @@ static void tables_free(void)
 	free(rec.blocks);
 	free(rec.code_bits);
 	free(rec.links);
+	free(rec.spans);
+	free(rec.gran);
+	free(rec.hints);
 	rec.blocks = NULL;
 	rec.code_bits = NULL;
 	rec.links = NULL;
+	rec.spans = NULL;
+	rec.gran = NULL;
+	rec.hints = NULL;
 }
 
 /* Sets up the code buffer at code, seen at addr by generated code. Host
@@ -1588,11 +3116,26 @@ static attr_unused int code_setup(u8 *code, u32 addr, size_t size)
 	} else {
 		rec.blocks = calloc(RAM_WORDS, sizeof(*rec.blocks));
 		rec.code_bits = calloc(RAM_WORDS / 32, sizeof(*rec.code_bits));
-		rec.links = malloc(LINKS * sizeof(*rec.links));
-		if (!rec.blocks || !rec.code_bits || !rec.links) {
+		rec.links = malloc(LINKS_ALLOC);
+		rec.span_count = size / RV32REC_SPAN_BYTES + 2 * REGIONS_MAX;
+		if (rec.span_count > SPANS_MAX)
+			rec.span_count = SPANS_MAX;
+		rec.spans = calloc(1, rec.span_count * sizeof(*rec.spans)
+			+ REGIONS_MAX * (BINS + 1) * sizeof(u16) + REGIONS_MAX * sizeof(u32)
+			+ DGROUPS * sizeof(u16) + PAGES + T1_SIG_N * sizeof(u32));
+		rec.gran = calloc((size >> GRAN_SHIFT) + 1, sizeof(*rec.gran));
+		rec.hints = calloc(HINTS, sizeof(*rec.hints));
+		if (!rec.blocks || !rec.code_bits || !rec.links || !rec.spans || !rec.gran
+		    || !rec.hints) {
 			tables_free();
 			return 0;
 		}
+		rec.bins = (u16 (*)[BINS])(rec.spans + rec.span_count);
+		rec.region_first = (u16 *)(rec.bins + REGIONS_MAX);
+		rec.region_age = (u32 *)(rec.region_first + REGIONS_MAX);
+		rec.dormant = (u16 *)(rec.region_age + REGIONS_MAX);
+		rec.inv_seen = (u8 *)(rec.dormant + DGROUPS);
+		rec.t1_sigs = (u32 *)(rec.inv_seen + PAGES);
 	}
 	rec.code = code;
 	rec.code_addr = addr;
@@ -1645,7 +3188,10 @@ static void stall_pick(void)
    region. Returns 0 on failure. */
 static attr_unused int shared_setup(void)
 {
-	size_t n = rv32rec_shared(rec.code_start, code_addr(rec.code_start),
+	size_t n;
+
+	memset(rec.env.io_read, 0, sizeof(rec.env.io_read));
+	n = rv32rec_shared(rec.code_start, code_addr(rec.code_start),
 		rec.code_end - rec.code_start, &rec.env);
 
 	if (!n || !rv32rec_exec_publish(rec.code_start, n))
@@ -1667,12 +3213,31 @@ static void jit_clear(void)
 	u8 *code = rec.code;
 	u32 *blocks = rec.blocks, *code_bits = rec.code_bits;
 	struct link *links = rec.links;
+	struct span *spans = rec.spans;
+	u16 *gran = rec.gran;
+	struct hint *hints = rec.hints;
+	u32 span_count = rec.span_count;
+	u16 (*bins)[BINS] = rec.bins, *region_first = rec.region_first;
+	u32 *region_age = rec.region_age;
+	u16 *dormant = rec.dormant;
+	u8 *inv_seen = rec.inv_seen;
+	u32 *t1_sigs = rec.t1_sigs;
 
 	memset(&rec, 0, sizeof(rec));
 	rec.code = code;
 	rec.blocks = blocks;
 	rec.code_bits = code_bits;
 	rec.links = links;
+	rec.spans = spans;
+	rec.gran = gran;
+	rec.hints = hints;
+	rec.span_count = span_count;
+	rec.bins = bins;
+	rec.region_first = region_first;
+	rec.region_age = region_age;
+	rec.dormant = dormant;
+	rec.inv_seen = inv_seen;
+	rec.t1_sigs = t1_sigs;
 }
 
 #if HAVE_JIT
@@ -1750,10 +3315,25 @@ static u32 test_branch(u32 *s, unsigned i)
 	return (4 + (r >> 20 & 3)) << 26 | rs << 21 | rt << 16 | off;
 }
 
-/* Compares translated code with the interpreter on random programs. */
+static int self_test_run(const psxRegisters *keep);
+
+/* Compares translated code with the interpreter on random programs.
+   Generated code runs on psxRegs only (its slots are under it): the test
+   runs there and psxRegs is restored after. */
 static int self_test(void)
 {
-	static psxRegisters a, b;
+	static psxRegisters keep;
+	int ok;
+
+	keep = psxRegs;
+	ok = self_test_run(&keep);
+	psxRegs = keep;
+	return ok;
+}
+
+static int self_test_run(const psxRegisters *keep)
+{
+	static psxRegisters b;
 	u32 *code = test_code, s = 0x2468ace1;
 	static struct rv32rec_exit exits[RV32REC_MAX_EXITS];
 	u32 end = 0x80010000 + 32 * 4;
@@ -1772,7 +3352,7 @@ static int self_test(void)
 				slot = 0;
 			}
 		}
-		b = psxRegs;
+		b = *keep;
 		for (i = 1; i < 34; i++)
 			b.GPR.r[i] = test_rand(&s) >> (test_rand(&s) & 31);
 		b.GPR.r[0] = 0;
@@ -1794,46 +3374,46 @@ static int self_test(void)
 		b.psxNextCounter = 0x40000000;
 		b.next_interupt = b.cycle + 0x40000000;
 		b.biosBranchCheck = ~0;
-		a = b;
+		psxRegs = b;
 
 		/* Fallback branches leave the block. */
-		for (n = 0; a.pc != end; n++) {
+		for (n = 0; psxRegs.pc != end; n++) {
 			u64 r;
 
-			if (n == 64 || a.pc - test_base >= 32 * 4)
+			if (n == 64 || psxRegs.pc - test_base >= 32 * 4)
 				break;
 			/* Exits stay unlinked. */
 			out = rec.code_start;
-			i = (a.pc - test_base) / 4;
-			if (!rv32rec_translate(out, RV32REC_INSN_ROOM * 32, &rec.env, a.pc,
+			i = (psxRegs.pc - test_base) / 4;
+			if (!rv32rec_translate(out, RV32REC_INSN_ROOM * 32, &rec.env, psxRegs.pc,
 				code + i, 32 - i, &words, &covered, exits, &nexits, NULL)
 			    || !rv32rec_exec_publish(out, RV32REC_INSN_ROOM * 32))
 				return 0;
-			r = enter(&a, out + RV32REC_BODY, budget(&a));
-			add_insns(&a, r >> 32);
+			r = enter(&psxRegs, out + RV32REC_BODY, budget(&psxRegs));
+			add_insns(&psxRegs, r >> 32);
 			if ((int)r >> 1 >= RV32REC_X_EXEC)
-				run_request(&a, (int)r >> 1);
+				run_request(&psxRegs, (int)r >> 1);
 			else if ((int)r >> 1 == RV32REC_X_OV || (int)r >> 1 == RV32REC_X_OVBD)
-				raise_ov(&a, (int)r >> 1 == RV32REC_X_OVBD);
+				raise_ov(&psxRegs, (int)r >> 1 == RV32REC_X_OVBD);
 		}
 		while (b.pc != end)
 			execI(&b);
 
-		if (memcmp(&a.GPR, &b.GPR, sizeof(a.GPR)) || a.pc != b.pc
-		    || a.cycle != b.cycle || a.subCycle != b.subCycle) {
+		if (memcmp(&psxRegs.GPR, &b.GPR, sizeof(psxRegs.GPR)) || psxRegs.pc != b.pc
+		    || psxRegs.cycle != b.cycle || psxRegs.subCycle != b.subCycle) {
 			SysPrintf("RV32 recompiler: self-test %d failed\n", t);
 			for (i = 0; i < 34; i++)
-				if (a.GPR.r[i] != b.GPR.r[i])
-					SysPrintf("  r%d %08x != %08x\n", i, a.GPR.r[i], b.GPR.r[i]);
+				if (psxRegs.GPR.r[i] != b.GPR.r[i])
+					SysPrintf("  r%d %08x != %08x\n", i, psxRegs.GPR.r[i], b.GPR.r[i]);
 			SysPrintf("  pc %08x/%08x cycle %08x/%08x sub %04x/%04x\n",
-				a.pc, b.pc, a.cycle, b.cycle, a.subCycle, b.subCycle);
+				psxRegs.pc, b.pc, psxRegs.cycle, b.cycle, psxRegs.subCycle, b.subCycle);
 			for (i = 0; i < 32; i++)
 				SysPrintf("  %08x\n", code[i]);
-			rec.env.step = psxRegs.subCycleStep;
+			rec.env.step = keep->subCycleStep;
 			return 0;
 		}
 	}
-	rec.env.step = psxRegs.subCycleStep;
+	rec.env.step = keep->subCycleStep;
 	return 1;
 }
 
@@ -1898,16 +3478,11 @@ static attr_unused void jit_free(void)
 #endif
 
 /* Code bytes in the regions */
+/* Code bytes of live blocks and their built paths: without dormant
+   blocks and saved words */
 static u32 code_used(void)
 {
-	u32 n = 0;
-
-	/* Translations at each region's bottom, built paths at its top */
-	for (u32 r = 0; r < rec.regions; r++) {
-		n += (r == rec.region ? rec.code_ptr : rec.region_fill[r]) - region_code(r);
-		n += region_limit(r) - (r == rec.region ? rec.build_ptr : rec.region_built[r]);
-	}
-	return n;
+	return rec.used - rec.dormant_bytes - rec.saved_bytes;
 }
 
 void rv32rec_code_usage(uint32_t *used, uint32_t *size, uint32_t *flushes, uint32_t *drops,
@@ -2220,10 +3795,9 @@ static u32 ff_run(psxRegisters *regs, u32 pass, u32 s3, u32 s4)
 
 /* slow_build_fn: builds the slow path of the stub entered at ret - 4
    and makes the stub jump there; returns the path's code address.
-   Generated code is running, so nothing is dropped here. Paths go to the
-   region being filled, which can hold paths of stubs in older regions:
-   regions are dropped in the order they were filled, so a stub's region
-   goes before the region of its path. */
+   Generated code is running, so nothing is dropped here. A path is a
+   child span of the stub's block in the block's region (below the
+   cursor's top, or a free span there) and goes with the block. */
 /* For a slow path that cannot run from new code (no slot for this depth,
    or a failed publication): generated code leaves before the access with
    the load pending during it, and the dispatcher runs the access.
@@ -2257,7 +3831,7 @@ static void stub_patch(u8 *stub, const u8 *out)
 {
 	u32 w[2];
 
-	rv32rec_link(w, code_addr(stub), code_addr(out));
+	(rec.env.rvc ? rv32rec_link_rvc : rv32rec_link)(w, code_addr(stub), code_addr(out));
 	*(u32 *)(stub + 4) = w[1];
 	if (!publish(stub + 4, 4)) {
 		rec.failed = 1;
@@ -2270,7 +3844,9 @@ static void stub_patch(u8 *stub, const u8 *out)
 
 static u32 rec_slow_build(u32 ret, const u32 *frame)
 {
-	u8 *stub = rec.code + (ret - 4 - rec.code_addr), *out;
+	u8 *stub = rec.code + (ret - 4 - rec.code_addr), *out, *top;
+	u32 owner = span_at(stub - rec.code), f = 0, c;
+	struct span *o = &rec.spans[owner];
 	size_t n, m;
 
 	assert(rec_depth > 0);
@@ -2280,19 +3856,45 @@ static u32 rec_slow_build(u32 ret, const u32 *frame)
 	   the nop was patched already and is not patched again. */
 	if (rec.failed || *(const u32 *)(stub + 4) != RV32_NOP_WORD)
 		return slow_retry(stub, frame);
-	if (rec.build_ptr - rec.code_ptr >= RV32REC_SLOW_MAX) {
+	/* A path goes to its owner's region: below the cursor's top, or to a
+	   free span there. Nothing is freed while generated code runs. A
+	   retired owner gets none. */
+	if ((o->kind == SP_BLOCK || o->kind == SP_STEP) && rec.span_free_n >= 2) {
+		if (o->region == rec.region && rec.build_ptr - rec.code_ptr > RV32REC_SLOW_MAX)
+			f = rec.cursor;
+		else
+			f = bin_fit(o->region, RV32REC_SLOW_MAX);
+	}
+	if (f) {
+		struct rv32rec_env e = rec.env;
+
+		e.copy = region_copy(o->region);
+		top = rec.code + rec.spans[f].start + rec.spans[f].size;
 		/* A built path has the same size anywhere: sized below the
 		   top, then written at the top. */
-		n = rv32rec_slow_build(rec.build_ptr - RV32REC_SLOW_MAX, RV32REC_SLOW_MAX,
-			&rec.env, stub);
+		n = rv32rec_slow_build(top - RV32REC_SLOW_MAX, RV32REC_SLOW_MAX, &e, stub);
 		if (!n)
 			return slow_retry(stub, frame);
 		m = (n + 3) & ~(size_t)3;
-		out = rec.build_ptr - m;
-		n = rv32rec_slow_build(out, m, &rec.env, stub);
+		out = top - m;
+		n = rv32rec_slow_build(out, m, &e, stub);
 		if (!n)
 			return slow_retry(stub, frame);
-		rec.build_ptr = out;
+		if (f != rec.cursor) {
+			bin_del(f);
+			c = carve(f, m, 1);
+			if (c != f)
+				bin_put(f);
+			rec.child_holes++;
+		} else {
+			c = carve(f, m, 1);
+			cursor_sync();
+		}
+		rec.spans[c].kind = SP_CHILD;
+		rec.spans[c].pc = 0;
+		rec.spans[c].child = o->child;
+		o->child = c;
+		rec.used += m;
 		if (!publish(out, n)) {
 			rec.failed = 1;
 			return slow_retry(stub, frame);
@@ -2339,7 +3941,18 @@ static void env_setup(void)
 	rec.env.cop2[3] = (uintptr_t)cop2_ctc2;
 	rec.env.gte_handler = gte_handler_addr;
 	rec.env.gte_handler_nf = gte_handler_nf_addr;
-	rec.env.gte_known = (uintptr_t)&rv32rec_gte_known;
+#ifdef PCSX_CPU0_STACK_REGS
+	/* Generated code reaches both from sp */
+	if ((u8 *)&rv32rec_gte_known != (u8 *)&psxRegs + RV32REC_KNOWN_AT
+	    || &rv32rec_gte_unr != &rv32rec_gte_known + 1) {
+		SysPrintf("RV32 recompiler: rv32rec_gte_known not at psxRegs + %u\n",
+			(unsigned)RV32REC_KNOWN_AT);
+		abort();
+	}
+#endif
+	rv32rec_gte_unr = RV32REC_GTE_UNR;
+	/* PIE functions clear the q4-q6 rows bit in this task only */
+	rv32rec_gte_task = RV32REC_GTE_SELF();
 	rec.env.gte_nclip = 1;
 	rec.env.gte_rtps = 1;
 	rec.env.gte_divtab = (uintptr_t)gte_divider_tab;
@@ -2353,6 +3966,7 @@ static void env_setup(void)
 	rec.env.cop2_mem[1] = (uintptr_t)cop2_swc2;
 	rec.env.stalls = !Config.DisableStalls;
 	rec.env.budget = (uintptr_t)&rec_budget;
+	rec.env.slots = (uintptr_t)&psxRegs - RV32REC_SLOTS;
 	rec.env.cb = (uintptr_t)&rec_cb;
 	rec.env.fault = (uintptr_t)&rec_fault;
 	rec.env.pend = (uintptr_t)rec_pend;
@@ -2392,6 +4006,7 @@ static int rec_init(void)
 
 static void rec_reset(void)
 {
+	rec_epoch++;
 	flush_all();
 	page_write();
 	psxInt.Reset();
@@ -2421,6 +4036,14 @@ static void stats_frame(void)
 		rec.stats.steps + rec.stats.step_int, rec.stats.steps, rec.stats.step_int,
 		rec.stats.builds, rec.stats.build_bytes, rec.stats.build_fallbacks,
 		rec.stats.build_retries);
+	SysPrintf("RV32 recompiler: %u revived (%u misses, %u links, %u incoming, "
+		"%u walk visits), %u KiB dormant, %u KiB saved words, %u dormant retired "
+		"on a shortage, %u not saved (region full), %u link records, %u link full, "
+		"%u link recoveries (%u regions)\n",
+		rec.revivals, rec.revive_misses, rec.revive_links, rec.revive_in,
+		rec.revive_visits, rec.dormant_bytes / 1024, rec.saved_bytes / 1024,
+		rec.trim_retires, rec.saved_full, rec.link_n, rec.link_full_n,
+		rec.link_recovers, rec.link_retires);
 	SysPrintf("RV32 recompiler: JR ra cache %u ways, %u training exits, %u fills\n",
 		rec.env.jrc_ways, rec.stats.jrc_trains, rec.stats.jrc_fills);
 	SysPrintf("RV32 recompiler: exits branch %u due %u cut %u jump %u jumpl %u "
@@ -2448,11 +4071,51 @@ static void stats_frame(void)
 }
 #endif
 
+#ifdef RV32REC_RESUME_CHECK
+/* Test builds: a resume after GPR, LO or HI changed aborts, unless a test
+   expects it (then it is counted) */
+int rv32rec_resume_watch_expect;
+unsigned rv32rec_resume_watch_breaks;
+#endif
+
+/* The island exit's state still holds for its code. Blocks are reached
+   only from the block table and links, which retire() and dormant() clear
+   with the epoch: the same epoch since before the entry keeps the island's
+   block the one dispatch finds. */
+static int resume_cheap(const psxRegisters *regs)
+{
+	return resume.valid && !rec_depth && !rec_callback && !rec.failed && !regs->stop
+		&& !rec.env.precise && rec_cb.left <= 0
+		&& !(regs->dloadReg[0] | regs->dloadReg[1])
+		&& regs->pc == resume.pc && regs->cycle == resume.cycle
+		&& regs->subCycle == resume.sub && regs->subCycleStep == resume.step
+		&& regs->gteBusyCycle == resume.gte && regs->muldivBusyCycle == resume.md
+		&& rec_epoch == resume.epoch && resume_slots()[RV32REC_RESUME_WORDS - 1] == resume.token;
+}
+
+/* And still after the dispatcher's housekeeping */
+static int resume_ok(const psxRegisters *regs)
+{
+	if (!resume_cheap(regs))
+		return 0;
+#ifdef RV32REC_RESUME_CHECK
+	if (memcmp(regs->GPR.r, resume.gpr, sizeof(resume.gpr))) {
+		if (!rv32rec_resume_watch_expect) {
+			fprintf(stderr, "RV32 recompiler: resume at %08x after a GPR change\n", regs->pc);
+			abort();
+		}
+		rv32rec_resume_watch_breaks++;
+	}
+#endif
+	return 1;
+}
+
 static void rec_execute(psxRegisters *regs)
 {
 	u8 *code;
 	int ret;
 
+	resume.valid = 0;
 	if (!rec.enabled) {
 		psxInt.Execute(regs);
 		return;
@@ -2477,10 +4140,25 @@ static void rec_execute(psxRegisters *regs)
 		if (regs->dloadReg[0] | regs->dloadReg[1]) {
 			int ret = run_step(regs);
 
+			resume.valid = 0;
 			if (ret >= 0)
 				run_exit(regs, ret);
 			continue;
 		}
+		if (resume.valid && resume_cheap(regs)) {
+			/* As block_at() before it enters code */
+			if (rec_t1_dropping)
+				t1_drop();
+			link_recover();
+			if (rec.dead_head)
+				drain();
+			if (resume_ok(regs)) {
+				rec_resumes++;
+				run_block(regs, rec.code + rv32rec_resume_body);
+				continue;
+			}
+		}
+		resume.valid = 0;
 		code = block_at(regs);
 		/* The loop test drops the code after a failed publication. */
 		if (rec.failed)
@@ -2506,8 +4184,9 @@ static void rec_execute(psxRegisters *regs)
    the first guest branch or HLE op, as intExecuteBlock() does. A unit
    that ends at a due check with nothing due goes on into the next one in
    generated code (the callback entry) while ExecuteBlocks allows more;
-   other ends leave to C. The interpreter runs a requested instruction,
-   then generated code continues unless it ended the unit. Code outside
+   other ends leave to C. A requested instruction runs in C or a step
+   block (run_request()), then generated code continues unless it ended
+   the unit. Code outside
    RAM or a failed publication finish the unit in the interpreter. With
    pending loads, a step block or one interpreter instruction runs the
    next one.
@@ -2543,7 +4222,7 @@ static u32 run_units(psxRegisters *regs, u32 max)
 		env_check(regs);
 		if (regs->dloadReg[0] | regs->dloadReg[1]) {
 			ret = run_step(regs);
-			/* The interpreter ran one instruction. */
+			/* One instruction ran without a step block. */
 			if (ret < 0) {
 				if (regs->branchSeen) {
 					STAT(cb_int, 1);
@@ -2595,7 +4274,7 @@ static u32 run_units(psxRegisters *regs, u32 max)
 		/* A branch or an HLE op ends the call, as in intExecuteBlock(). */
 		if (ret >> 1 >= RV32REC_X_EXEC) {
 			STAT(cb_req, 1);
-			exec_one(regs);
+			run_request(regs, ret >> 1);
 			if (regs->branchSeen) {
 				STAT(cb_int, 1);
 				break;
@@ -2645,7 +4324,7 @@ static void rec_clear(u32 addr, u32 size)
 		if (left > n)
 			left = n;
 		/* The first words of a page that blocks of the page before cover */
-		if (word % PAGE_WORDS < SPILL_WORDS && page && rec.spill[page - 1])
+		if (page && word % PAGE_WORDS < rec.spill[page - 1])
 			invalidate_page(page - 1);
 		if (rec.page_code[page] & RV32REC_PAGE_CODE) {
 			for (w = word; w < word + left; w++) {
@@ -2662,6 +4341,7 @@ static void rec_clear(u32 addr, u32 size)
 
 static void rec_notify(enum R3000Anote note, void *data)
 {
+	rec_epoch++;
 	/* The interpreter may run an instruction before a save. */
 	assert(note != R3000ACPU_NOTIFY_BEFORE_SAVE || !rec_depth);
 	switch (note) {

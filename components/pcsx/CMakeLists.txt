@@ -119,8 +119,10 @@ if(CONFIG_PCSX_VRAM_PAD)
 endif()
 if(CONFIG_PCSX_RV32REC)
     # gte.c's CTC2 clears the GTE ranges rv32rec_gte.c keeps.
+    # psxRegs sits in the emulator task's stack block (main/cpu0_stack.S).
     target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC
-        RV32REC_CODE_KB=${CONFIG_PCSX_RV32REC_CODE_KB} GTE_CTC2_HOOK=rv32rec_gte_ctc2)
+        RV32REC_CODE_KB=${CONFIG_PCSX_RV32REC_CODE_KB} GTE_CTC2_HOOK=rv32rec_gte_ctc2
+        PCSX_CPU0_STACK_REGS)
     if(NOT CONFIG_PCSX_RV32REC_RVC)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_NO_RVC)
     endif()

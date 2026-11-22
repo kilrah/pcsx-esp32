@@ -20,23 +20,31 @@
 #include "rv32rec_rvc.h"
 #include "rv32rec_site.h"
 
-/* Names stand for roles. The scratch registers T0, T1 and the home S5 sit
-   in x8-x15 for compressed forms: T0 and T1 are x14 and x15 (the C
-   arguments a4 and a5), A4 and A5 (pool) are x5 and x6, S5 is x9 and S1
-   x21. */
+/* Generators run once at setup (shared routines, stub, resident) */
+#define cold_gen __attribute__((cold))
+
+/* Names stand for roles. The scratch registers T0, T1, T2 and the home S5
+   sit in x8-x15 for compressed forms: T0 and T1 are x14 and x15 (the C
+   arguments a4 and a5), T2 is x8, A4 and A5 (pool) are x5 and x6, S5 is x9
+   and S1 x21. A2/A3 are x28/x29 scratch; C2/C3 are C arguments a2/a3.
+   S0, the psxRegs base, is sp: see STATE_K. */
 enum {
-	X0 = 0, RA = 1, SP = 2, T0 = 14, T1 = 15, T2 = 7, S0 = 8, S1 = 21,
-	A0 = 10, A1 = 11, A2 = 12, A3 = 13, A4 = 5, A5 = 6, A6 = 16, A7 = 17,
+	X0 = 0, RA = 1, SP = 2, T0 = 14, T1 = 15, T2 = 8, S0 = SP, S1 = 21,
+	A0 = 10, A1 = 11, A2 = 28, A3 = 29, A4 = 5, A5 = 6, A6 = 16, A7 = 17,
+	C2 = 12, C3 = 13,
 	S2 = 18, S3 = 19, S4 = 20, S5 = 9, S6 = 22, S7 = 23, S8 = 24, S9 = 25,
-	S10 = 26, S11 = 27, T3 = 28, T4 = 29, T5 = 30, T6 = 31,
+	S10 = 26, S11 = 27, T3 = 12, T4 = 13, T5 = 30, T6 = 31,
+	RAM_LIMIT = S8, RAM_BASE = S10, P1 = RV32_P1,
 };
+
+#define SPAD_TAG	RV32_SPAD_TAG
 
 /* Guest registers held in callee-saved host registers while generated
    code runs, also across linked blocks; psxRegs has them only outside
    generated code and around exec_one(). The pool never holds them.
-   Guest, host: v0 v1 a0 s0 a1 ra t0 */
+   Guest, host: v0 v1 a0 a1 t0. s8 and s10 keep RAM address constants. */
 #define FIXED_MAP(X) \
-	X(2, S5) X(3, S6) X(4, S7) X(16, S8) X(5, S9) X(31, S10) X(8, S11)
+	X(2, S5) X(3, S6) X(4, S7) X(5, S9) X(8, S11)
 #define FIXED_GUEST(r, h)	r,
 #define FIXED_HOST(r, h)	h,
 #define FIXED_REG(r, h)		[r] = h,
@@ -53,7 +61,18 @@ _Static_assert(sizeof(pool) == RV32REC_POOL, "pool size");
 #define POOL_REGS	(RV32_X(T3) | RV32_X(T4) | RV32_X(T5) | RV32_X(T6) \
 	| RV32_X(A4) | RV32_X(A5) | RV32_X(A6) | RV32_X(A7))
 
-#define OFF(field) ((int)offsetof(psxRegisters, field))
+/* While generated code runs, sp is STATE_K below psxRegs: c.lwsp and c.swsp
+   reach the GPRs and CP0. Below sp is room for interrupt frames and the
+   pushes of generated code; sp_push is the depth pushed at the point being
+   emitted. The STATE_K bytes are the slots (FRAME_*). */
+#define STATE_K	RV32REC_SLOTS
+static int sp_push;
+#define OFF(field) ((int)offsetof(psxRegisters, field) + STATE_K + sp_push)
+/* psxRegs, as an offset from sp */
+#define REGS_SP	(STATE_K + sp_push)
+/* rv32rec_gte_known and rv32rec_gte_unr, as offsets from sp */
+#define KNOWN_SP	((int)RV32REC_KNOWN_AT + STATE_K + sp_push)
+#define UNR_SP	(KNOWN_SP + 4)
 #define GPR(n) (OFF(GPR.r) + 4 * (n))
 
 _Static_assert(offsetof(psxRegisters, ptrs.memWLUT) < 2048
@@ -110,10 +129,14 @@ struct slow {
 	u32 next;
 	/* Shared memory routine called first (rv32rec_shared()), or 0 */
 	uintptr_t spad;
-	/* A store's value, moved to a2 in the tail when in another register */
+	/* A store's value, moved to a2 in the tail when in another register;
+	   for LWC2 and SWC2 the CP2 register (rt) */
 	u8 value;
 	/* A constant address, set in a1 in the tail */
 	u8 addr_known;
+	/* The register the inline path read the address from, moved to a1
+	   (t0 for a guard) where the tail is entered, or 0 */
+	u8 ar;
 	u32 addr;
 	/* A T1 guard: the KUSEG RAM and scratchpad checks of v (t1_v) for
 	   hp (t1_hp), then the exit before the access. pair: the guard of an
@@ -147,6 +170,8 @@ struct pend {
 
 struct gen {
 	u8 *p, *base;
+	/* rv32rec_shared()'s C call routine, while it is emitted */
+	u8 *c_call;
 	const struct rv32rec_env *env;
 	struct rv32rec_exit *exits;
 	unsigned nexits;
@@ -164,6 +189,9 @@ struct gen {
 		u32 pc;
 		u8 bd;
 	} at;
+	/* Bytes of rv32rec_gte_known (bit 0: byte 0) a CTC2 cleared since
+	   the last GTE command, join or branch (translate()) */
+	u8 gte_clr;
 	/* Loads pending as the interpreter slots have them. At the boundary
 	   before an instruction: ready (its step applies it) and delayed
 	   (the step after). During an instruction: cur, the former delayed
@@ -230,6 +258,7 @@ static struct {
 	u8 word[BR_MAX];	/* the block word of each branch */
 	u8 mark[BR_MAX];
 	unsigned n;
+	unsigned marked;	/* mark[] is 0 from here on */
 	const u8 *base;
 	u32 pc;	/* the block's pc */
 	/* The target of the jump being emitted when it is already emitted */
@@ -244,6 +273,9 @@ static struct {
 } rel;
 /* The room-dependent choices of an emission: early loads, ff, block end */
 static u32 br_choice;
+/* Set when a room test took the short choice in any emission of the
+   last translation */
+unsigned char rv32rec_room_short;
 #ifdef RV32REC_TEST
 /* Test hooks: every branch in its longest form; extra emissions and final
    emissions; relaxed branches of translated blocks by form (16-bit,
@@ -286,6 +318,7 @@ static __attribute__((__noinline__, __cold__)) int emit_past(const struct gen *g
 {
 	if (!g->end)
 		return 1;
+	rv32rec_room_short = 1;
 	if (!emit_over)
 		emit_over_at = emit_unit;
 	emit_over = 1;
@@ -343,10 +376,11 @@ static void emit_relaxed(struct gen *g, u32 w)
 		rel.word[k] = word;
 		rel.at[k] = (u16)((g->p - rel.base) / 2);
 		/* A jump back takes a form that reaches its target now. */
-		if (rel.back && !rel.mark[k] && rel.back - g->p < -2048)
+		if (!rel.mark[k] && ((rel.back && rel.back - g->p < -2048) || rel.far)) {
 			rel.mark[k] = 1;
-		if (rel.far && !rel.mark[k])
-			rel.mark[k] = 1;
+			if (rel.marked <= k)
+				rel.marked = k + 1;
+		}
 		mark = rel.mark[k];
 #ifdef RV32REC_TEST
 		br_to[k] = NULL;
@@ -456,7 +490,7 @@ static noinline void emit_jump(struct gen *g, u32 w)
 		emit_relaxed(g, w);
 		return;
 	}
-	if (g->rvc && op == 0x67 && g->relax && (c = rv32rec_rvc_compress_op(w, 0x67))) {
+	if (g->rvc && op == 0x67 && (c = rv32rec_rvc_compress_op(w, 0x67))) {
 		emit16(g, c);
 		return;
 	}
@@ -464,7 +498,7 @@ static noinline void emit_jump(struct gen *g, u32 w)
 }
 
 /* An instruction, compressed when g->rvc allows. Without g->relax,
-   branches and jumps keep 4 bytes: patch() rewrites them, and branches
+   branches and direct jumps keep 4 bytes: patch() rewrites them, and branches
    with fixed offsets skip one jump. The test folds for constant words. */
 static inline __attribute__((always_inline)) void emit(struct gen *g, u32 w)
 {
@@ -501,6 +535,10 @@ static void write32(u8 *p, u32 w)
 
 static u32 r_type(u32 f7, int rs2, int rs1, u32 f3, int rd, u32 op)
 {
+	if (!f7 && !f3 && op == 0x33 && rd == rs2 && rs1) {
+		rs2 = rs1;
+		rs1 = rd;
+	}
 	return f7 << 25 | rs2 << 20 | rs1 << 15 | f3 << 12 | rd << 7 | op;
 }
 
@@ -615,6 +653,13 @@ static int shamt(int i)
 #define AUIPC(rd, v)	u_type(v, rd, 0x17)
 #define NOP		ADDI(X0, X0, 0)
 #define C_NOP		0x0001
+
+/* Moves sp by n bytes in generated code; state offsets follow. */
+static void sp_move(struct gen *g, int n)
+{
+	emit(g, ADDI(SP, SP, n));
+	sp_push -= n;
+}
 
 static int fits12(s32 v)
 {
@@ -733,113 +778,143 @@ static void patch(u8 *site, const u8 *target);
 /* s2 keeps a branch decision or target across helper calls. s3 counts
    instructions not yet added to the cycle count; s4 is the count at which
    an event is due. */
-static const u8 stub_saved[] = { RA, S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11 };
+static const u8 stub_saved[] = { RA, T2, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11 };
 
-/* The entry frame: the registers above, then the counts from which the
-   GTE and the multiply/divide unit cannot stall (rv32rec_enter's tg and
-   tm; higher values only send checks to the full test), two T1 words and
-   reserved words. */
-#define FRAME_SIZE	80
-#define FRAME_TG	52
-#define FRAME_TM	56
-#define FRAME_HP0	60
-#define FRAME_HP1	64
+/* The entry frame on the caller's stack: the registers above. The slots
+   below psxRegs (offsets from sp): the caller's sp, the counts from which
+   the GTE and the multiply/divide unit cannot stall (rv32rec_enter's tg
+   and tm; higher values only send checks to the full test) and two T1
+   words. */
+#define FRAME_SIZE	64
+/* x31 over a C call from code with sp unmoved, in the entry frame */
+#define FRAME_RET	60
+#define FRAME_CSP	(0 + sp_push)
+#define FRAME_TG	(4 + sp_push)
+#define FRAME_TM	(8 + sp_push)
+#define FRAME_HP0	(12 + sp_push)
+#define FRAME_HP1	(16 + sp_push)
 /* Set by a slow path that stored a pending GTE busy cycle */
-#define FRAME_BZ	68
+#define FRAME_BZ	(20 + sp_push)
+/* T1 pointers kept over a call (hp_save(), slow_call()), HP_MAX words each.
+   Calls to shared routines need sp unmoved. */
+#define FRAME_HPA	(24 + sp_push)
+#define FRAME_SLA	(44 + sp_push)
+
+_Static_assert(4 * sizeof(stub_saved) <= FRAME_RET, "FRAME_RET after the saved registers");
 
 /* The entry up to the jump to the body: s1 points to the exit after the
    jump, with the head exit HEAD_EXIT_BYTES, the island exit
    ISLAND_EXIT_BYTES and the leave exit LEAVE_EXIT_BYTES more before it. */
-static void stub_entry(struct gen *g)
+static cold_gen void stub_entry(struct gen *g, const struct rv32rec_env *env)
 {
 	emit(g, ADDI(SP, SP, -FRAME_SIZE));
 	for (unsigned k = 0; k < sizeof(stub_saved); k++)
 		emit(g, SW(stub_saved[k], SP, 4 * k));
-	emit(g, SW(A3, SP, FRAME_TG));
+	emit(g, ADDI(T1, SP, 0));
+	emit(g, ADDI(SP, A0, -STATE_K));
+	emit(g, SW(T1, SP, FRAME_CSP));
+	emit(g, SW(C3, SP, FRAME_TG));
 	emit(g, SW(T0, SP, FRAME_TM));	/* a4 */
-	emit(g, ADDI(S0, A0, 0));
 	fixed_load(g);
+	if (env)
+		li(g, RAM_BASE, (u32)env->ram - 0x80000000u);
+	else {
+		emit(g, LW(RAM_BASE, S0, OFF(ptrs.psxM)));
+		emit(g, LUI(RAM_LIMIT, 0x80000000u));
+		emit(g, ADD(RAM_BASE, RAM_BASE, RAM_LIMIT));
+	}
+	emit(g, LUI(RAM_LIMIT, 0x80200000u));
+	emit(g, LUI(P1, SPAD_TAG));
 	emit(g, ADDI(S3, X0, 0));
-	emit(g, ADDI(S4, A2, 0));
-	emit(g, AUIPC(S1, 0));
-	emit(g, ADDI(S1, S1, 12 + LEAVE_EXIT_BYTES + ISLAND_EXIT_BYTES + HEAD_EXIT_BYTES));
-	emit(g, JALR(X0, A1, 0));
+	emit(g, ADDI(S4, C2, 0));
+	emit32(g, AUIPC(S1, 0));
+	emit32(g, ADDI(S1, S1, 12 + LEAVE_EXIT_BYTES + ISLAND_EXIT_BYTES + HEAD_EXIT_BYTES));
+	emit32(g, JALR(X0, A1, 0));
 }
 
-/* The callback entry's checks at a boundary with pc in t1: the go test
-   (see struct rv32rec_cb), with fixed the pcs that end a callback other
-   than k0, then k0, the budget and left. Notes the stops; goes on into the
-   body at t0. */
-static void cb_checks(struct gen *g, const struct rv32rec_env *env, int fixed,
+/* Callback boundary checks; fixed stop PCs use the leave exit. */
+static cold_gen void cb_checks(struct gen *g, const struct rv32rec_env *env,
 	u8 **stop, unsigned *n)
 {
-	s32 lo = li_base(g, T2, env->cb, sizeof(struct rv32rec_cb));
+	s32 lo = li_base(g, A0, env->cb, sizeof(struct rv32rec_cb));
 	u8 *go;
 
-	emit(g, LW(T2, T2, lo + offsetof(struct rv32rec_cb, last)));
+	emit(g, LW(T2, A0, lo + offsetof(struct rv32rec_cb, last)));
 	go = g->p;
 	emit(g, BEQ(S3, T2, 0));
 	/* psxBiosSoftcallEnded() */
-	if (fixed) {
-		emit(g, LUI(T2, 0x80001000));
-		stop[(*n)++] = g->p;
-		emit(g, BEQ(T1, T2, 0));
-		li(g, T2, 0x80000080);
-		stop[(*n)++] = g->p;
-		emit(g, BEQ(T1, T2, 0));
-	}
 	emit(g, LW(T2, S0, GPR(26)));
 	stop[(*n)++] = g->p;
 	emit(g, BEQ(T1, T2, 0));
-	lo = li_base(g, T1, env->cb, sizeof(struct rv32rec_cb));
-	emit(g, LW(T2, T1, lo + offsetof(struct rv32rec_cb, budget)));
+	emit(g, LW(T2, A0, lo + offsetof(struct rv32rec_cb, budget)));
 	stop[(*n)++] = g->p;
 	emit(g, BGE(S3, T2, 0));
-	emit(g, LW(T2, T1, lo + offsetof(struct rv32rec_cb, left)));
+	emit(g, LW(T2, A0, lo + offsetof(struct rv32rec_cb, left)));
 	stop[(*n)++] = g->p;
 	emit(g, BGE(X0, T2, 0));
 	emit(g, ADDI(T2, T2, -1));
-	emit(g, SW(T2, T1, lo + offsetof(struct rv32rec_cb, left)));
-	emit(g, SW(S3, T1, lo + offsetof(struct rv32rec_cb, last)));
+	emit(g, SW(T2, A0, lo + offsetof(struct rv32rec_cb, left)));
+	emit(g, SW(S3, A0, lo + offsetof(struct rv32rec_cb, last)));
 	patch(go, g->p);
 	emit(g, JALR(X0, T0, RV32REC_BODY - RV32REC_CHECK));
 }
 
-size_t rv32rec_stub(void *out, const struct rv32rec_env *env, size_t *cb_entry)
+size_t rv32rec_resume_body, rv32rec_resume_save;
+
+cold_gen size_t rv32rec_stub(void *out, const struct rv32rec_env *env, size_t *cb_entry)
 {
-	struct gen g = { .p = out, .base = out };
-	u8 *island_exit, *head_exit, *leave_to, *exit, *site, *head, *leave, *stop[10];
+	struct gen g = { .p = out, .base = out, .rvc = env ? env->rvc : 0 };
+	u8 *island_exit, *head_exit, *leave_to, *exit, *site, *head, *leave, *stop[10], *isave;
 	unsigned k, n = 0;
 
-	stub_entry(&g);
+	sp_push = 0;
+	stub_entry(&g, env);
 	/* The leave exit: the head exit's code */
-	emit(&g, LW(T1, T0, -RV32REC_CHECK));
+	emit32(&g, LW(T1, T0, -8));
 	leave = g.p;
-	emit(&g, JAL(X0, 0));
-	emit(&g, NOP);
+	emit32(&g, JAL(X0, 0));
+	emit32(&g, NOP);
 	/* An island leaves t0 pointing just after its jump, 8 bytes after its
 	   pc word. */
 	island_exit = g.p;
-	emit(&g, LW(T1, T0, -8));
-	site = g.p;
-	emit(&g, JAL(X0, 0));
-	emit(&g, NOP);
+	emit32(&g, LW(T1, T0, -8));
+	isave = g.p;
+	emit32(&g, JAL(X0, 0));
+	emit32(&g, NOP);
 	/* A head check leaves t0 pointing just after its due jump. */
 	head_exit = g.p;
-	emit(&g, LW(T1, T0, -RV32REC_CHECK));
-	patch(site, g.p);
+	emit32(&g, LW(T1, T0, -RV32REC_CHECK));
 	patch(leave, g.p);
 	leave_to = g.p;
-	emit(&g, SW(T1, S0, OFF(pc)));
-	emit(&g, ADDI(A0, X0, RET(DUE, 1)));
+	emit32(&g, SW(T1, S0, OFF(pc)));
+	emit32(&g, ADDI(A0, X0, RET(DUE, 1)));
 	exit = g.p;
 	/* Guest values first, then the caller's registers */
 	fixed_store(&g);
 	emit(&g, ADDI(A1, S3, 0));
+	emit(&g, LW(SP, SP, FRAME_CSP));
 	for (k = 0; k < sizeof(stub_saved); k++)
 		emit(&g, LW(stub_saved[k], SP, 4 * k));
 	emit(&g, ADDI(SP, SP, FRAME_SIZE));
 	emit(&g, JALR(X0, RA, 0));
+	/* An island exit keeps the pool, s2 and t0 (the island's jump, the
+	   resume token) at the bottom of the area under sp */
+	patch(isave, g.p);
+	rv32rec_resume_save = g.p - (u8 *)out;
+	for (k = 0; k < POOL; k++)
+		emit(&g, SW(pool[k], SP, (int)RV32REC_RESUME_AT + 4 * (int)k));
+	emit(&g, SW(S2, SP, (int)RV32REC_RESUME_AT + 4 * (int)POOL));
+	emit(&g, SW(T0, SP, (int)RV32REC_RESUME_AT + 4 * (int)POOL + 4));
+	emit32(&g, JAL(X0, 0));
+	patch(g.p - 4, leave_to);
+	/* The resume body: the registers back, then the island's jump */
+	rv32rec_resume_body = g.p - (u8 *)out;
+	for (k = 0; k < POOL; k++)
+		emit(&g, LW(pool[k], SP, (int)RV32REC_RESUME_AT + 4 * (int)k));
+	emit(&g, LW(S2, SP, (int)RV32REC_RESUME_AT + 4 * (int)POOL));
+	emit(&g, LW(T0, SP, (int)RV32REC_RESUME_AT + 4 * (int)POOL + 4));
+	emit(&g, SW(X0, SP, (int)RV32REC_RESUME_AT + 4 * (int)POOL + 4));
+	emit32(&g, JALR(X0, T0, 0));
 	*cb_entry = 0;
 	if (!env || !env->cb)
 		return g.p - (u8 *)out;
@@ -847,31 +922,28 @@ size_t rv32rec_stub(void *out, const struct rv32rec_env *env, size_t *cb_entry)
 	/* The callback entry: its island and head exits go on into the next
 	   unit (see struct rv32rec_cb); other exits are the ones above. */
 	*cb_entry = g.p - (u8 *)out;
-	stub_entry(&g);
+	stub_entry(&g, env);
 	/* The leave exit leaves as in the main entry. */
-	emit(&g, LW(T1, T0, -RV32REC_CHECK));
-	emit(&g, JAL(X0, 0));
+	emit32(&g, LW(T1, T0, -8));
+	emit32(&g, JAL(X0, 0));
 	patch(g.p - 4, leave_to);
-	emit(&g, NOP);
+	emit32(&g, NOP);
 	/* From an island: t0 - 3 is odd, and jalr to t0 + 4 lands on the
 	   island's jump. */
-	emit(&g, LW(T1, T0, -8));
-	emit(&g, ADDI(T0, T0, -3));
+	emit32(&g, LW(T1, T0, -8));
+	emit32(&g, ADDI(T0, T0, -3));
 	site = g.p;
-	emit(&g, JAL(X0, 0));
-	emit(&g, LW(T1, T0, -RV32REC_CHECK));
+	emit32(&g, JAL(X0, 0));
+	emit32(&g, LW(T1, T0, -RV32REC_CHECK));
 	head = g.p;
-	emit(&g, JAL(X0, 0));
-	emit(&g, NOP);
+	emit32(&g, JAL(X0, 0));
+	emit32(&g, NOP);
 	emit(&g, JAL(X0, 0));
 	patch(g.p - 4, exit);
-	/* An island's pc is any pc: all checks. */
+	/* Fixed stop PCs enter the leave exit directly. */
 	patch(site, g.p);
-	cb_checks(&g, env, 1, stop, &n);
-	/* A head's pc is its block's: blocks at the fixed pcs leave at the
-	   leave exit (head()), so they are not compared here. */
 	patch(head, g.p);
-	cb_checks(&g, env, 0, stop, &n);
+	cb_checks(&g, env, stop, &n);
 	while (n)
 		patch(stop[--n], g.p);
 	emit(&g, ANDI(T2, T0, 1));
@@ -928,6 +1000,8 @@ static void relax_raise(const u8 *site, int mark)
 			mark = rel.mark[k] + 1;
 #endif
 		rel.mark[k] = mark;
+		if (rel.marked <= (unsigned)k)
+			rel.marked = k + 1;
 		rel.again = 1;
 	} else
 		rel.lost = 1;
@@ -1055,6 +1129,17 @@ void rv32rec_link(void *slot, u32 slot_addr, u32 target_addr)
 	}
 }
 
+void rv32rec_link_rvc(void *slot, u32 slot_addr, u32 target_addr)
+{
+	s32 off = target_addr - slot_addr;
+
+	if (off >= -2048 && off < 2048) {
+		write32(slot, rv32rec_rvc_compress_op(JAL(X0, off), 0x6f) | (u32)C_NOP << 16);
+		write32((u8 *)slot + 4, NOP);
+	} else
+		rv32rec_link(slot, slot_addr, target_addr);
+}
+
 void rv32rec_jrc_way(void *way, u32 pc)
 {
 	s32 lo = (s32)(pc << 20) >> 20;
@@ -1074,6 +1159,11 @@ void rv32rec_unlink(void *slot)
 	write32((u8 *)slot + 4, NOP);
 }
 
+void rv32rec_step_gate(void *gate, unsigned prepare, int open)
+{
+	write32(gate, open ? NOP : JAL(X0, prepare + RV32REC_SLOT));
+}
+
 /* Upper bounds for exit_slot(), an overflow exit and a slow access in
    blocks. An overflow exit is up to 21 instructions (in a slot; one
    outside a slot with a pending load commit is 13), a slow store exit up
@@ -1088,9 +1178,9 @@ void rv32rec_unlink(void *slot)
    them */
 #define SEL_BYTES (2 * DUE_BYTES + 16)
 #define STEP_BYTES (4 * RV32REC_INSN_ROOM)
-/* A JR or JALR code cache of w ways: per way 26 (alignment, li, bne, link slot,
+/* A JR or JALR code cache of w ways: per way 24 (li, bne, link slot,
    jump), the gate 6, the training exit 30 and the descriptor 14 */
-#define JRC_BYTES(w) (26 * (w) + 50)
+#define JRC_BYTES(w) (24 * (w) + 50)
 
 /* Set while the exit_slot() being written follows a passed due check
    with the same s3 and s4 */
@@ -1106,18 +1196,43 @@ static void exit_slot(struct gen *g, u32 target, int branch)
 	flush_side(g);
 	leave_note(RV32_PC_CONST, target, 0, RV32_FX_HOST, 0,
 		branch ? RET(BRANCH, 1) : RET(CUT, 0),
-		target != g->env->bios_check && !g->step);
-	/* The dispatcher runs the HLE vsync check; step blocks are not
-	   linked. */
-	if (target != g->env->bios_check && !g->step) {
-		if ((uintptr_t)g->p & 2)
-			emit16(g, C_NOP);
+		target != g->env->bios_check && g->exits != NULL);
+	/* The dispatcher runs the HLE vsync check. */
+	if (target != g->env->bios_check && g->exits) {
 		e = &g->exits[g->nexits++];
 		e->slot = g->p - g->base;
 		e->target = target;
 		e->check = branch && !exit_checked;
+		e->prepare = 0;
 		emit32(g, NOP);
 		emit32(g, NOP);
+	}
+	/* The shared tail reads the target from the word after the call
+	   (aligned for lw) */
+	const struct rv32rec_env *env = g->env;
+	uintptr_t fn = env->exit_tail[!branch];
+
+	if (fn) {
+		u32 at, to;
+
+		if ((uintptr_t)g->p & 2)
+			emit16(g, C_NOP);
+		at = env->code_seen + (u32)((uintptr_t)g->p - env->code_host);
+		to = env->copy + (u32)(fn - env->shared);
+		if (!g->build && env->copy && fn - env->shared < env->shared_size
+		    && (s32)(to - at) >= -(1 << 20) && (s32)(to - at) < (1 << 20))
+			emit32(g, JAL(RA, to - at));
+		else {
+			s32 lo = (s32)((u32)fn << 20) >> 20;
+
+			emit32(g, LUI(RA, (u32)fn - (u32)lo));
+			emit32(g, ADDI(RA, RA, lo));
+			emit32(g, JALR(RA, RA, 0));
+		}
+		if (emit_room(g, 4))
+			write32(g->p, target);
+		g->p += 4;
+		return;
 	}
 	li(g, T0, target);
 	emit(g, SW(T0, S0, OFF(pc)));
@@ -1136,7 +1251,9 @@ static void due_island(struct gen *g, u8 *site, u32 target, u8 *back)
 		write32(g->p, target);
 	g->p += 4;
 	patch(site, g->p);
-	emit32(g, JALR(T0, S1, -(ISLAND_EXIT_BYTES + HEAD_EXIT_BYTES)));
+	emit32(g, JALR(T0, S1, -(ISLAND_EXIT_BYTES + HEAD_EXIT_BYTES
+		+ (g->env->cb && (target == 0x80001000 || target == 0x80000080)
+			? LEAVE_EXIT_BYTES : 0))));
 	emit_back(g, back);
 }
 
@@ -1233,13 +1350,18 @@ static int stop_pc(const struct rv32rec_env *env, u32 pc)
 /* Writes the fixed block head; see RV32REC_CHECK and RV32REC_BODY. */
 static void head(struct gen *g, u32 pc)
 {
+	int stop = stop_pc(g->env, pc);
+
 	if (emit_room(g, 4))
 		write32(g->p, pc);
 	g->p += 4;
 	leave_note(RV32_PC_CONST, pc, 0, RV32_FX_HOST, 0, RET(DUE, 1), 0);
-	emit32(g, NOP);
-	emit32(g, JALR(T0, S1, stop_pc(g->env, pc)
+	if (!stop)
+		emit32(g, NOP);
+	emit32(g, JALR(T0, S1, stop
 		? -(LEAVE_EXIT_BYTES + ISLAND_EXIT_BYTES + HEAD_EXIT_BYTES) : -HEAD_EXIT_BYTES));
+	if (stop)
+		emit32(g, NOP);
 	emit32(g, BGE(S3, S4, 4 - RV32REC_CHECK));
 }
 
@@ -1296,6 +1418,7 @@ static void site_regs(const struct gen *g, struct rv32_site *st)
 #define RV32REC_HP_MAX	5
 #endif
 #define HP_MAX	RV32REC_HP_MAX
+_Static_assert(44 + 4 * HP_MAX <= STATE_K, "FRAME_SLA in the slots");
 /* T1 facts go on after a branch, on the way that goes on (F1a) */
 #ifndef RV32REC_F1A
 #define RV32REC_F1A	1
@@ -1324,6 +1447,8 @@ unsigned rv32rec_t1_saved;
 unsigned rv32rec_t1_pre, rv32rec_t1_join_kept, rv32rec_t1_join_lost;
 /* Accesses and guards that test the scratchpad first */
 unsigned rv32rec_spad_first;
+/* 4b-join: pool registers kept over a forward label */
+unsigned rv32rec_join_kept;
 #endif
 static int cache_find(const struct gen *g, int r);
 static int t1_load(struct gen *g, u32 code, unsigned n, int k);
@@ -1598,6 +1723,14 @@ static inline __attribute__((always_inline)) int dest(struct gen *g, int r)
 	return h;
 }
 
+static void put_const(struct gen *g, int r, u32 value)
+{
+	int h = dest(g, r);
+
+	li(g, h, value);
+	put(g, r, h);
+}
+
 /* put() on the main path only: r's pool register takes src. */
 static void put_new(struct gen *g, int r, int src)
 {
@@ -1751,6 +1884,29 @@ static void dyn_load(struct gen *g, u32 rt)
 		return;
 	dyn_cancel(g, rt);
 	slot_write(g, rt, 1);
+}
+
+/* Only a linked continuation applies the remaining load early. The
+   closed gate leaves the interpreter slots unchanged for the exit. */
+static void step_link(struct gen *g, u32 target)
+{
+	struct pool_state ps;
+	struct rv32rec_exit *e;
+	u8 *gate;
+
+	pool_save(g, &ps);
+	gate = g->p;
+	emit32(g, JAL(X0, 0));
+	dyn_commit(g);
+	e = &g->exits[g->nexits++];
+	e->slot = g->p - g->base;
+	e->target = target;
+	e->check = 0;
+	e->prepare = g->p - gate;
+	emit32(g, NOP);
+	emit32(g, NOP);
+	patch(gate, g->p);
+	pool_restore(g, &ps);
 }
 
 /* Ends the instruction, which wrote register wrote (or 0) normally: a
@@ -2043,10 +2199,39 @@ static void fixed_load(struct gen *g)
 		emit(g, LW(fixed_host[k], S0, GPR(fixed_guest[k])));
 }
 
+/* Calls the C function at fn (a register; x30 is taken for it) through
+   env->c_call. */
+static void c_call(struct gen *g, int fn)
+{
+	const struct rv32rec_env *e = g->env;
+	u32 at, to;
+
+	if (fn != T5)
+		emit(g, ADDI(T5, fn, 0));
+	if (g->c_call) {
+		emit(g, JAL(T6, (s32)(g->c_call - g->p)));
+		return;
+	}
+	/* Block code calls with sp unmoved: the short way */
+	assert(!sp_push);
+	at = e->code_seen + (u32)((uintptr_t)g->p - e->code_host);
+	to = e->copy + (u32)(e->c_call0 - e->shared);
+	if (!g->build && e->copy && (s32)(to - at) >= -(1 << 20) && (s32)(to - at) < (1 << 20))
+		emit(g, JAL(T6, to - at));
+	else {
+		li(g, RA, e->c_call0);
+		emit(g, JALR(T6, RA, 0));
+	}
+}
+
 /* Calls follow rv32_contract[]: call_pre(), the arguments, call_count()
    and call_to(). */
 static void call_pre(struct gen *g, int kind)
 {
+	const struct rv32_contract *c = &rv32_contract[kind];
+
+	if ((c->clobber & POOL_REGS) || ((c->reads | c->writes) & RV32_ST_GPR))
+		flush_main(g);
 	if (rv32_contract[kind].flags & RV32_CF_HOMES)
 		fixed_store(g);
 }
@@ -2079,7 +2264,8 @@ static void call_to(struct gen *g, int kind, uintptr_t fn)
 	       || (!g->cur.reg && !g->ready.reg && !g->delayed.reg && !g->dyn));
 	/* The stall routines' callers store it on their path */
 	if (g->bz && kind != RV32_CALL_GTE_H && kind != RV32_CALL_NCLIP
-	    && kind != RV32_CALL_RTPS
+	    && kind != RV32_CALL_RTPS && kind != RV32_CALL_MVMVA && kind != RV32_CALL_RTPT
+	    && kind != RV32_CALL_DPCS
 	    && kind != RV32_CALL_SPAD_LOAD && kind != RV32_CALL_SPAD_STORE
 	    && kind != RV32_CALL_STALL && kind != RV32_CALL_STALL_CMD
 	    && kind != RV32_CALL_STALL_ADD)
@@ -2089,7 +2275,7 @@ static void call_to(struct gen *g, int kind, uintptr_t fn)
 	if ((c->clobber & POOL_REGS) || ((c->reads | c->writes) & RV32_ST_GPR))
 		flush_main(g);
 	if (c->flags & RV32_CF_REGS)
-		emit(g, ADDI(A0, S0, 0));
+		emit(g, ADDI(A0, S0, REGS_SP));
 	at = e->code_seen + (u32)((uintptr_t)g->p - e->code_host);
 	/* A shared routine: its copy in this code region, when jal reaches.
 	   Otherwise the address goes to ra, so no argument register changes.
@@ -2097,9 +2283,13 @@ static void call_to(struct gen *g, int kind, uintptr_t fn)
 	if (!g->build && e->copy && fn - e->shared < e->shared_size
 	    && (s32)(to - at) >= -(1 << 20) && (s32)(to - at) < (1 << 20))
 		emit(g, JAL(RA, to - at));
-	else {
+	else if (kind >= RV32_CALL_RESIDENT && kind != RV32_CALL_GTE_H) {
+		/* Generated code: no stack switch */
 		li(g, RA, fn);
 		emit(g, JALR(RA, RA, 0));
+	} else {
+		li(g, T5, fn);
+		c_call(g, T5);
 	}
 	call_done(g, kind);
 }
@@ -2135,6 +2325,21 @@ static void mem_addr(struct gen *g, u32 code)
 	}
 }
 
+/* The register with the address of the access code: the base register
+   itself for offset 0 (then sl->ar), else a1 from mem_addr(). */
+static int mem_base(struct gen *g, struct slow *sl, u32 code)
+{
+	int a;
+
+	if (!tail_far && !(s16)code && (code >> 21 & 31)) {
+		a = get(g, code >> 21 & 31, A1);
+		sl->ar = a;
+		return a;
+	}
+	mem_addr(g, code);
+	return A1;
+}
+
 /* Maps a1 to t0. Unmapped accesses and misaligned stores take the slow
    path without changing a1. Loads are aligned by the caller. */
 static void lut_addr(struct gen *g, struct slow *sl, int write, unsigned align)
@@ -2156,7 +2361,10 @@ static void lut_addr(struct gen *g, struct slow *sl, int write, unsigned align)
 		if (align) {
 			emit(g, ANDI(T2, A1, align));
 			sl->site[2] = g->p;
+			/* To the tail: the 2-byte form seldom reaches it */
+			rel.far = 1;
 			emit(g, BNE(T2, X0, 0));
+			rel.far = 0;
 		}
 		sl->site[0] = g->p;
 		emit(g, BEQ(T1, X0, 0));
@@ -2184,6 +2392,7 @@ static struct slow *slow_add(struct gen *g, int call, uintptr_t fn, unsigned n)
 	sl->spad = 0;
 	sl->value = A2;
 	sl->addr_known = 0;
+	sl->ar = 0;
 	sl->guard = sl->pair = 0;
 	sl->ld = 0;
 	return sl;
@@ -2247,12 +2456,13 @@ static u32 const_host(const struct gen *g, u32 a)
 	return 0;
 }
 
-/* t1 = 0x80200000: a1 is in the first 2 MiB of KSEG0 (0x80000000 up to
-   0x801fffff) exactly when a1 < t1 as signed numbers. A branch on a1
-   and t1 follows. */
-static void emit_win(struct gen *g)
+static u32 const_read_host(const struct gen *g, u32 a)
 {
-	emit(g, LUI(T1, 0x80200000u));
+	u32 seg = a >> 29, phys = a & 0x1fffffff;
+
+	if ((seg == 0 || seg == 4 || seg == 5) && phys - 0x1f801070 < 8)
+		return (u32)g->env->hw + (phys & 0xffff);
+	return const_host(g, a);
 }
 
 /* A constant read of a timer count (timers 1 and 2) or mode, as
@@ -2302,22 +2512,22 @@ static int emit_timer_read(struct gen *g, u32 a, int k, unsigned n)
 
 /* Loads code into a0 directly from mapped memory, or through its helper
    with n instructions still to add. A constant address in RAM or the
-   scratchpad is read without tests; a constant I/O address goes to the
-   helper at once. */
+   scratchpad is read without tests; other constant I/O addresses use a
+   native read when available, or the helper. */
 static void emit_load_as(struct gen *g, u32 code, unsigned n, int k)
 {
 	struct slow *sl;
-	u32 base = (u32)g->env->ram - 0x80000000u, a, host;
-	s32 lo = (s32)(base << 20) >> 20;
+	u32 a, host;
+	s32 lo;
 	u8 *fast, *j;
-	int known = const_addr(g, &a);
+	int known = const_addr(g, &a), ar;
 
 	/* As the interpreter, LH, LHU and LW ignore the low address bits. */
 	if (known && k >= 2)
 		a &= k == 4 ? ~3u : ~1u;
 	if (known && k >= 2 && g->env->rcnts && emit_timer_read(g, a, k, n))
 		return;
-	if (known && (host = const_host(g, a))) {
+	if (known && (host = const_read_host(g, a))) {
 		lo = (s32)(host << 20) >> 20;
 		cache_begin(g);
 		emit(g, LUI(T0, host - (u32)lo));
@@ -2329,10 +2539,13 @@ static void emit_load_as(struct gen *g, u32 code, unsigned n, int k)
 	sl = slow_add(g, RV32_CALL_LOAD, g->env->load[k], n);
 	sl->spad = g->env->spad_load[k];
 	cache_begin(g);
-	mem_addr(g, code);
+	ar = mem_base(g, sl, code);
 	/* An address known aligned needs no mask. */
-	if (k >= 2 && addr_low(g, code) < (k == 4 ? 2u : 1u))
-		emit(g, ANDI(A1, A1, k == 4 ? -4 : -2));
+	if (k >= 2 && addr_low(g, code) < (k == 4 ? 2u : 1u)) {
+		emit(g, ANDI(A1, ar, k == 4 ? -4 : -2));
+		ar = A1;
+		sl->ar = 0;
+	}
 	/* The value's register, taken before the paths part (any eviction
 	   store runs on all of them); every path writes it */
 	if (g->ld_to)
@@ -2351,17 +2564,16 @@ static void emit_load_as(struct gen *g, u32 code, unsigned n, int k)
 		   the tail's scratchpad and LUT path */
 		s32 hw_lo = (s32)((u32)g->env->hw << 20) >> 20;
 
-		emit(g, SRLI(T0, A1, 10));
-		emit(g, LUI(T1, 0x1f800000 >> 10));
+		emit(g, SRLI(T0, ar, 10));
 		sl->lut = g->p;
 		sl->lut_k = k;
-		emit(g, BNE(T0, T1, 0));
+		emit(g, BNE(T0, P1, 0));
 #ifdef RV32REC_T1_TEST
 		rv32rec_spad_first++;
 #endif
 		site_regs(g, &sl->st);
 		sl->regs = 1;
-		emit(g, ANDI(T0, A1, 0x3ff));
+		emit(g, ANDI(T0, ar, 0x3ff));
 		emit(g, LUI(T1, (u32)g->env->hw - (u32)hw_lo));
 		emit(g, ADD(T0, T0, T1));
 		load_at(g, k, hw_lo);
@@ -2369,10 +2581,9 @@ static void emit_load_as(struct gen *g, u32 code, unsigned n, int k)
 		return;
 	}
 	/* The first 2 MiB of KSEG0 are read without the LUT. */
-	emit_win(g);
 	if (tail_far) {
 		fast = g->p;
-		emit(g, BLT(A1, T1, 0));
+		emit(g, BLT(A1, RAM_LIMIT, 0));
 		lut_addr(g, sl, 0, 0);
 		load_at(g, k, 0);
 		j = g->p;
@@ -2382,15 +2593,13 @@ static void emit_load_as(struct gen *g, u32 code, unsigned n, int k)
 		/* The LUT path is in the tail. */
 		sl->lut = g->p;
 		sl->lut_k = k;
-		emit(g, BGE(A1, T1, 0));
+		emit(g, BGE(ar, RAM_LIMIT, 0));
 		j = NULL;
 	}
 	site_regs(g, &sl->st);
 	sl->regs = 1;
-	/* Fold the RAM base's low bits into the load. */
-	emit(g, LUI(T0, base - (u32)lo));
-	emit(g, ADD(T0, T0, A1));
-	load_at(g, k, lo);
+	emit(g, ADD(T0, RAM_BASE, ar));
+	load_at(g, k, 0);
 	if (j)
 		patch(j, g->p);
 	sl->cont = g->p;
@@ -2430,7 +2639,7 @@ static int spad_hint(const struct gen *g, u32 code)
 static int t1_guard(struct gen *g, unsigned i, u32 r, unsigned n, unsigned low,
 	int *hh, int *pp)
 {
-	int h = cache_find(g, HP_TAG(r)), v, cnt = 0, site = 0;
+	int h = cache_find(g, HP_TAG(r)), v, cnt = 0, site = 0, a;
 	u32 span, ram_pt = (u32)g->env->page_pair - ((u32)g->env->ram >> 12);
 	u8 *sp_jump = NULL;
 	struct slow *sl;
@@ -2465,15 +2674,19 @@ static int t1_guard(struct gen *g, unsigned i, u32 r, unsigned n, unsigned low,
 	sl->t1_span = span;
 	/* KSEG0 RAM here: v + lo in [0x80000000, 0x80200000 - span] exactly
 	   when v + lo < 0x80200001 - span as signed numbers; the scratchpad
-	   and KUSEG RAM in the tail (t0 = v + lo) */
-	emit(g, ADDI(T0, v, t1_lo[i]));
+	   and KUSEG RAM in the tail (t0 = v + lo; v itself is read for lo 0) */
+	a = v;
+	if (t1_lo[i]) {
+		emit(g, ADDI(T0, v, t1_lo[i]));
+		a = T0;
+	} else
+		sl->ar = v;
 	if (!tail_far && span <= 0x400 && spad_hint_at(g, i, t1_lo[i])) {
 		/* The scratchpad expected (KUSEG): hp = psxH + (v + lo) %
 		   0x400 - lo, no page tags; other addresses in the tail */
-		emit(g, SRLI(T1, T0, 10));
-		emit(g, LUI(T2, 0x1f800000 >> 10));
-		slow_branch(g, sl, &site, BNE(T1, T2, 0));
-		emit(g, ANDI(T2, T0, 0x3ff));
+		emit(g, SRLI(T1, a, 10));
+		slow_branch(g, sl, &site, BNE(T1, P1, 0));
+		emit(g, ANDI(T2, a, 0x3ff));
 		li(g, T1, 0x400 - span);
 		slow_branch(g, sl, &site, BLTU(T1, T2, 0));
 		li(g, T1, (u32)g->env->hw - (u32)(s32)t1_lo[i]);
@@ -2487,18 +2700,23 @@ static int t1_guard(struct gen *g, unsigned i, u32 r, unsigned n, unsigned low,
 			emit(g, JAL(X0, 0));
 		}
 	} else {
-		li(g, T1, 0x80200001u - span);
-		slow_branch(g, sl, &site, BGE(T0, T1, 0));
-		li(g, T2, (u32)g->env->ram - 0x80000000u);
-		emit(g, ADD(pool[h], v, T2));
+		if (fits12(1 - (s32)span))
+			emit(g, ADDI(T1, RAM_LIMIT, 1 - (s32)span));
+		else
+			li(g, T1, 0x80200001u - span);
+		slow_branch(g, sl, &site, BGE(a, T1, 0));
+		emit(g, ADD(pool[h], v, RAM_BASE));
 	}
 	sl->cont = g->p;
 	if (t1_st[i]) {
 		/* RAM: lo and hi - 1 fit 12 bits (t1_plan()), so the last
 		   page is the first or the next: one pair tag covers both */
 		li(g, T1, ram_pt);
-		emit(g, ADDI(T0, pool[h], t1_lo[i]));
-		emit(g, SRLI(T0, T0, 12));
+		if (t1_lo[i]) {
+			emit(g, ADDI(T0, pool[h], t1_lo[i]));
+			emit(g, SRLI(T0, T0, 12));
+		} else
+			emit(g, SRLI(T0, pool[h], 12));
 		emit(g, ADD(T0, T0, T1));
 		emit(g, LBU(T0, T0, 0));
 		slow_branch(g, sl, &site, BNE(T0, X0, 0));
@@ -2958,8 +3176,8 @@ static int stall_phase_ok(const struct gen *g)
 	return g->env->stalls && g->bz && busy_live(g) && !g->step && !g->at.bd && !g->build;
 }
 
-/* That check at n instructions pending: a difference of 0 or more stalls
-   through stall_add, as the routine does (0 updates the budget). Busy is
+/* That check at n instructions pending: a difference above 0 stalls
+   through stall_add; at 0 the routine would change nothing. Busy is
    not stored: it is then at most the cycle, as the routine leaves it.
    After a slow path that stored busy (FRAME_BZ), old() runs. Uses
    t0-t2. */
@@ -2974,13 +3192,42 @@ void (*rv32rec_phase_hook)(const void *p, int cmd, int reg);
 static void stall_phase(struct gen *g, unsigned n, unsigned lat,
 	void (*old)(struct gen *g, unsigned n, unsigned lat))
 {
-	u32 ds = (n - g->bz_n) * g->env->step;
-	u8 *slow = NULL, *skip, *done;
+	/* ds = k 2^16 + dl. With x = A mod 2^16 and left = lat - k > 0 (so
+	   ds < 2^23, no wrap): busy - now = left - (x + dl >= 2^16) = (left -
+	   1) + (x < 2^16 - dl), and left when dl = 0. Else the full form. */
+	u32 ds = (n - g->bz_n) * g->env->step, dl = ds & 0xffff;
+	s32 left = (s32)g->bz_lat - (s32)(ds >> 16);
+	/* left <= 0 (with ds < 2^32 - 2^16, no wrap): busy - now <= left,
+	   never a stall; only a slow path's stored busy cycle is checked */
+	int none = left <= 0 && ds < 0xffff0000u;
+	u8 *slow = NULL, *skip = NULL, *done;
 
+	if (none) {
+		/* After a slow path stored the busy cycle, old() still runs: it
+		   stalls never here, but a transfer's check stores busy = now,
+		   which keeps gteBusyCycle as without this case. */
+		if (g->bz_slow) {
+			emit(g, LW(T0, SP, FRAME_BZ));
+			skip = g->p;
+			emit(g, BEQ(T0, X0, 0));
+			old(g, n, lat);
+			patch(skip, g->p);
+		}
+		return;
+	}
 	if (g->bz_slow) {
 		emit(g, LW(T0, SP, FRAME_BZ));
 		slow = g->p;
 		emit(g, BNE(T0, X0, 0));
+	}
+	if (!dl && left > 0) {
+		/* busy - now = left whatever the phase */
+		emit(g, ADDI(T1, X0, left));
+#if defined(RV32REC_TEST) || defined(RV32REC_T1_TEST)
+		if (rv32rec_phase_hook)
+			rv32rec_phase_hook(g->p, old == stall_command, T1);
+#endif
+		goto add;
 	}
 	if (fits12(g->bz_n))
 		emit(g, ADDI(T1, S3, g->bz_n));
@@ -2993,19 +3240,31 @@ static void stall_phase(struct gen *g, unsigned n, unsigned lat,
 	emit(g, LW(T2, S0, OFF(subCycle)));
 	emit(g, ADD(T1, T1, T2));
 	emit(g, ZEXT_H(T1, T1));
-	li(g, T2, ds);
-	emit(g, ADD(T1, T1, T2));
-	emit(g, SRLI(T1, T1, 16));
-	emit(g, ADDI(T2, X0, g->bz_lat));
-	emit(g, SUB(T1, T2, T1));
+	if (left > 0 && left - 1 < 2048) {
+		li(g, T2, 0x10000 - dl);
+		emit(g, SLTU(T1, T1, T2));
+		if (left > 1)
+			emit(g, ADDI(T1, T1, left - 1));
+	} else {
+		li(g, T2, ds);
+		emit(g, ADD(T1, T1, T2));
+		emit(g, SRLI(T1, T1, 16));
+		emit(g, ADDI(T2, X0, g->bz_lat));
+		emit(g, SUB(T1, T2, T1));
+	}
 #if defined(RV32REC_TEST) || defined(RV32REC_T1_TEST)
 	if (rv32rec_phase_hook)
 		rv32rec_phase_hook(g->p, old == stall_command, T1);
 #endif
-	skip = g->p;
-	emit(g, BLT(T1, X0, 0));
+	/* At left > 1 the stall is certain */
+	if (left <= 1) {
+		skip = g->p;
+		emit(g, BGE(X0, T1, 0));
+	}
+add:
 	call_to(g, RV32_CALL_STALL_ADD, g->env->stall_add);
-	patch(skip, g->p);
+	if (skip)
+		patch(skip, g->p);
 	if (!slow)
 		return;
 	done = g->p;
@@ -3072,12 +3331,15 @@ static void emit_cop2_inline(struct gen *g, u32 code, unsigned n, int src)
 			src = A1;
 		}
 		emit(g, SW(src, S0, OFF(CP2C.r[rd])));
-		/* The GTE handlers check matrices and vectors again. */
-		if (rd < 24 && g->env->gte_known) {
-			s32 lo = (s32)(g->env->gte_known << 20) >> 20;
+		/* The GTE routines and handlers check the register's group
+		   again: one store per group until a GTE command, join or
+		   branch */
+		if (rv32rec_gte_group(rd)) {
+			int b = rv32rec_gte_group(rd) >> 8 & 1;
 
-			emit(g, LUI(A0, g->env->gte_known - (u32)lo));
-			emit(g, SW(X0, A0, lo));
+			if (!(g->gte_clr >> b & 1))
+				emit(g, SB(X0, SP, KNOWN_SP + b));
+			g->gte_clr |= 1u << b;
 		}
 		break;
 	}
@@ -3085,13 +3347,13 @@ static void emit_cop2_inline(struct gen *g, u32 code, unsigned n, int src)
 
 /* T1 pointers saved over a call (F2) */
 struct hp_save {
-	unsigned n, frame;
+	unsigned n;
 	u8 k[POOL];
 	s8 tag[POOL];
 };
 
 /* Before a call that clobbers the pool: saves the T1 pointers that later
-   accesses of the plan use (t1_keep_at), 16-byte aligned on the stack */
+   accesses of the plan use (t1_keep_at), in FRAME_HPA */
 static void hp_save(struct gen *g, struct hp_save *s)
 {
 	unsigned i = (g->at.pc - g->bpc) / 4;
@@ -3110,25 +3372,18 @@ static void hp_save(struct gen *g, struct hp_save *s)
 		}
 	}
 	assert(s->n <= HP_MAX);
-	s->frame = (4 * s->n + 15) & ~15u;
-	if (!s->n)
-		return;
-	emit(g, ADDI(SP, SP, -s->frame));
 	for (unsigned j = 0; j < s->n; j++)
-		emit(g, SW(pool[s->k[j]], SP, 4 * j));
+		emit(g, SW(pool[s->k[j]], SP, FRAME_HPA + 4 * j));
 }
 
 /* After the call: the saved pointers are back in their slots */
 static void hp_restore(struct gen *g, const struct hp_save *s)
 {
-	if (!s->n)
-		return;
 	for (unsigned j = 0; j < s->n; j++) {
-		emit(g, LW(pool[s->k[j]], SP, 4 * j));
+		emit(g, LW(pool[s->k[j]], SP, FRAME_HPA + 4 * j));
 		g->cached[s->k[j]] = s->tag[j];
 		g->hp_mask |= 1u << s->k[j];
 	}
-	emit(g, ADDI(SP, SP, s->frame));
 }
 
 /* Emits a transfer or calls its helper with n instructions pending.
@@ -3154,8 +3409,9 @@ static void emit_cop2(struct gen *g, u32 code, unsigned n)
 		struct hp_save hs;
 
 		busy_store(g);
-		emit(g, ADDI(A2, X0, rd));
 		hp_save(g, &hs);
+		call_pre(g, k < 2 ? RV32_CALL_MFC2 : RV32_CALL_MTC2);
+		emit(g, ADDI(C2, X0, rd));
 		call_count(g, k < 2 ? RV32_CALL_MFC2 : RV32_CALL_MTC2, n);
 		call_to(g, k < 2 ? RV32_CALL_MFC2 : RV32_CALL_MTC2, g->env->cop2[k]);
 		hp_restore(g, &hs);
@@ -3227,10 +3483,18 @@ static void emit_gte(struct gen *g, u32 code, unsigned n, u32 h_nf)
 	/* RTPS with sf = 1, lm = 0 */
 	int rtps = !nclip && !h_nf && g->env->rtps && (code & 0x3f) == 0x01
 		&& (code >> 19 & 1) && !(code >> 10 & 1);
+	/* MVMVA but mx = 3 and cv = 2 (gte.c's quirks); also for h_nf: the
+	   routine's FLAG is the exact one */
+	unsigned mx = code >> 17 & 3, mv_v = code >> 15 & 3, cv = code >> 13 & 3;
+	int mvmva = g->env->mvmva[0] && (code & 0x3f) == 0x12 && mx != 3 && cv != 2;
+	/* RTPT with sf = 1 */
+	int rtpt = !nclip && g->env->rtpt[0] && (code & 0x3f) == 0x30 && (code >> 19 & 1);
+	/* DPCS with sf = 1 (one copy, far call) */
+	int dpcs = g->env->dpcs[code >> 10 & 1] && (code & 0x3f) == 0x10 && (code >> 19 & 1);
 	struct hp_save hs;
 
 	cache_begin(g);
-	if (!nclip && !rtps) {
+	if (!nclip && !rtps && !mvmva && !rtpt && !dpcs) {
 		li(g, A1, code);
 		li(g, A3, h_nf ? h_nf : g->env->gte_handler(code));
 	}
@@ -3270,18 +3534,35 @@ static void emit_gte(struct gen *g, u32 code, unsigned n, u32 h_nf)
 			patch(done, g->p);
 		thr_set(g, FRAME_TG, n, lat);
 	}
-	/* The NCLIP routine keeps the pool; the handler clobbers it. */
+	/* The generated GTE routines but RTPT keep the pool. */
 	hs.n = 0;
-	if (!nclip)
+	if (!nclip && !rtps && !mvmva && !dpcs)
 		hp_save(g, &hs);
-	if (nclip)
+	if (dpcs) {
+		li(g, RA, g->env->dpcs[code >> 10 & 1]);
+		emit(g, JALR(RA, RA, 0));
+		call_done(g, RV32_CALL_DPCS);
+	} else if (nclip)
 		call_to(g, RV32_CALL_NCLIP, g->env->nclip);
+	else if (rtpt)
+		call_to(g, RV32_CALL_RTPT, g->env->rtpt[code >> 10 & 1]);
+	else if (mvmva) {
+		/* x28, x29, x10, x14, x11, x15 (rv32rec.h mvmva) */
+		emit(g, ADDI(A2, S0, OFF(CP2C.r[8 * mx])));
+		emit(g, ADDI(A3, S0, mv_v == 3 ? OFF(CP2D.r[9]) : OFF(CP2D.r[2 * mv_v])));
+		if (cv != 3)
+			emit(g, ADDI(A0, S0, OFF(CP2C.r[8 * cv + 5])));
+		emit(g, ADDI(T0, X0, RV32REC_GTE_MATRIX(mx)
+			| (cv == 3 ? 0 : RV32REC_GTE_VECTOR(cv))));
+		call_to(g, RV32_CALL_MVMVA, g->env->mvmva[(code >> 19 & 1) << 3
+				| (code >> 10 & 1) << 2 | (cv == 3) << 1 | (mv_v == 3)]);
+	}
 	else if (rtps)
 		call_to(g, RV32_CALL_RTPS, g->env->rtps);
 	else {
 		flush_main(g);
 		emit(g, ADDI(A0, S0, OFF(CP2)));
-		emit(g, JALR(RA, A3, 0));
+		c_call(g, A3);
 		call_done(g, RV32_CALL_GTE_H);
 	}
 	hp_restore(g, &hs);
@@ -3341,20 +3622,24 @@ static void emit_muldiv(struct gen *g, u32 code, unsigned n)
 		int known = g->md != GS_UNKNOWN;
 
 		if (g->env->stalls && md_may_stall(g)) {
-			/* Stalls when busy - cycle <= 37: t1 = busy - cycle cycles */
+			/* Stalls when 0 < busy - cycle <= 37: t1 = busy - cycle
+			   cycles. At 0, busy is the cycle: no later stall. */
 			skip = thr_skip(g, FRAME_TM, n);
 			sl = slow_add(g, RV32_CALL_STALL_ADD, g->env->stall_add, n);
 			cycle_now(g, n);
 			emit(g, LW(T1, S0, OFF(muldivBusyCycle)));
 			emit(g, SUB(T1, T1, T0));
-			emit(g, ADDI(T2, X0, 38));
+			emit(g, ADDI(T2, T1, -1));
+			emit(g, SLTIU(T2, T2, 37));
 			if (tail_far) {
-				emit(g, BGEU(T1, T2, 8));
+				emit(g, BEQ(T2, X0, 8));
 				sl->site[0] = g->p;
 				emit(g, JAL(X0, 0));
 			} else {
 				sl->site[0] = g->p;
-				emit(g, BLTU(T1, T2, 0));
+				rel.far = 1;
+				emit(g, BNE(T2, X0, 0));
+				rel.far = 0;
 			}
 			site_regs(g, &sl->st);
 			sl->regs = 1;
@@ -3490,7 +3775,7 @@ static void partial_merge(struct gen *g, int swr, int v, int off)
 static void emit_store(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 {
 	int k = store_index(code), size = 1 << k, site = 3, v;
-	u32 ram = (u32)g->env->ram - 0x80000000u, tags = (u32)g->env->page_code;
+	u32 tags = (u32)g->env->page_code;
 	u32 a = 0, phys, host;
 	struct slow *sl;
 	int known = const_addr(g, &a);
@@ -3560,10 +3845,9 @@ static void emit_store(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 		s32 hw_lo = (s32)((u32)g->env->hw << 20) >> 20;
 
 		emit(g, SRLI(T0, A1, 10));
-		emit(g, LUI(T1, 0x1f800000 >> 10));
 		sl->lut = g->p;
 		sl->lut_k = k;
-		emit(g, BNE(T0, T1, 0));
+		emit(g, BNE(T0, P1, 0));
 #ifdef RV32REC_T1_TEST
 		rv32rec_spad_first++;
 #endif
@@ -3577,13 +3861,12 @@ static void emit_store(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 		return;
 	}
 	/* The first 2 MiB of KSEG0 */
-	emit_win(g);
 	if (tail_far)
-		slow_branch(g, sl, &site, BGE(A1, T1, 0));
+		slow_branch(g, sl, &site, BGE(A1, RAM_LIMIT, 0));
 	else {
 		sl->lut = g->p;
 		sl->lut_k = k;
-		emit(g, BGE(A1, T1, 0));
+		emit(g, BGE(A1, RAM_LIMIT, 0));
 	}
 	if (k && addr_low(g, code) < (unsigned)k) {
 		emit(g, ANDI(T1, A1, size - 1));
@@ -3596,10 +3879,8 @@ static void emit_store(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 	emit(g, ADD(T0, T0, T1));
 	emit(g, LBU(T0, T0, lo));
 	slow_branch(g, sl, &site, BNE(T0, X0, 0));
-	lo = (s32)(ram << 20) >> 20;
-	emit(g, LUI(T0, ram - (u32)lo));
-	emit(g, ADD(T0, T0, A1));
-	store_at(g, k, v, T0, lo);
+	emit(g, ADD(T0, RAM_BASE, A1));
+	store_at(g, k, v, T0, 0);
 	if (slot)
 		emit(g, ADDI(A0, X0, 0));
 	sl->cont = g->p;
@@ -3614,7 +3895,7 @@ static void emit_store(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 static void emit_store_partial(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 {
 	int swr = store_partial_index(code), site = 3, v;
-	u32 ram = (u32)g->env->ram - 0x80000000u, tags = (u32)g->env->page_code - 0x80000;
+	u32 tags = (u32)g->env->page_code - 0x80000;
 	struct slow *sl = slow_add(g, RV32_CALL_PARTIAL, g->env->store_partial[swr], n);
 	s32 lo;
 
@@ -3628,13 +3909,12 @@ static void emit_store_partial(struct gen *g, u32 code, unsigned n, int slot, u3
 	site_regs(g, &sl->st);
 	sl->regs = 1;
 	sl->value = v;
-	emit_win(g);
 	if (tail_far)
-		slow_branch(g, sl, &site, BGE(A1, T1, 0));
+		slow_branch(g, sl, &site, BGE(A1, RAM_LIMIT, 0));
 	else {
 		sl->lut = g->p;
 		sl->lut_k = swr;
-		emit(g, BGE(A1, T1, 0));
+		emit(g, BGE(A1, RAM_LIMIT, 0));
 	}
 	lo = (s32)(tags << 20) >> 20;
 	emit(g, SRLI(T0, A1, 12));
@@ -3642,11 +3922,9 @@ static void emit_store_partial(struct gen *g, u32 code, unsigned n, int slot, u3
 	emit(g, ADD(T0, T0, T1));
 	emit(g, LBU(T0, T0, lo));
 	slow_branch(g, sl, &site, BNE(T0, X0, 0));
-	lo = (s32)(ram << 20) >> 20;
-	emit(g, LUI(T0, ram - (u32)lo));
-	emit(g, ADD(T0, T0, A1));
+	emit(g, ADD(T0, RAM_BASE, A1));
 	emit(g, ANDI(T0, T0, -4));
-	partial_merge(g, swr, v, lo);
+	partial_merge(g, swr, v, 0);
 	if (slot)
 		emit(g, ADDI(A0, X0, 0));
 	sl->cont = g->p;
@@ -3662,9 +3940,8 @@ static void emit_store_partial(struct gen *g, u32 code, unsigned n, int slot, u3
 static void emit_cop2_mem(struct gen *g, u32 code, unsigned n, int slot, u32 next)
 {
 	int k = cop2_mem_index(code), call = k ? RV32_CALL_SWC2 : RV32_CALL_LWC2;
-	int rt = code >> 16 & 31, site = 0, aligned = addr_low(g, code) == 2;
+	int rt = code >> 16 & 31, site = 0, aligned = addr_low(g, code) == 2, ar;
 	struct slow *sl;
-	s32 ram_lo = (s32)((g->env->ram - 0x80000000u) << 20) >> 20;
 	s32 hw_lo = (s32)((u32)g->env->hw << 20) >> 20;
 	u32 tags = (u32)g->env->page_code - 0x80000;
 	s32 tags_lo = (s32)(tags << 20) >> 20;
@@ -3674,8 +3951,8 @@ static void emit_cop2_mem(struct gen *g, u32 code, unsigned n, int slot, u32 nex
 		return;
 	sl = slow_add(g, call, g->env->cop2_mem[k], n);
 	cache_begin(g);
-	mem_addr(g, code);
-	emit(g, ADDI(A2, X0, rt));
+	ar = mem_base(g, sl, code);
+	sl->value = rt;
 	site_regs(g, &sl->st);
 	sl->regs = 1;
 	if (!cop2_inline(k ? 0 : 2, rt)) {
@@ -3684,38 +3961,32 @@ static void emit_cop2_mem(struct gen *g, u32 code, unsigned n, int slot, u32 nex
 		goto out;
 	}
 	/* The scratchpad through KUSEG: 1f800000-1f8003ff */
-	emit(g, SRLI(T0, A1, 10));
-	emit(g, LUI(T1, 0x1f800000 >> 10));
+	emit(g, SRLI(T0, ar, 10));
 	spad = g->p;
-	emit(g, BEQ(T0, T1, 0));
+	emit(g, BEQ(T0, P1, 0));
 	/* RAM, KSEG0 first 2 MiB, word aligned */
-	emit_win(g);
-	slow_branch(g, sl, &site, BGE(A1, T1, 0));
+	slow_branch(g, sl, &site, BGE(ar, RAM_LIMIT, 0));
 	if (!aligned) {
-		emit(g, ANDI(T1, A1, 3));
+		emit(g, ANDI(T1, ar, 3));
 		slow_branch(g, sl, &site, BNE(T1, X0, 0));
 	}
 	if (k) {
-		emit(g, SRLI(T0, A1, 12));
+		emit(g, SRLI(T0, ar, 12));
 		emit(g, LUI(T1, tags - (u32)tags_lo));
 		emit(g, ADD(T0, T0, T1));
 		emit(g, LBU(T0, T0, tags_lo));
 		slow_branch(g, sl, &site, BNE(T0, X0, 0));
 	}
-	/* Both paths end at one access with offset 0; a low part of 0
-	   (64 KiB maps on the board) needs no ADDI. */
-	emit(g, LUI(T0, g->env->ram - 0x80000000u - (u32)ram_lo));
-	if (ram_lo)
-		emit(g, ADDI(T0, T0, ram_lo));
-	emit(g, ADD(A0, T0, A1));
+	/* Both paths end at one access with offset 0. */
+	emit(g, ADD(A0, RAM_BASE, ar));
 	done = g->p;
 	emit(g, JAL(X0, 0));
 	patch(spad, g->p);
 	if (!aligned) {
-		emit(g, ANDI(T1, A1, 3));
+		emit(g, ANDI(T1, ar, 3));
 		slow_branch(g, sl, &site, BNE(T1, X0, 0));
 	}
-	emit(g, ANDI(T0, A1, 0x3ff));
+	emit(g, ANDI(T0, ar, 0x3ff));
 	emit(g, LUI(T1, (u32)g->env->hw - (u32)hw_lo));
 	if (hw_lo)
 		emit(g, ADDI(T1, T1, hw_lo));
@@ -4131,6 +4402,8 @@ static void see(struct gen *g, unsigned words)
 }
 
 static const struct rv32_op *plan_op_at(const u32 *src, unsigned i);
+static const struct rv32_op *slot_op(const struct gen *g, const struct block *b,
+	unsigned i, u32 slot, struct rv32_op *op);
 
 /* Returns nonzero when the instruction at index i, as translated here,
    lets a load before it that it does not read be applied before anything
@@ -4139,12 +4412,12 @@ static const struct rv32_op *plan_op_at(const u32 *src, unsigned i);
    loads do not stop the frame or run other guest code. The callers
    cover word i; the delay slot read here is covered either way. Raises
    *seen to the words read. With planned set, uses the decoded plan words. */
-static int early_ok(const struct rv32rec_env *env, const struct block *b,
-	unsigned i, unsigned *seen, int planned)
+static int early_ok(const struct rv32rec_env *env, const u32 *src,
+	u32 pc, unsigned count, unsigned i, unsigned *seen, int planned)
 {
-	u32 code = b->src[i], target;
+	u32 code = src[i], target;
 
-	if ((planned ? plan_op_at(b->src, i)->kind : classify(code)) == K_NATIVE
+	if ((planned ? plan_op_at(src, i)->kind : classify(code)) == K_NATIVE
 	    || is_mthilo(code) || muldiv_index(code) >= 0)
 		return 1;
 	if (env->precise)
@@ -4153,32 +4426,52 @@ static int early_ok(const struct rv32rec_env *env, const struct block *b,
 		return 1;
 	if (env->cu2 && (cop2_index(code) >= 0 || is_gte(code)))
 		return 1;
-	if (i + 1 < b->count && (branch_target(code, b->pc + 4 * i, &target)
+	if (i + 1 < count && (branch_target(code, pc + 4 * i, &target)
 	    || (code >> 26 == 0 && (code & 0x3e) == 0x08))) {
 		if (*seen < i + 2)
 			*seen = i + 2;
-		return (planned ? slot_kind_op(env, b->src[i + 1], plan_op_at(b->src, i + 1))
-			: slot_kind(env, b->src[i + 1])) != SLOT_NONE;
+		return (planned ? slot_kind_op(env, src[i + 1], plan_op_at(src, i + 1))
+			: slot_kind(env, src[i + 1])) != SLOT_NONE;
 	}
 	return 0;
 }
 
+const uint32_t *rv32rec_ff_page;
+uint32_t rv32rec_ff_page_pc, rv32rec_ff_lo, rv32rec_ff_hi;
+
 /* Continues at pc after a delay slot load in a0 to a nonzero register.
-   The value is written at once if the instruction at pc is in the block,
-   does not read it and allows it (early_ok()), and no event is due.
+   The value is written at once if the covered instruction at pc does
+   not use it, allows it (early_ok()), and no event is due.
    Otherwise the load stays pending and the block exits. Returns the jump
    to pc for patching, or NULL. */
 static u8 *slot_load_next(struct gen *g, const struct block *b, u32 slot,
 	u32 pc)
 {
 	u32 rt = slot >> 16 & 31;
+	const u32 *src = b->src;
+	u32 base = b->pc;
+	unsigned count = b->count;
 	int i = block_index(b, pc);
 	u8 *ok, *j;
+	unsigned seen = 0;
+	int external = i < 0;
+	int store;
 
 	if (i >= 0)
 		see(g, i + 1);
-	if (i < 0 || pc == g->env->bios_check || uses_reg(b->src[i], rt)
-	    || !early_ok(g->env, b, i, &g->seen, 0)) {
+	else if (rv32rec_ff_page && !(pc & 3)
+	    && (pc & ~0xfffu) == rv32rec_ff_page_pc
+	    && (pc & 0x1fffff) >= 0x100 && !stop_pc(g->env, pc)) {
+		src = rv32rec_ff_page + (pc & 0xfff) / 4;
+		base = pc;
+		count = (0x1000 - (pc & 0xfff)) / 4;
+		i = 0;
+	}
+	store = !external && i >= 0 && !g->env->precise && (store_index(src[i]) >= 0
+		|| store_partial_index(src[i]) >= 0 || cop2_mem_index(src[i]) == 1);
+	if (i < 0 || pc == g->env->bios_check || uses_reg(src[i], rt)
+	    || (!store && !early_ok(g->env, src, base, count, i,
+		external ? &seen : &g->seen, 0))) {
 		slot_load_pending(g, rt);
 		exit_pc(g, pc, RET(BRANCH, 1), rt);
 		return NULL;
@@ -4188,7 +4481,69 @@ static u8 *slot_load_next(struct gen *g, const struct block *b, u32 slot,
 	slot_load_pending(g, rt);
 	exit_pc(g, pc, RET(DUE, 1), rt);
 	patch(ok, g->p);
+	if (store) {
+		u8 *bad[5], *good, *spad, *in[2], *spad_good;
+		unsigned nbad = 0;
+		int k = store_index(src[i]);
+		u32 tags = (u32)g->env->page_code - 0x80000;
+
+		/* A helper may stop before the next load step. Keep it pending
+		   unless the store completes directly in uncoded RAM or in the
+		   scratchpad (the shared routine, without an exit). */
+		cache_begin(g);
+		mem_addr(g, src[i]);
+		spad = g->p;
+		emit(g, BGE(A1, RAM_LIMIT, 0));
+		if (k > 0 || cop2_mem_index(src[i]) == 1) {
+			emit(g, ANDI(T0, A1, k > 0 ? (1 << k) - 1 : 3));
+			bad[nbad++] = g->p;
+			emit(g, BNE(T0, X0, 0));
+		}
+		emit(g, SRLI(T0, A1, 12));
+		li(g, T1, tags);
+		emit(g, ADD(T0, T0, T1));
+		emit(g, LBU(T0, T0, 0));
+		good = g->p;
+		emit(g, BEQ(T0, X0, 0));
+		bad[nbad++] = g->p;
+		emit(g, JAL(X0, 0));
+		/* The scratchpad pages, as the shared routine tests them */
+		patch(spad, g->p);
+		emit(g, SRLI(T0, A1, 10));
+		in[0] = g->p;
+		emit(g, BEQ(T0, P1, 0));
+		emit(g, LUI(T1, 0x9f800000u >> 10));
+		in[1] = g->p;
+		emit(g, BEQ(T0, T1, 0));
+		emit(g, LUI(T1, 0xbf800000u >> 10));
+		bad[nbad++] = g->p;
+		emit(g, BNE(T0, T1, 0));
+		for (unsigned m = 0; m < 2; m++)
+			patch(in[m], g->p);
+		if (k > 0 || cop2_mem_index(src[i]) == 1) {
+			emit(g, ANDI(T0, A1, k > 0 ? (1 << k) - 1 : 3));
+			bad[nbad++] = g->p;
+			emit(g, BNE(T0, X0, 0));
+		}
+		spad_good = g->p;
+		emit(g, JAL(X0, 0));
+		while (nbad)
+			patch(bad[--nbad], g->p);
+		slot_load_pending(g, rt);
+		exit_pc(g, pc, RET(BRANCH, 1), rt);
+		patch(good, g->p);
+		patch(spad_good, g->p);
+	}
 	put(g, rt, A0);
+	if (external) {
+		/* The admission read participates in the page's invalidation. */
+		if (!rv32rec_ff_hi || pc < rv32rec_ff_lo)
+			rv32rec_ff_lo = pc;
+		if (pc + 4 * (seen ? seen : 1) > rv32rec_ff_hi)
+			rv32rec_ff_hi = pc + 4 * (seen ? seen : 1);
+		exit_slot(g, pc, 1);
+		return NULL;
+	}
 	j = g->p;
 	emit(g, JAL(X0, 0));
 	return j;
@@ -4197,9 +4552,6 @@ static u8 *slot_load_next(struct gen *g, const struct block *b, u32 slot,
 /* Loop fast-forward: a back edge whose loop pass qualifies calls env->ff,
    which may skip whole passes up to the next event; see struct
    rv32rec_ff. */
-
-const uint32_t *rv32rec_ff_page;
-uint32_t rv32rec_ff_page_pc, rv32rec_ff_lo, rv32rec_ff_hi;
 
 enum { FF_BAD, FF_ALU, FF_LOAD, FF_STORE, FF_BRANCH, FF_J };
 
@@ -4301,61 +4653,101 @@ static int ff_special(const struct ff_ctx *c, u32 pc)
 	return (pc & 0x1fffff) < 0x100 || !((pc ^ c->bios) & 0x1fffff);
 }
 
+/* Copies the n words of s and its taken mask */
+static void ff_copy(struct ff_path *d, const struct ff_path *s)
+{
+	d->n = s->n;
+	d->taken = s->taken;
+	memcpy(d->pc, s->pc, 4 * s->n);
+	memcpy(d->code, s->code, 4 * s->n);
+}
+
+/* How often each word of the back edge's page (ff_read() reads no word
+   outside it) is on the path being walked: ff_walk() counts the words it
+   appends and takes them off before it returns. */
+static u8 ff_seen[1024];
+
+static noinline void ff_unmark(const struct ff_path *p, unsigned from, unsigned to)
+{
+	for (unsigned i = from; i < to; i++)
+		ff_seen[(p->pc[i] & 0xfff) / 4]--;
+}
+
+static noinline void ff_add(struct ff_path *p, u32 pc, u32 code)
+{
+	ff_seen[(pc & 0xfff) / 4]++;
+	p->pc[p->n] = pc;
+	p->code[p->n++] = code;
+}
+
 /* Follows one pass to the back edge. Rejects special pcs except in ALU
    delay slots; each other branch has one returning path. */
 static int ff_walk(const struct ff_ctx *c, struct ff_path *p, u32 pc)
 {
+	unsigned n0 = p->n, own;
+	int r;
+
 	for (;;) {
 		u32 code, slot, target = 0;
 		unsigned at;
 		int k;
 
-		for (unsigned i = 0; i < p->n; i++)
-			if (p->pc[i] == pc)
-				return 0;
-		if (p->n + 2 > RV32REC_FF_MAX || ff_special(c, pc) || !ff_read(c, pc, &code))
-			return 0;
+		if (p->n + 2 > RV32REC_FF_MAX || ff_special(c, pc) || !ff_read(c, pc, &code)
+		    || ff_seen[(pc & 0xfff) / 4]) {
+			r = 0;
+			break;
+		}
 		k = ff_kind(code);
-		if (k == FF_BAD)
-			return 0;
+		if (k == FF_BAD) {
+			r = 0;
+			break;
+		}
 		if (k != FF_BRANCH && k != FF_J) {
-			p->pc[p->n] = pc;
-			p->code[p->n++] = code;
+			ff_add(p, pc, code);
 			pc += 4;
 			continue;
 		}
 		/* Delay slots: plain ALU instructions */
-		if (!ff_read(c, pc + 4, &slot) || ff_kind(slot) != FF_ALU)
-			return 0;
+		if (!ff_read(c, pc + 4, &slot) || ff_kind(slot) != FF_ALU) {
+			r = 0;
+			break;
+		}
 		branch_target(code, pc, &target);
-		if (ff_special(c, target) || (k != FF_J && ff_special(c, pc + 8)))
-			return 0;
+		if (ff_special(c, target) || (k != FF_J && ff_special(c, pc + 8))) {
+			r = 0;
+			break;
+		}
 		at = p->n;
-		p->pc[p->n] = pc;
-		p->code[p->n++] = code;
-		p->pc[p->n] = pc + 4;
-		p->code[p->n++] = slot;
+		ff_add(p, pc, code);
+		ff_add(p, pc + 4, slot);
 		if (pc == c->back) {
 			p->taken |= 1u << at;
-			return target == c->head;
+			r = target == c->head;
+			break;
 		}
 		if (k == FF_J) {
 			pc = target;
 			continue;
 		}
 		{
-			struct ff_path t = *p, nt = *p;
+			/* The taken way on a copy of the words so far, the
+			   other one on p */
+			struct ff_path t;
 			int a, b;
 
+			own = p->n;
+			ff_copy(&t, p);
 			t.taken |= 1u << at;
 			a = ff_walk(c, &t, target);
-			b = ff_walk(c, &nt, pc + 8);
-			if (a == b)
-				return 0;
-			*p = a ? t : nt;
-			return 1;
+			b = ff_walk(c, p, pc + 8);
+			if (a != b && a)
+				ff_copy(p, &t);
+			ff_unmark(p, n0, own);
+			return a != b;
 		}
 	}
+	ff_unmark(p, n0, p->n);
+	return r;
 }
 
 /* Values: invariant (registers the pass does not write, constants, and
@@ -4368,7 +4760,7 @@ enum { V_INV, V_LOAD, V_AFF };
    values recomputed before use; load and store addresses invariant; the
    counter only moved by constants, stored, or compared for equality with
    a register the pass does not write, the pass leaving when equal. */
-static int ff_flow(const struct ff_path *p, struct rv32rec_ff *d)
+static noinline int ff_flow(const struct ff_path *p, struct rv32rec_ff *d)
 {
 	u32 written = 0, seen = 0, carried = 0;
 	u8 kind[32] = {0};
@@ -4502,52 +4894,68 @@ static int ff_flow(const struct ff_path *p, struct rv32rec_ff *d)
 /* The call sequence around the pass, without it */
 #define FF_CODE_BYTES (4 * (8 + 2 * FIXED + 8) + 4)
 
-/* At the taken side of the back edge at pc to target: when the pass
-   qualifies and two passes fit the budget, calls env->ff and sets s3 to
-   what it returns. Uses only fixed registers afterwards; the pool is
-   clobbered on this path only. */
-static void emit_ff(struct gen *g, const struct block *b, u32 pc, u32 target)
+union ff_desc {
+	struct rv32rec_ff d;
+	u8 bytes[FF_DESC_MAX];
+};
+
+/* The pass and descriptor of the last ff_plan() */
+static struct ff_path ff_p;
+static union ff_desc ff_u;
+
+/* Whether emit_ff() may call env->ff at the back edge at pc to target;
+   fills ff_p and ff_u */
+static int ff_plan(const struct gen *g, const struct block *b, u32 pc,
+	u32 target)
 {
 	struct ff_ctx c = { b, target, pc, g->env->bios_check };
-	struct ff_path p = { 0 };
-	union {
-		struct rv32rec_ff d;
-		u8 bytes[FF_DESC_MAX];
-	} u;
+
+	ff_p.n = 0;
+	ff_p.taken = 0;
+	return g->env->ff && !g->step && target <= pc && g->end
+		&& ff_walk(&c, &ff_p, target) && ff_flow(&ff_p, &ff_u.d);
+}
+
+/* At the taken side of a back edge, with the pass of ff_plan(): when two
+   passes fit the budget, calls env->ff and sets s3 to what it returns.
+   Uses only fixed registers afterwards; the pool is clobbered on this
+   path only. */
+static void emit_ff(struct gen *g)
+{
+	const struct ff_path *p = &ff_p;
+	union ff_desc *u = &ff_u;
 	u8 *check, *skip, *ai, *j, *data;
 	s8 cached[POOL];
 	unsigned pinned;
 	u8 hp_mask;
 	size_t size;
 
-	if (!g->env->ff || g->step || target > pc || !g->end
-	    || !ff_walk(&c, &p, target) || !ff_flow(&p, &u.d))
-		return;
-	size = sizeof(u.d) + 4 * p.n;
+	size = sizeof(u->d) + 4 * p->n;
 	if (g->end - g->p < (ptrdiff_t)(FF_CODE_BYTES + size + 2 * RV32REC_INSN_ROOM)) {
 		br_choice = br_choice * 33 + 3;
+		rv32rec_room_short = 1;
 		return;
 	}
 	br_choice = br_choice * 33 + 4;
-	for (unsigned i = 0; i < p.n; i++) {
-		if (!rv32rec_ff_hi || p.pc[i] < rv32rec_ff_lo)
-			rv32rec_ff_lo = p.pc[i];
-		if (p.pc[i] + 4 > rv32rec_ff_hi)
-			rv32rec_ff_hi = p.pc[i] + 4;
+	for (unsigned i = 0; i < p->n; i++) {
+		if (!rv32rec_ff_hi || p->pc[i] < rv32rec_ff_lo)
+			rv32rec_ff_lo = p->pc[i];
+		if (p->pc[i] + 4 > rv32rec_ff_hi)
+			rv32rec_ff_hi = p->pc[i] + 4;
 	}
 	/* Worth a call when RV32REC_FF_MIN passes fit before the event. */
 	check = g->p;
 	/* rv32rec_ff_off() writes a jump here. */
 	emit32(g, SUB(T0, S4, S3));
-	li(g, T1, RV32REC_FF_MIN * p.n + 1);
+	li(g, T1, RV32REC_FF_MIN * p->n + 1);
 	skip = g->p;
 	emit(g, BLT(T0, T1, 0));
 	call_pre(g, RV32_CALL_FF);
 	ai = g->p;
 	emit(g, AUIPC(A1, 0));
 	emit32(g, ADDI(A1, A1, 0));
-	emit(g, ADDI(A2, S3, 0));
-	emit(g, ADDI(A3, S4, 0));
+	emit(g, ADDI(C2, S3, 0));
+	emit(g, ADDI(C3, S4, 0));
 	/* The call is on the taken path only; the cache stays for the
 	   other one. */
 	memcpy(cached, g->cached, sizeof(cached));
@@ -4562,29 +4970,14 @@ static void emit_ff(struct gen *g, const struct block *b, u32 pc, u32 target)
 	if ((uintptr_t)g->p & 2)
 		emit16(g, C_NOP);
 	data = g->p;
-	u.d.site = data - check;
+	u->d.site = data - check;
 	if (emit_room(g, size))
-		memcpy(g->p, u.bytes, size);
+		memcpy(g->p, u->bytes, size);
 	g->p += size;
 	if (!emit_over)
 		write32(ai + 4, ADDI(A1, A1, data - ai));
 	patch(skip, g->p);
 	patch(j, g->p);
-}
-
-/* Whether emit_ff() may call env->ff at the back edge at pc to target */
-static int ff_wants(const struct gen *g, const struct block *b, u32 pc,
-	u32 target)
-{
-	struct ff_ctx c = { b, target, pc, g->env->bios_check };
-	struct ff_path p = { 0 };
-	union {
-		struct rv32rec_ff d;
-		u8 bytes[FF_DESC_MAX];
-	} u;
-
-	return g->env->ff && !g->step && target <= pc && g->end
-		&& ff_walk(&c, &p, target) && ff_flow(&p, &u.d);
 }
 
 void *rv32rec_ff_off(struct rv32rec_ff *d)
@@ -4611,6 +5004,55 @@ static void jk_arrive(const struct gen *g, int to)
 			jk_tag[to][k] = jk_n[to] ? -1 : tag;
 	}
 	jk_n[to]++;
+}
+
+/* 4b-join: per word, the guest registers each pool slot holds on all forward
+   branch arrivals seen (-1 none), their count and the count expected; a
+   backward branch to the word keeps nothing */
+static s8 pj_tag[RV32REC_BLOCK_INSNS][RV32REC_POOL];
+static u8 pj_n[RV32REC_BLOCK_INSNS], pj_need[RV32REC_BLOCK_INSNS], pj_back[RV32REC_BLOCK_INSNS];
+
+/* 4b-join: words i on, up to the next branch, jump or label, have no
+   slow path: ALU, shifts, LUI, MULT/DIV and HI/LO moves only */
+static int pj_plain(const struct block *b, unsigned i)
+{
+	for (unsigned k = i; k < b->count; k++) {
+		u32 c = b->src[k], op = c >> 26, fn = c & 63;
+
+		if (k > i && b->is_target[k])
+			return 1;
+		if ((op >= 0x01 && op <= 0x07) || (op == 0 && (fn == 0x08 || fn == 0x09))) {
+			/* The branch or jump flushes; its slot must be plain too */
+			u32 d = k + 1 < b->count ? b->src[k + 1] : 0xffffffff;
+
+			return (d >> 26 == 0 && (d & 63) != 0x08 && (d & 63) != 0x09
+				&& (d & 63) != 0x0c && (d & 63) != 0x0d)
+				|| (d >> 26 >= 0x08 && d >> 26 <= 0x0f);
+		}
+		if (op == 0) {
+			if (fn == 0x0c || fn == 0x0d)
+				return 0;
+			continue;
+		}
+		if (op >= 0x08 && op <= 0x0f)
+			continue;
+		return 0;
+	}
+	return 0;
+}
+
+/* A forward branch to in-block word to jumps there with the pool as now
+   (clean) */
+static void pj_arrive(const struct gen *g, int to)
+{
+	assert(!g->dirty);
+	for (unsigned k = 0; k < POOL; k++) {
+		s8 r = g->cached[k] > 0 && g->cached[k] < 32 ? g->cached[k] : -1;
+
+		if (!pj_n[to] || pj_tag[to][k] != r)
+			pj_tag[to][k] = pj_n[to] ? -1 : r;
+	}
+	pj_n[to]++;
 }
 
 /* Notes the timing state the edge from the branch at index i (after its
@@ -4642,29 +5084,31 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 {
 	u32 op = code >> 26, rs = code >> 21 & 31, rt = code >> 16 & 31;
 	u32 pc = b->pc + 4 * i, target = 0, next = pc + 8;
-	int always = branch_always(code), kind = slot_kind(g->env, slot);
+	struct rv32_op sbuf;
+	const struct rv32_op *so = slot_op(g, b, i, slot, &sbuf);
+	int always = branch_always(code), kind = slot_kind_op(g->env, slot, so);
 	int to, load, x = X0, y = X0, direct = 0, fused, late = 0;
 	struct slot_branch br;
 	struct pool_state ps;
 	u8 *nt = NULL, *j;
+	int ff;
 
 	branch_target(code, pc, &target);
 	to = block_index(b, target);
 	load = slot_load_reg(kind, slot) != 0;
+	/* One walk for the branch form and the ff call */
+	ff = !load && ff_plan(g, b, pc, target);
 	/* Direct: the condition is one RV32 branch after the slot. Not with
 	   a slot load, a slot that writes rs or rt (other than native, which
 	   uses copies unless late) or an ff call. Fused, for a target in the
 	   block: the branch is behind one due check. */
 	if (!always && !load && !tail_far && !g->step
 	    && target != g->env->bios_check && next != g->env->bios_check
-	    && !ff_wants(g, b, pc, target)) {
-		struct rv32_op so;
-
-		rv32rec_decode(slot, &so);
+	    && !ff) {
 		/* The values before the slot: no load lands in rs or rt and
 		   no link writes rs before the test. */
 		direct = kind == SLOT_NATIVE
-			|| (!((so.writes >> rs | so.writes >> rt) & 1)
+			|| (!((so->writes >> rs | so->writes >> rt) & 1)
 			    && !g->dyn && (!g->cur.reg || (g->cur.reg != rs
 				&& (g->cur.reg != rt || (op != 0x04 && op != 0x05))))
 			    && !(op == 0x01 && (rt & 0x1e) == 0x10 && rs == 31));
@@ -4673,7 +5117,7 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 		   it. */
 		late = kind == SLOT_NATIVE && slot >> 26 != 0x08
 			&& !(slot >> 26 == 0 && (slot & 0x3d) == 0x20)
-			&& !((so.writes >> rs | so.writes >> rt) & 1) && !g->dyn
+			&& !((so->writes >> rs | so->writes >> rt) & 1) && !g->dyn
 			&& (!g->cur.reg || (g->cur.reg != rs && g->cur.reg != rt))
 			&& !(op == 0x01 && (rt & 0x1e) == 0x10 && rs == 31);
 	}
@@ -4698,8 +5142,7 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 		g->dyn = rv32rec_dyn = 0;
 	}
 	if (op == 0x03 || (op == 0x01 && (rt & 0x1e) == 0x10)) {
-		li(g, T0, next);
-		put(g, 31, T0);
+		put_const(g, 31, next);
 	}
 	br.code = always ? 0x10000000 : code;	/* BEQ zero, zero when always */
 	br.pc = pc;
@@ -4748,6 +5191,8 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 			: to - (int)i > FUSED_NEAR_WORDS;
 		if (RV32REC_F3 && to > (int)i + 1)
 			jk_arrive(g, to);
+		if (to > (int)i + 1)
+			pj_arrive(g, to);
 		d->back = cond_branch(g, code, x, y, 1);
 		rel.far = 0;
 		d->nt = g->p;
@@ -4768,8 +5213,8 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 		else
 			cond_branch(g, code, x, y, 0);
 	}
-	if (!load)
-		emit_ff(g, b, pc, target);
+	if (ff)
+		emit_ff(g);
 	if (to >= 0 || load) {
 		if (RV32REC_F3 && !load && to > (int)i + 1)
 			jk_arrive(g, to);
@@ -4778,6 +5223,8 @@ static void emit_branch(struct gen *g, struct block *b, unsigned i,
 			b->fix[b->nfix].site = j;
 			b->fix[b->nfix++].to = to;
 			edge_note(g, b, i, to);
+			if (!load && to > (int)i + 1)
+				pj_arrive(g, to);
 		}
 		plan_note_t(i, !load ? PN_NONE : j ? PN_EARLY : PN_EXIT);
 	} else
@@ -4808,9 +5255,7 @@ static void emit_jump_reg(struct gen *g, struct block *b, unsigned i,
 
 	ret = (code & 0x3f) == 0x08 ? RET(JUMP, 1) : RET(JUMPL, 1);
 	cache_begin(g);
-	if (get_copy(g, code >> 21 & 31, S2) == X0)
-		emit(g, ADDI(S2, X0, 0));
-	emit(g, ANDI(S2, S2, -4));
+	emit(g, ANDI(S2, get(g, code >> 21 & 31, S2), -4));
 	pend_commit(g, &g->cur);
 	g->cur.reg = 0;
 	if (g->dyn) {
@@ -4818,8 +5263,7 @@ static void emit_jump_reg(struct gen *g, struct block *b, unsigned i,
 		g->dyn = rv32rec_dyn = 0;
 	}
 	if ((code & 0x3f) == 0x09 && rd) {
-		li(g, T0, pc + 8);
-		put(g, rd, T0);
+		put_const(g, rd, pc + 8);
 	}
 	br.code = code;
 	br.pc = pc;
@@ -4856,13 +5300,13 @@ static void emit_jump_reg(struct gen *g, struct block *b, unsigned i,
 	   exit and its descriptor, with the block's tails still to come */
 	if (ways && (!g->end || g->end - g->p < RV32REC_INSN_ROOM + JRC_BYTES(ways)
 	    + EXIT_BYTES * b->nfix + TRAP_BYTES * g->ntrap + SLOW_BYTES * g->nslow
-	    + DUE_BYTES * g->ndue + SEL_BYTES * g->nsel))
+	    + DUE_BYTES * g->ndue + SEL_BYTES * g->nsel)) {
+		rv32rec_room_short |= ways && g->end;
 		ways = 0;
+	}
 	for (unsigned k = 0; k < ways; k++) {
 		u8 *br;
 
-		if ((uintptr_t)g->p & 2)
-			emit16(g, C_NOP);
 		way[k] = g->p;
 		emit32(g, LUI(T0, 0));
 		emit32(g, ADDI(T0, T0, 1));
@@ -4916,8 +5360,6 @@ static void emit_jump_reg(struct gen *g, struct block *b, unsigned i,
 	emit(g, ADDI(T1, T1, RV32REC_CHECK - RV32REC_BODY));
 	leave_note(RV32_PC_SET, 0, 0, RV32_FX_HOST, 0, ret, 1);
 	if (ways) {
-		if ((uintptr_t)g->p & 2)
-			emit16(g, C_NOP);
 		gate = g->p;
 		emit32(g, JAL(X0, 0));
 	}
@@ -4938,8 +5380,6 @@ static void emit_jump_reg(struct gen *g, struct block *b, unsigned i,
 		if (!emit_over)
 			write32(gate, JAL(X0, g->p - gate));
 		li(g, T0, e->jrc_site);
-		if ((uintptr_t)g->p & 2)
-			emit16(g, C_NOP);
 		at = g->p;
 		emit32(g, LUI(T1, 0));
 		emit32(g, ADDI(T1, T1, 0));
@@ -5009,7 +5449,7 @@ static int step_insn(struct gen *g, struct block *b, u32 pc, const u32 *src,
 	const struct rv32rec_env *env = g->env;
 	u32 code = src[0], rt = code >> 16 & 31, target;
 	struct rv32_site st;
-	int n;
+	int n, load = 0;
 
 	g->at.pc = pc;
 	g->at.bd = 0;
@@ -5021,13 +5461,17 @@ static int step_insn(struct gen *g, struct block *b, u32 pc, const u32 *src,
 	} else if (!env->precise && load_index(code) >= 0) {
 		emit_load(g, code, 1);
 		dyn_load(g, rt);
+		load = rt != 0;
 	} else if (!env->precise && is_partial(code)) {
 		emit_partial(g, code, 1);
 		dyn_load(g, rt);
+		load = rt != 0;
 	} else if (!env->precise && env->cu2 && (n = cop2_index(code) + 1)) {
 		emit_cop2(g, code, 1);
-		if (n <= 2)
+		if (n <= 2) {
 			dyn_load(g, rt);
+			load = rt != 0;
+		}
 	} else if (!env->precise && env->cu2 && is_gte(code)) {
 		emit_gte(g, code, 1, 0);
 	} else if (!env->precise && cop2_mem_index(code) >= 0) {
@@ -5061,6 +5505,8 @@ static int step_insn(struct gen *g, struct block *b, u32 pc, const u32 *src,
 		return 0;
 	/* The next instruction applies the load left in slot dloadSel. */
 	flush_cycles(g, 1);
+	if (g->exits && !load && pc + 4 != env->bios_check)
+		step_link(g, pc + 4);
 	exit_pc(g, pc + 4, RET(CUT, 0), 0);
 	return 1;
 }
@@ -5136,6 +5582,18 @@ static const struct rv32_op *plan_op_at(const u32 *src, unsigned i)
 		rv32rec_decode(src[plan_dn], &plan_op[plan_dn]);
 	return &plan_op[i];
 }
+
+/* The decoded delay slot of the branch at word i: the plan's when the
+   block is planned, else decoded into *op */
+static const struct rv32_op *slot_op(const struct gen *g, const struct block *b,
+	unsigned i, u32 slot, struct rv32_op *op)
+{
+	if (!g->step && plan_pc == b->pc && i + 1 < plan_n && b->src[i + 1] == slot)
+		return plan_op_at(b->src, i + 1);
+	rv32rec_decode(slot, op);
+	return op;
+}
+
 /* The pc and word count of the block that plan[] holds */
 static u32 plan_pc;
 static unsigned plan_n;
@@ -5872,12 +6330,21 @@ f2:
 					jk_want[j] |= 1u << (t1_pre[t1_of[i]] - 1u);
 	/* F2: a call keeps the facts of guards before it with covered
 	   accesses after it */
-	for (i = 0; i < plan_n; i++)
+	/* The scan counts now hold each guard's last access. */
+	for (i = 0; i < plan_n; i++) {
 		t1_keep_at[i] = 0;
+		t1_cnt[i] = 0;
+	}
 	for (i = 0; RV32REC_F2 && i < plan_n; i++)
 		if (t1_role[i] == 2)
-			for (unsigned j = t1_of[i] + 1; j < i; j++)
-				t1_keep_at[j] |= 1u << t1_base(b, t1_of[i]);
+			t1_cnt[t1_of[i]] = i;
+	for (i = 0; RV32REC_F2 && i < plan_n; i++)
+		if (t1_cnt[i]) {
+			u32 mask = 1u << t1_base(b, i);
+
+			for (unsigned j = i + 1; j < t1_cnt[i]; j++)
+				t1_keep_at[j] |= mask;
+		}
 #ifdef RV32REC_T1_TEST
 	if (b->pc == rv32rec_t1_watch) {
 		rv32rec_t1_watch_covered = 0;
@@ -5932,7 +6399,7 @@ static void plan_build(const struct rv32rec_env *env, const struct block *b)
 			|| (env->cu2 && (unsigned)cop2_index(code) < 2))) {
 			seen = i + 2;
 			pi->early = !(plan_op_at(src, i + 1)->legacy_uses >> rt & 1)
-				&& early_ok(env, b, i + 1, &seen, 1);
+				&& early_ok(env, src, b->pc, b->count, i + 1, &seen, 1);
 			pi->seen = seen;
 		}
 		pi->dep = rt && i + 1 < count && !b->is_target[i + 1]
@@ -5991,7 +6458,7 @@ static void jump_back(struct gen *g, const u8 *target)
 static void slow_call(struct gen *g, const struct slow *sl)
 {
 	u8 *br, *hit = NULL;
-	unsigned nhp, hpk[POOL], frame;
+	unsigned nhp, hpk[POOL];
 
 	assert(sl->regs);
 	rv32rec_dyn = sl->st.ddyn;
@@ -6003,10 +6470,12 @@ static void slow_call(struct gen *g, const struct slow *sl)
 		emit(g, ADDI(T1, RA, 0));
 	if (sl->addr_known)
 		li(g, A1, sl->addr);
-	if (sl->value != A2)
+	if (sl->value != A2 && sl->call != RV32_CALL_LWC2 && sl->call != RV32_CALL_SWC2)
 		emit(g, ADDI(A2, sl->value, 0));
 	if (sl->spad) {
 		/* Returns here at a hit, after this jump otherwise */
+		if (sl->call == RV32_CALL_LOAD)
+			call_count(g, RV32_CALL_SPAD_LOAD, sl->st.pending + 1);
 		call_to(g, sl->call == RV32_CALL_LOAD ? RV32_CALL_SPAD_LOAD
 			: RV32_CALL_SPAD_STORE, sl->spad);
 		/* 4 bytes: a miss returns past it */
@@ -6021,7 +6490,7 @@ static void slow_call(struct gen *g, const struct slow *sl)
 	   hit's return jump, before the call) */
 	if (rv32_contract[sl->call].clobber & POOL_REGS)
 		flush_main(g);
-	/* T1 pointers live here: saved on the stack (dense order). The pool
+	/* T1 pointers live here: saved in FRAME_SLA (dense order). The pool
 	   tags decide; env->t1 may have changed since the block was built. */
 	nhp = 0;
 	for (unsigned k = 0; k < POOL; k++)
@@ -6032,14 +6501,12 @@ static void slow_call(struct gen *g, const struct slow *sl)
 	if (nhp > rv32rec_t1_saved)
 		rv32rec_t1_saved = nhp;
 #endif
-	/* 16-byte aligned */
-	frame = (4 * nhp + 15) & ~15u;
-	assert(4 * nhp <= frame);
-	if (nhp) {
-		emit(g, ADDI(SP, SP, -frame));
-		for (unsigned j = 0; j < nhp; j++)
-			emit(g, SW(pool[hpk[j]], SP, 4 * j));
-	}
+	for (unsigned j = 0; j < nhp; j++)
+		emit(g, SW(pool[hpk[j]], SP, FRAME_SLA + 4 * j));
+	if (sl->call == RV32_CALL_STORE || sl->call == RV32_CALL_PARTIAL)
+		emit(g, ADDI(C2, A2, 0));
+	else if (sl->call == RV32_CALL_LWC2 || sl->call == RV32_CALL_SWC2)
+		emit(g, ADDI(C2, X0, sl->value));
 	call_count(g, sl->call, sl->st.pending + 1);
 	call_to(g, sl->call, sl->fn);
 	/* The code after the access uses the registers cached there. */
@@ -6049,11 +6516,8 @@ static void slow_call(struct gen *g, const struct slow *sl)
 		if (t >= 0 && t < 32 && rv32_contract[sl->call].clobber & POOL_REGS)
 			emit(g, LW(pool[k], S0, GPR(t)));
 	}
-	if (nhp) {
-		for (unsigned j = 0; j < nhp; j++)
-			emit(g, LW(pool[hpk[j]], SP, 4 * j));
-		emit(g, ADDI(SP, SP, frame));
-	}
+	for (unsigned j = 0; j < nhp; j++)
+		emit(g, LW(pool[hpk[j]], SP, FRAME_SLA + 4 * j));
 	if (sl->exit) {
 		assert(rv32_contract[sl->call].result == RV32_RES_EXIT);
 		br = g->p;
@@ -6079,16 +6543,164 @@ static void slow_call(struct gen *g, const struct slow *sl)
 	jump_back(g, sl->cont);
 }
 
-/* Stub descriptor bytes: call | helper << 4, scratchpad routine + 1,
-   value | exit << 5 | addr_known << 6 | dword << 7,
-   dload | ddyn << 5, pending;
-   pool tags + 1 (6 bits per slot, 6 bytes),
-   cont as a signed halfword offset from the stub entry (2 bytes),
-   the dirty pool registers (13, a bit each), pc (bytes 14..17);
-   with busy << 6 in byte 3, the pending GTE busy cycle: busy_n,
-   busy_lat | busy_chk << 7 (bytes 18, 19); optional addr, then next. */
-#define DESC_BYTES	18
-#define DESC_BUSY	18
+/* Stub descriptor bytes, after the stub:
+   0: call | helper << 4
+   1: scratchpad routine + 1 | all tags << 6 | next << 7
+   2: value | exit << 5 | addr_known << 6 | dword << 7
+   3: dload | ddyn << 5 | busy << 6 | 4-byte pc << 7
+   4: pending
+   with busy, the pending GTE busy cycle: busy_n, busy_lat | busy_chk << 7;
+   then the dirty pool registers (a bit each), cont as a signed halfword
+   offset from the stub entry, pc ((pc - 0x80000000) >> 2 in 3 bytes for
+   aligned KSEG0 RAM), the pool tags, addr with addr_known, next with the
+   next bit (else next = pc + 4); a zero byte to an even length.
+   Pool tags + 1 in 6 bits each from bit 0: all 8 slots, or a byte with a
+   bit per slot in use and the tags of those slots. */
+#define DESC_BUSY	5
+#define DESC_MAX	28
+#define DESC_RAM_END	0x200000u
+
+/* Writes the descriptor of sl to d; returns its length */
+static unsigned desc_encode(u8 *d, const struct slow *sl, int fk, int sk, ptrdiff_t back)
+{
+	const struct rv32_site *st = &sl->st;
+	u32 pc = st->pc, ram = pc - 0x80000000u, acc = 0;
+	int pc3 = ram < DESC_RAM_END && !(pc & 3), next = sl->exit && sl->next != pc + 4;
+	unsigned nd = 5, used = 0, bits = 0, all;
+
+	for (unsigned k = 0; k < POOL; k++) {
+		assert(st->cached[k] >= -1 && st->cached[k] < 63);
+		used |= (st->cached[k] >= 0) << k;
+	}
+	all = __builtin_popcount(used) > 5;
+	d[0] = sl->call | fk << 4;
+	d[1] = (sk + 1) | all << 6 | next << 7;
+	/* A load has no value register: the field holds its own register;
+	   LWC2 and SWC2 hold rt */
+	d[2] = (sl->call == RV32_CALL_LOAD ? sl->ld : sl->value) | sl->exit << 5
+		| sl->addr_known << 6 | st->dword << 7;
+	d[3] = st->dload | st->ddyn << 5 | st->busy << 6 | !pc3 << 7;
+	d[4] = st->pending;
+	if (st->busy) {
+		assert(st->busy_lat < 128);
+		d[nd++] = st->busy_n;
+		d[nd++] = st->busy_lat | st->busy_chk << 7;
+	}
+	d[nd++] = st->dirty;
+	d[nd++] = back;
+	d[nd++] = back >> 8;
+	if (pc3) {
+		ram >>= 2;
+		d[nd++] = ram;
+		d[nd++] = ram >> 8;
+		d[nd++] = ram >> 16;
+	} else {
+		memcpy(d + nd, &pc, 4);
+		nd += 4;
+	}
+	if (!all)
+		d[nd++] = used;
+	for (unsigned k = 0; k < POOL; k++) {
+		if (!all && !(used >> k & 1))
+			continue;
+		acc |= (u32)(st->cached[k] + 1) << bits;
+		bits += 6;
+		if (bits >= 8) {
+			d[nd++] = acc;
+			acc >>= 8;
+			bits -= 8;
+		}
+	}
+	if (bits)
+		d[nd++] = acc;
+	if (sl->addr_known) {
+		memcpy(d + nd, &sl->addr, 4);
+		nd += 4;
+	}
+	if (next) {
+		memcpy(d + nd, &sl->next, 4);
+		nd += 4;
+	}
+	if (nd & 1)
+		d[nd++] = 0;
+	assert(nd <= DESC_MAX);
+	return nd;
+}
+
+/* Writes the descriptor of sl at g->p when it fits, else marks the
+   emission */
+static void desc_emit(struct gen *g, const struct slow *sl, int fk, int sk, ptrdiff_t back)
+{
+	u8 desc[DESC_MAX];
+	unsigned nd = desc_encode(desc, sl, fk, sk, back);
+
+	if (emit_room(g, nd))
+		memcpy(g->p, desc, nd);
+	g->p += nd;
+}
+
+/* Reads the descriptor after stub into sl (helper and scratchpad
+   indexes in *fk, *sk); returns its length */
+static unsigned desc_decode(const void *stub, struct slow *sl, unsigned *fk, unsigned *sk)
+{
+	const u8 *d = (const u8 *)stub + RV32REC_STUB_BYTES;
+	struct rv32_site *st = &sl->st;
+	unsigned nd = 5, used, bits = 0;
+	u32 acc = 0;
+
+	sl->call = d[0] & 15;
+	*fk = d[0] >> 4;
+	*sk = d[1] & 15;
+	sl->value = d[2] & 31;
+	sl->exit = d[2] >> 5 & 1;
+	sl->addr_known = d[2] >> 6 & 1;
+	st->dword = d[2] >> 7;
+	st->dload = d[3] & 31;
+	st->ddyn = d[3] >> 5 & 1;
+	st->busy = d[3] >> 6 & 1;
+	st->pending = d[4];
+	if (st->busy) {
+		st->busy_n = d[nd];
+		st->busy_lat = d[nd + 1] & 127;
+		st->busy_chk = d[nd + 1] >> 7;
+		nd += 2;
+	}
+	st->dirty = d[nd++];
+	sl->cont = (u8 *)stub + 2 * (s16)(d[nd] | d[nd + 1] << 8);
+	nd += 2;
+	if (d[3] >> 7) {
+		memcpy(&st->pc, d + nd, 4);
+		nd += 4;
+	} else {
+		st->pc = 0x80000000u + ((u32)(d[nd] | d[nd + 1] << 8 | d[nd + 2] << 16) << 2);
+		nd += 3;
+	}
+	used = d[1] >> 6 & 1 ? 0xff : d[nd++];
+	for (unsigned k = 0; k < POOL; k++) {
+		st->cached[k] = -1;
+		if (!(used >> k & 1))
+			continue;
+		if (bits < 6) {
+			acc |= (u32)d[nd++] << bits;
+			bits += 8;
+		}
+		st->cached[k] = (s8)((acc & 63) - 1);
+		acc >>= 6;
+		bits -= 6;
+	}
+	if (sl->addr_known) {
+		memcpy(&sl->addr, d + nd, 4);
+		nd += 4;
+	}
+	if (sl->exit) {
+		if (d[1] >> 7) {
+			memcpy(&sl->next, d + nd, 4);
+			nd += 4;
+		} else
+			sl->next = st->pc + 4;
+	}
+	return nd + (nd & 1);
+}
 
 /* The index of fn in table t of n entries, or -1 */
 static int env_index(const uintptr_t *t, unsigned n, uintptr_t fn)
@@ -6134,10 +6746,10 @@ static inline __attribute__((always_inline)) int slow_stub(struct gen *g, struct
 {
 	const struct rv32rec_env *e = g->env;
 	const uintptr_t *t, *spad;
-	unsigned n, nspad, nd = DESC_BYTES;
+	unsigned n, nspad;
 	int fk, sk = -1;
-	u8 desc[DESC_BYTES + 10], *d, *entry;
-	u32 at, to, c4[2] = { 0, 0 };
+	u8 *entry;
+	u32 at, to;
 	ptrdiff_t back;
 
 	/* Full code in step blocks (the runtime load stays in the slots) and
@@ -6172,45 +6784,7 @@ static inline __attribute__((always_inline)) int slow_stub(struct gen *g, struct
 	}
 	emit32(g, JAL(T0, to - at));
 	emit32(g, NOP);
-	/* The descriptor, in place when it fits */
-	d = emit_room(g, sizeof(desc)) ? g->p : desc;
-	d[0] = sl->call | fk << 4;
-	d[1] = sk + 1;
-	/* A load has no value register: the field holds its own register */
-	d[2] = (sl->call == RV32_CALL_LOAD ? sl->ld : sl->value) | sl->exit << 5
-		| sl->addr_known << 6 | sl->st.dword << 7;
-	d[3] = sl->st.dload | sl->st.ddyn << 5 | sl->st.busy << 6;
-	d[4] = sl->st.pending;
-	d[13] = sl->st.dirty;
-	/* 6 bits per slot, four slots per 3 bytes */
-#pragma GCC unroll 8
-	for (unsigned k = 0; k < POOL; k++)
-		c4[k >> 2] |= (u32)(sl->st.cached[k] + 1) << (6 * (k & 3));
-	d[5] = c4[0];
-	d[6] = c4[0] >> 8;
-	d[7] = c4[0] >> 16;
-	d[8] = c4[1];
-	d[9] = c4[1] >> 8;
-	d[10] = c4[1] >> 16;
-	d[11] = back;
-	d[12] = back >> 8;
-	memcpy(d + 14, &sl->st.pc, 4);
-	if (sl->st.busy) {
-		assert(sl->st.busy_lat < 128);
-		d[nd++] = sl->st.busy_n;
-		d[nd++] = sl->st.busy_lat | sl->st.busy_chk << 7;
-	}
-	if (sl->addr_known) {
-		memcpy(d + nd, &sl->addr, 4);
-		nd += 4;
-	}
-	if (sl->exit) {
-		memcpy(d + nd, &sl->next, 4);
-		nd += 4;
-	}
-	if (d == desc && emit_room(g, nd))
-		memcpy(g->p, desc, nd);
-	g->p += nd;
+	desc_emit(g, sl, fk, sk, back);
 	return 1;
 }
 
@@ -6262,8 +6836,32 @@ static size_t translate(void *out, size_t room,
 	u32 target, rt, lwr;
 	u8 *br;
 
+	sp_push = 0;
 	if (count > RV32REC_BLOCK_INSNS)
 		count = RV32REC_BLOCK_INSNS;
+	if (!step && !env->precise) {
+		unsigned cut = count;
+		u32 branch;
+
+		/* Start a fresh block where the bounded input ends without the
+		   next instruction needed by a load or a delay slot. */
+		while (cut) {
+			u32 code = src[cut - 1];
+
+			if (cut > 1 && slot_kind(env, code) != SLOT_NONE
+			    && (branch_target(src[cut - 2], pc + 4 * (cut - 2), &branch)
+				|| (src[cut - 2] >> 26 == 0 && (src[cut - 2] & 0x3e) == 0x08)))
+				break;
+			if (load_index(code) < 0 && !is_partial(code)
+			    && !(env->cu2 && (unsigned)cop2_index(code) < 2)
+			    && !branch_target(code, pc + 4 * (cut - 1), &branch)
+			    && !(code >> 26 == 0 && (code & 0x3e) == 0x08))
+				break;
+			cut--;
+		}
+		if (cut)
+			count = cut;
+	}
 	patch_failed = 0;
 	emit_over = 0;
 	emit_unit = 0;
@@ -6275,26 +6873,33 @@ static size_t translate(void *out, size_t room,
 	for (i = 0; i < count; i++) {
 		b.label[i] = NULL;
 		jk_n[i] = jk_need[i] = jk_back[i] = 0;
+		pj_n[i] = pj_need[i] = pj_back[i] = 0;
 	}
-	lab_again = 0;
-	for (i = 0; i < count; i++) {
-		lab_has[i] = lab_back[i] = 0;
+	for (i = 0; i < count; i++)
 		if (branch_target(src[i], pc + 4 * i, &target)
-		    && (to = block_index(&b, target)) >= 0 && (unsigned)to <= i)
-			lab_back[to] = 1;
-	}
+		    && (to = block_index(&b, target)) >= 0) {
+			if ((unsigned)to > i + 1)
+				pj_need[to]++;
+			else
+				pj_back[to] = 1;
+		}
+	lab_again = 0;
+	memset(lab_has, 0, count);
 	/* Another emission pass of the same block keeps the plan; the plan
 	   tests rebuild it with their facts. */
 #ifndef RV32REC_TEST
 	if (!plan_kept)
 #endif
 	{
-		for (i = 0; i < count; i++)
-			b.is_target[i] = 0;
+		memset(b.is_target, 0, count);
+		memset(lab_back, 0, count);
 		for (i = 0; i < count; i++)
 			if (branch_target(src[i], pc + 4 * i, &target)
-			    && (to = block_index(&b, target)) >= 0)
+			    && (to = block_index(&b, target)) >= 0) {
 				b.is_target[to] = 1;
+				if ((unsigned)to <= i)
+					lab_back[to] = 1;
+			}
 		plan_build(env, &b);
 	t1_plan(env, &b);
 	sp_predict(env, &b);
@@ -6341,11 +6946,12 @@ static size_t translate(void *out, size_t room,
 			return 0;
 		goto done;
 	}
-	while (i < count && end - g.p >= RV32REC_INSN_ROOM + EXIT_BYTES * b.nfix
-	       + TRAP_BYTES * g.ntrap + SLOW_BYTES * g.nslow + DUE_BYTES * g.ndue
-	       + SEL_BYTES * g.nsel
-	       && g.nslow + 4 <= SLOWS_CAP && g.ntrap + 2 <= TRAPS_MAX
-	       && g.ndue + 4 <= DUES_MAX) {
+	/* The room test last: it marks a block ended by room alone. */
+	while (i < count && g.nslow + 4 <= SLOWS_CAP && g.ntrap + 2 <= TRAPS_MAX
+	       && g.ndue + 4 <= DUES_MAX
+	       && (end - g.p >= RV32REC_INSN_ROOM + EXIT_BYTES * b.nfix
+		   + TRAP_BYTES * g.ntrap + SLOW_BYTES * g.nslow + DUE_BYTES * g.ndue
+		   + SEL_BYTES * g.nsel || (rv32rec_room_short = 1, 0))) {
 		const struct plan_insn *pi = &plan[i];
 
 #if defined(RV32REC_TEST) || defined(RV32REC_T1_TEST)
@@ -6353,6 +6959,10 @@ static size_t translate(void *out, size_t room,
 			break;
 #endif
 		emit_unit = i;
+		/* Only GTE commands set rv32rec_gte_known: one here, on another
+		   way into a join, or in a branch's delay slot */
+		if (pi->target || pi->op == PO_GTE || pi->op == PO_BRANCH)
+			g.gte_clr = 0;
 		if (pi->target) {
 			assert(!g.ready.reg && !g.delayed.reg);
 			busy_store(&g);
@@ -6369,7 +6979,26 @@ static size_t translate(void *out, size_t room,
 					if (g.hp_mask >> m & 1 && g.cached[m] == jk_tag[i][m]
 					    && jk_want[i] >> (g.cached[m] - 31) & 1)
 						keep |= 1u << m;
-			cache_reset(&g);
+			{
+				s8 jc[POOL];
+				unsigned jm = 0;
+
+				/* 4b-join: the fall arrival (clean after the flush)
+				   and every forward branch arrival hold these */
+				if (!pj_back[i] && pj_need[i] && pj_n[i] == pj_need[i] && pj_plain(&b, i))
+					for (unsigned m = 0; m < POOL; m++)
+						if (!(keep >> m & 1) && g.cached[m] > 0 && g.cached[m] < 32
+						    && g.cached[m] == pj_tag[i][m])
+							jm |= 1u << m;
+#ifdef RV32REC_T1_TEST
+				rv32rec_join_kept += __builtin_popcount(jm);
+#endif
+				memcpy(jc, g.cached, sizeof(jc));
+				cache_reset(&g);
+				for (unsigned m = 0; m < POOL; m++)
+					if (jm >> m & 1)
+						g.cached[m] = jc[m];
+			}
 			for (unsigned m = 0; m < POOL; m++)
 				if (keep >> m & 1) {
 					g.cached[m] = jk_tag[i][m];
@@ -6453,6 +7082,7 @@ static size_t translate(void *out, size_t room,
 				+ DUE_BYTES * (g.ndue + 4) + SEL_BYTES * (g.nsel + 1);
 			if (pi->early)
 				br_choice = br_choice * 33 + 1 + early;
+			rv32rec_room_short |= pi->early && !early;
 		}
 		dep = pi->dep && !early;
 		if (pi->op == PO_LOAD && i + 1 < count && (!rt || early || dep)) {
@@ -6481,6 +7111,7 @@ static size_t translate(void *out, size_t room,
 					+ DUE_BYTES * (g.ndue + 4) + SEL_BYTES * (g.nsel + 1);
 				if (p1->early)
 					br_choice = br_choice * 33 + 1 + early1;
+				rv32rec_room_short |= p1->early && !early1;
 			}
 			dep1 = p1->dep && !early1;
 			if (early1 || dep1) {
@@ -6600,6 +7231,23 @@ static size_t translate(void *out, size_t room,
 			i += 2;
 			goto done;
 		}
+		/* A boundary or join may prevent keeping a load in this block.
+		   Execute it here and leave its value pending for a native step. */
+		if (pi->op == PO_LOAD || pi->op == PO_PARTIAL
+		    || (pi->op == PO_COP2 && (unsigned)cop2_index(src[i]) < 2)) {
+			pend_step(&g);
+			g.ld_to = 0;
+			if (pi->op == PO_LOAD)
+				emit_load(&g, src[i], ++pending);
+			else if (pi->op == PO_PARTIAL)
+				emit_partial(&g, src[i], ++pending);
+			else
+				emit_cop2(&g, src[i], ++pending);
+			PLAN_EARLY(i, 0);
+			load_done(&g, rt, rt != 0);
+			i++;
+			break;
+		}
 
 		/* The dispatcher runs the instruction in the interpreter with
 		   its own load step, and continues at the pc that it leaves;
@@ -6704,6 +7352,8 @@ done:
 			u8 *fs[3] = { NULL, NULL, NULL };
 
 			patch(sl->site[0], g.p);
+			if (sl->ar)
+				emit(&g, ADDI(T0, sl->ar, 0));
 			if (sl->pair)
 				goto guard_exit;
 			if (sl->t1_span <= 0x400) {
@@ -6711,9 +7361,8 @@ done:
 				   hp = psxH + (v + lo) % 0x400 - lo. It has no page
 				   tags. */
 				emit(&g, SRLI(T1, T0, 10));
-				emit(&g, LUI(T2, 0x1f800000 >> 10));
 				br = g.p;
-				emit(&g, BNE(T1, T2, 0));
+				emit(&g, BNE(T1, P1, 0));
 				emit(&g, ANDI(T2, T0, 0x3ff));
 				li(&g, T1, 0x400 - sl->t1_span);
 				fs[2] = g.p;
@@ -6806,9 +7455,8 @@ guard_exit:
 
 			patch(sl->lut, g.p);
 			emit(&g, SRLI(T0, A1, 10));
-			emit(&g, LUI(T1, 0x1f800000 >> 10));
 			sl->site[0] = g.p;
-			emit(&g, BNE(T0, T1, 0));
+			emit(&g, BNE(T0, P1, 0));
 			emit(&g, ANDI(T0, A1, 0x3fc));
 			emit(&g, LUI(T1, (u32)env->hw - (u32)hw_lo));
 			emit(&g, ADD(T0, T0, T1));
@@ -6825,9 +7473,8 @@ guard_exit:
 
 			patch(sl->lut, g.p);
 			emit(&g, SRLI(T0, A1, 10));
-			emit(&g, LUI(T1, 0x1f800000 >> 10));
 			sl->site[0] = g.p;
-			emit(&g, BNE(T0, T1, 0));
+			emit(&g, BNE(T0, P1, 0));
 			emit(&g, ANDI(T0, A1, 0x400 - (1 << k)));
 			emit(&g, LUI(T1, (u32)env->hw - (u32)hw_lo));
 			emit(&g, ADD(T0, T0, T1));
@@ -6844,19 +7491,35 @@ guard_exit:
 
 			patch(sl->lut, g.p);
 			g.ld_host = sl->ld;
-			emit(&g, SRLI(T0, A1, 10));
-			emit(&g, LUI(T1, 0x1f800000 >> 10));
+			emit(&g, SRLI(T0, sl->ar ? sl->ar : A1, 10));
 			br = g.p;
-			emit(&g, BNE(T0, T1, 0));
-			emit(&g, ANDI(T0, A1, 0x3ff));
+			emit(&g, BNE(T0, P1, 0));
+			emit(&g, ANDI(T0, sl->ar ? sl->ar : A1, 0x3ff));
 			emit(&g, LUI(T1, (u32)env->hw - (u32)hw_lo));
 			emit(&g, ADD(T0, T0, T1));
 			load_at(&g, sl->lut_k, hw_lo);
 			emit_back(&g, sl->cont);
 			patch(br, g.p);
+			/* Every way on to the slow path is below. */
+			if (sl->ar && !sl->site[0]) {
+				emit(&g, ADDI(A1, sl->ar, 0));
+				sl->ar = 0;
+			}
 			lut_addr(&g, sl, 0, 0);
 			load_at(&g, sl->lut_k, 0);
 			emit_back(&g, sl->cont);
+		}
+		if (sl->ar) {
+			/* The move ends 4-byte aligned for a stub entry; the
+			   padding before it does not run. */
+			if (((uintptr_t)g.p + (g.rvc ? 2 : 4)) & 2)
+				emit16(&g, C_NOP);
+			for (unsigned k = 0; k < SLOW_SITES; k++)
+				if (sl->site[k]) {
+					patch(sl->site[k], g.p);
+					sl->site[k] = NULL;
+				}
+			emit(&g, ADDI(A1, sl->ar, 0));
 		}
 		if (slow_stub(&g, sl))
 			continue;
@@ -6981,7 +7644,7 @@ static void regs_zero32(struct gen *g, struct rej *rj, int off)
 	rej_branch(g, rj, BNE(T0, X0, 0));
 }
 
-size_t rv32rec_resident(void *out, size_t room, const struct rv32rec_env *env,
+cold_gen size_t rv32rec_resident(void *out, size_t room, const struct rv32rec_env *env,
 	const struct rv32rec_resident *rs)
 {
 	struct gen g = { .p = out, .base = out, .env = env };
@@ -6989,6 +7652,7 @@ size_t rv32rec_resident(void *out, size_t room, const struct rv32rec_env *env,
 	u8 *exit_case, *join, *loop, *done, *next;
 	unsigned k, i;
 
+	sp_push = 0;
 	/* The routine is about 2 KiB. */
 	if (room < 4096)
 		return 0;
@@ -7277,6 +7941,7 @@ size_t rv32rec_emit_try(void *out, u32 w)
 {
 	struct gen g = { .p = out, .base = out, .rvc = 1 };
 
+	sp_push = 0;
 	emit(&g, w);
 	return g.p - (u8 *)out;
 }
@@ -7289,6 +7954,7 @@ int rv32rec_relax_try(void *out, u32 w, int mark, long off)
 	struct gen g = { .p = out, .base = out, .rvc = 1, .relax = 1 };
 	int r;
 
+	sp_push = 0;
 	rel.base = out;
 	rel.n = 0;
 	rel.pc = 0;
@@ -7329,10 +7995,12 @@ static size_t translate_both(void *out, size_t room,
 	tail_far |= rv32rec_tail_far;
 #endif
 	nf_off = 0;
+	rv32rec_room_short = 0;
 	memset(lab_unknown, 0, sizeof(lab_unknown));
 	unsigned lab_tries = 0;
 retry:
-	memset(rel.mark, 0, sizeof(rel.mark));
+	memset(rel.mark, 0, rel.marked);
+	rel.marked = 0;
 	rel.pc = pc;
 	rel.final = 0;
 	rel.n = 0;
@@ -7449,71 +8117,103 @@ size_t rv32rec_translate_step(void *out, size_t room,
 		NULL, &nexits, NULL, 1);
 }
 
+size_t rv32rec_translate_step_links(void *out, size_t room,
+	const struct rv32rec_env *env, u32 pc,
+	const u32 *src, unsigned count, unsigned *words, unsigned *covered,
+	struct rv32rec_exit *exits, unsigned *nexits)
+{
+	return translate_both(out, room, env, pc, src, count, words, covered,
+		exits, nexits, NULL, 1);
+}
+
+#if defined(RV32REC_TEST) || defined(RV32REC_T1_TEST)
+size_t rv32rec_desc_try(void *stub, size_t room, const struct rv32rec_desc *f,
+	struct rv32rec_desc *out)
+{
+	u8 *d = (u8 *)stub + RV32REC_STUB_BYTES;
+	struct gen g = { .p = d, .base = d, .end = d + room };
+	struct slow sl;
+	size_t n;
+
+	memset(&sl, 0, sizeof(sl));
+	sl.call = f->call;
+	sl.value = sl.ld = f->value;
+	sl.exit = f->exit;
+	sl.next = f->next;
+	sl.addr_known = f->addr_known;
+	sl.addr = f->addr;
+	sl.st = f->st;
+	emit_over = 0;
+	desc_emit(&g, &sl, f->fk, (int)f->sk - 1, f->back);
+	if (emit_over) {
+		emit_over = 0;
+		return 0;
+	}
+	n = g.p - d;
+	return rv32rec_desc_read(stub, out) == n ? n : 0;
+}
+
+size_t rv32rec_desc_read(const void *stub, struct rv32rec_desc *out)
+{
+	struct slow sl;
+	unsigned fk, sk;
+	size_t n;
+
+	memset(&sl, 0, sizeof(sl));
+	memset(out, 0, sizeof(*out));
+	n = desc_decode(stub, &sl, &fk, &sk);
+	out->call = sl.call;
+	out->fk = fk;
+	out->sk = sk;
+	out->value = sl.value;
+	out->exit = sl.exit;
+	out->next = sl.next;
+	out->addr_known = sl.addr_known;
+	out->addr = sl.addr;
+	out->back = (sl.cont - (u8 *)stub) / 2;
+	out->st = sl.st;
+	return n;
+}
+#endif
+
 void rv32rec_slow_site(const void *stub, u32 *pc, unsigned *pending,
 	unsigned *dload, unsigned *dword)
 {
-	const u8 *d = (const u8 *)stub + RV32REC_STUB_BYTES;
+	struct slow sl;
+	unsigned fk, sk;
 
-	memcpy(pc, d + 14, 4);
-	*pending = d[4];
-	*dload = d[3] & 31;
-	*dword = d[2] >> 7;
+	desc_decode(stub, &sl, &fk, &sk);
+	*pc = sl.st.pc;
+	*pending = sl.st.pending;
+	*dload = sl.st.dload;
+	*dword = sl.st.dword;
 }
 
 size_t rv32rec_slow_build(void *out, size_t room, const struct rv32rec_env *env,
 	const void *stub)
 {
-	const u8 *d = (const u8 *)stub + RV32REC_STUB_BYTES;
 	const uintptr_t *t, *spad;
 	struct gen g = { .p = out, .base = out, .env = env, .end = (u8 *)out + room,
 		.rvc = env->rvc, .build = 1 };
 	struct slow sl;
-	unsigned n, nspad, nd = DESC_BYTES;
-	u64 cache = 0;
+	unsigned n, nspad, fk, sk;
 #ifdef RV32REC_TEST
 	/* The stub wrote the notes. */
 	struct rv32_meta *meta = rv32rec_meta;
 #endif
 
+	sp_push = 0;
 	if (room > RV32REC_SLOW_MAX)
 		g.end = (u8 *)out + RV32REC_SLOW_MAX;
 	memset(&sl, 0, sizeof(sl));
-	sl.call = d[0] & 15;
+	desc_decode(stub, &sl, &fk, &sk);
 	t = slow_table(env, sl.call, &n, &spad, &nspad);
-	assert(t && (d[0] >> 4) < n && d[1] <= nspad);
-	sl.fn = t[d[0] >> 4];
-	sl.spad = d[1] ? spad[d[1] - 1] : 0;
-	sl.value = d[2] & 31;
+	assert(t && fk < n && sk <= nspad);
+	sl.fn = t[fk];
+	sl.spad = sk ? spad[sk - 1] : 0;
 	if (sl.call == RV32_CALL_LOAD) {
 		sl.ld = sl.value;
 		sl.value = A2;
-	}
-	sl.exit = d[2] >> 5 & 1;
-	sl.addr_known = d[2] >> 6 & 1;
-	sl.st.dword = d[2] >> 7;
-	sl.st.dload = d[3] & 31;
-	sl.st.ddyn = d[3] >> 5 & 1;
-	sl.st.busy = d[3] >> 6 & 1;
-	sl.st.pending = d[4];
-	for (unsigned k = 0; k < 6; k++)
-		cache |= (u64)d[5 + k] << (8 * k);
-	for (unsigned k = 0; k < POOL; k++)
-		sl.st.cached[k] = (s8)((cache >> (6 * k) & 63) - 1);
-	sl.st.dirty = d[13];
-	sl.cont = (u8 *)stub + 2 * (s16)(d[11] | d[12] << 8);
-	if (sl.st.busy) {
-		sl.st.busy_n = d[nd];
-		sl.st.busy_lat = d[nd + 1] & 127;
-		sl.st.busy_chk = d[nd + 1] >> 7;
-		nd += 2;
-	}
-	if (sl.addr_known) {
-		memcpy(&sl.addr, d + nd, 4);
-		nd += 4;
-	}
-	if (sl.exit) {
-		memcpy(&sl.next, d + nd, 4);
-		nd += 4;
 	}
 	sl.regs = 1;
 	patch_failed = 0;
@@ -7537,319 +8237,1085 @@ size_t rv32rec_slow_build(void *out, size_t room, const struct rv32rec_env *env,
 /* Registers that generated code may hold at a slow path, which
    slow_build keeps in its own frame, below the entry frame */
 #define BUILD_FRAME_SIZE	64
+_Static_assert(BUILD_FRAME_SIZE + RV32REC_IRQ_ROOM <= RV32REC_LOW, "slow_build frame under sp");
+_Static_assert(BUILD_FRAME_SIZE + RV32REC_IRQ_ROOM + 4 * RV32REC_RESUME_WORDS <= RV32REC_LOW,
+	"resume words below the slow_build frame and an interrupt frame");
 static const u8 build_saved[] = {
 	RA, T1, T2, A0, A1, A2, A3, A4, A5, A6, A7, T3, T4, T5, T6,
 };
 
 void rv32rec_slow_spill(const void *stub, const uint32_t *frame, uint32_t *gpr)
 {
-	const u8 *d = (const u8 *)stub + RV32REC_STUB_BYTES;
-	u64 cache = 0;
+	struct slow sl;
+	unsigned fk, sk;
 
-	for (unsigned k = 0; k < 6; k++)
-		cache |= (u64)d[5 + k] << (8 * k);
-	for (unsigned m = d[13]; m; m &= m - 1) {
+	desc_decode(stub, &sl, &fk, &sk);
+	for (unsigned m = sl.st.dirty & 0xff; m; m &= m - 1) {
 		unsigned k = __builtin_ctz(m), j = 0;
 
+		assert(sl.st.cached[k] > 0 && sl.st.cached[k] < 32);
 		while (build_saved[j] != pool[k])
 			j++;
-		gpr[(cache >> (6 * k) & 63) - 1] = frame[j];
+		gpr[sl.st.cached[k]] = frame[j];
 	}
 }
 
-/* The routine names registers by number (x5-x7, x10-x17, x28-x31): it uses
+/* The routine names registers by number (x5-x8, x10-x17, x28-x31): it uses
    them as a C call may, and its row loop picks x13 + row. The role names
    (T0, A4, ...) map to other numbers. */
 enum {
-	X5 = 5, X6 = 6, X7 = 7, X10 = 10, X11 = 11, X12 = 12, X13 = 13, X14 = 14,
+	X5 = 5, X6 = 6, X7 = 7, X8 = 8, X10 = 10, X11 = 11, X12 = 12, X13 = 13, X14 = 14,
 	X15 = 15, X16 = 16, X17 = 17, X28 = 28, X29 = 29, X30 = 30, X31 = 31,
 };
 
-/* RTPS with sf = 1 and lm = 0 as rv32rec_gte.c's rtps_lm0(), on the CP2
-   registers of psxRegs (s0): the same results and FLAG. Without the known
-   ranges of the rotation matrix and TR (rv32rec_gte_known bits 0 and 3)
-   it calls the handler, which checks them. Clobbers what a C call may. */
+/* CP2 registers of psxRegs (s0) */
 #define CD(n)	OFF(CP2D.r[n])
 #define CC(n)	OFF(CP2C.r[n])
+
+/* PIE (TRM v0.7 4.7) for the rotation matrix rows: q4-q6 hold R1-R3 in
+   lanes 0-2 (other lanes 0) while RV32REC_GTE_Q is known; q7 takes V.
+   Registers in x8-x15, x24-x31. */
+#define PIE_RS(r)	(((r) >> 4 & 1) << 18 | ((r) & 7) << 15)
+#define PIE_RD(r)	(((r) >> 4 & 1) << 10 | ((r) & 7) << 7)
+#define PIE_ZERO_XACC	0x0000001bu
+#define PIE_VMULAS_XACC(qx, qy)	((u32)(qx) << 29 | (u32)(qy) << 26 | 0x02a3a01bu)
+/* sat 1, rm 0 (FLOOR) */
+#define PIE_SRS_XACC(rd, rs)	(0x9890201bu | PIE_RD(rd) | PIE_RS(rs))
+#define PIE_ZERO_Q(q)	(0x0000101bu | (u32)(q) << 7)
+#define PIE_MOVI16_Q(q, rs, sel)	(0x00d0201bu | (u32)(q) << 26 | PIE_RS(rs) | (u32)(sel) << 7)
+#define PIE_VLD_L64_IP(q, rs, imm)	(0x0360001fu | ((u32)((imm) / 8) >> 4 & 15) << 26 \
+	| ((u32)((imm) / 8) >> 3 & 1) << 23 | ((u32)((imm) / 8) & 7) << 7 | (u32)(q) << 10 | PIE_RS(rs))
+
+/* q4-q6 = rotation matrix rows from CP2C 0-4 (x10 scratch) */
+static void pie_rows(struct gen *g)
+{
+	for (int q = 4; q < 7; q++)
+		emit32(g, PIE_ZERO_Q(q));
+	for (int h = 0; h < 9; h++) {
+		emit(g, LH(X10, S0, CC(h / 2) + 2 * (h & 1)));
+		emit32(g, PIE_MOVI16_Q(4 + h / 3, X10, h % 3));
+	}
+}
 #define SNEZ(rd, a)	SLTU(rd, X0, a)
 
-/* r = v clamped to [lo, hi] (registers); FLAG (a6) |= 1 << bit when
-   r != v. Uses t, which may be v; r differs from v. */
-static void rtps_clamp(struct gen *g, int r, int v, int hi, int lo, int t, int bit)
+/* rv32rec_gte.c's matrix_small() for the matrix at base + off (5 words):
+   every entry in [-2^14, 2^14), else a branch to fail. Uses acc, t, u. */
+static cold_gen void range_matrix(struct gen *g, int base, int off, int acc, int t, int u, u8 **fail)
 {
-	emit(g, MIN(r, v, hi));
-	emit(g, MAX(r, r, lo));
-	emit(g, XOR(t, r, v));
-	emit(g, SNEZ(t, t));
-	emit(g, SLLI(t, t, bit));
-	emit(g, OR(X16, X16, t));
-}
-
-/* hi:lo = (s64)a * b + c, out = (s32)(hi:lo >> sh); FLAG (a6) bit 16
-   (above) or 15 (below) when hi:lo does not fit 32 bits. Uses t; out may
-   be c. */
-static void rtps_mac64(struct gen *g, int out, int a, int b, int c, int lo, int hi, int t, int sh)
-{
-	u8 *fits;
-
-	emit(g, MUL(lo, a, b));
-	emit(g, MULH(hi, a, b));
-	emit(g, ADD(lo, lo, c));
-	emit(g, SLTU(t, lo, c));
-	emit(g, ADD(hi, hi, t));
-	emit(g, SRAI(t, c, 31));
-	emit(g, ADD(hi, hi, t));
-	emit(g, SRAI(t, lo, 31));
-	fits = g->p;
-	emit(g, BEQ(t, hi, 0));
-	emit(g, SRLI(t, hi, 31));
-	emit(g, LUI(out, 1u << 16));
-	emit(g, SRL(t, out, t));
-	emit(g, OR(X16, X16, t));
-	patch(fits, g->p);
-	emit(g, SRLI(lo, lo, sh));
-	emit(g, SLLI(t, hi, 32 - sh));
-	emit(g, OR(out, lo, t));
-}
-
-static void emit_rtps(struct gen *g, const struct rv32rec_env *env)
-{
-	s32 klo = (s32)((u32)env->gte_known << 20) >> 20;
-	s32 tlo = (s32)((u32)env->gte_divtab << 20) >> 20;
-	u8 *slow, *ovf, *qdone, *s64[3], *sdone, *m64[2], *mdone;
-
-	/* The common path runs straight; the rare ones follow the return. */
-	emit(g, LUI(X10, env->gte_known - (u32)klo));
-	emit(g, LW(X10, X10, klo));
-	emit(g, LH(X5, S0, CD(0)));
-	emit(g, LH(X6, S0, CD(0) + 2));
-	emit(g, LH(X7, S0, CD(1)));
-	emit(g, ANDI(X10, X10, 9));
-	emit(g, XORI(X10, X10, 9));
-	slow = g->p;
-	emit(g, BNE(X10, X0, 0));
-	/* MAC1-3 (a3-a5) = TR + (R V0 >> 12) in 32 bits */
-	for (int row = 0; row < 3; row++) {
-		int h = 3 * row;
-
-		emit(g, LH(X10, S0, CC(h / 2) + 2 * (h & 1)));
-		emit(g, LH(X11, S0, CC((h + 1) / 2) + 2 * ((h + 1) & 1)));
-		emit(g, LH(X12, S0, CC((h + 2) / 2) + 2 * ((h + 2) & 1)));
-		emit(g, LW(X13 + row, S0, CC(5 + row)));
-		emit(g, MUL(X10, X10, X5));
-		emit(g, MUL(X11, X11, X6));
-		emit(g, MUL(X12, X12, X7));
-		emit(g, ADD(X10, X10, X11));
-		emit(g, ADD(X10, X10, X12));
-		emit(g, SRAI(X10, X10, 12));
-		emit(g, ADD(X13 + row, X13 + row, X10));
+	emit(g, LW(t, base, off));
+	emit(g, SLLI(u, t, 1));
+	emit(g, XOR(acc, t, u));
+	for (int w = 1; w < 4; w++) {
+		emit(g, LW(t, base, off + 4 * w));
+		emit(g, SLLI(u, t, 1));
+		emit(g, XOR(t, t, u));
+		emit(g, OR(acc, acc, t));
 	}
-	/* IR1, IR2 (t0, t1): bits 24, 23; FLAG in a6 */
-	li(g, X28, 0x7fff);
-	li(g, X29, (u32)-0x8000);
-	emit(g, MIN(X5, X13, X28));
-	emit(g, MAX(X5, X5, X29));
-	emit(g, XOR(X16, X5, X13));
-	emit(g, SNEZ(X16, X16));
-	emit(g, SLLI(X16, X16, 24));
-	rtps_clamp(g, X6, X14, X28, X29, X7, 23);
-	/* IR3's flag takes the lm = 0 range: bit 22 */
-	emit(g, SEXT_H(X7, X15));
-	emit(g, XOR(X7, X7, X15));
-	emit(g, SNEZ(X7, X7));
-	emit(g, SLLI(X7, X7, 22));
-	emit(g, OR(X16, X16, X7));
-	/* SZ3 (t2): [0, 0xffff], bit 18 */
-	li(g, X30, 0xffff);
-	rtps_clamp(g, X7, X15, X30, X0, X17, 18);
-	/* Q (a7): gte.c divide() with gte_divider.c DIVIDE() */
-	emit(g, LHU(X17, S0, CC(26)));
-	emit(g, SLLI(X31, X7, 1));
-	ovf = g->p;
-	emit(g, BGEU(X17, X31, 0));
-	emit(g, CLZ(X31, X7));
-	emit(g, ADDI(X31, X31, -16));
-	emit(g, SLL(X10, X7, X31));
-	emit(g, LUI(X11, 0x8000));
-	emit(g, XOR(X11, X10, X11));
-	emit(g, ADDI(X11, X11, 0x40));
-	emit(g, SRLI(X11, X11, 7));
-	emit(g, LUI(X12, env->gte_divtab - (u32)tlo));
-	emit(g, ADD(X11, X11, X12));
-	emit(g, LBU(X11, X11, tlo));
-	emit(g, SLL(X30, X17, X31));
-	emit(g, ADDI(X11, X11, 0x101));
-	emit(g, MUL(X12, X11, X10));
-	emit(g, SUB(X12, X0, X12));
-	emit(g, ADDI(X12, X12, 0x80));
-	emit(g, SRAI(X12, X12, 8));
-	emit(g, SLLI(X12, X12, 15));
-	emit(g, SRLI(X12, X12, 15));
-	emit(g, MUL(X12, X11, X12));
-	emit(g, ADDI(X12, X12, 0x80));
-	emit(g, SRLI(X12, X12, 8));
-	emit(g, MUL(X11, X12, X30));
-	emit(g, MULHU(X12, X12, X30));
-	emit(g, LUI(X31, 0x8000));
-	emit(g, ADD(X11, X11, X31));
-	emit(g, SLTU(X31, X11, X31));
-	emit(g, ADD(X12, X12, X31));
-	emit(g, SRLI(X11, X11, 16));
-	emit(g, SLLI(X12, X12, 16));
-	emit(g, OR(X17, X11, X12));
-	li(g, X31, 0x1ffff);
-	emit(g, MIN(X17, X17, X31));
-	qdone = g->p;
-	/* SX (a2), SY (t6) = OF + IR Q >> 16: with Q < 2^16, IR Q fits 32
-	   bits, and when the add does not overflow MAC0 is in range */
-	emit(g, SRLI(X10, X17, 16));
-	s64[0] = g->p;
+	emit(g, LW(t, base, off + 16));
+	emit(g, SLLI(t, t, 16));
+	emit(g, SLLI(u, t, 1));
+	emit(g, XOR(t, t, u));
+	emit(g, OR(acc, acc, t));
+	emit(g, LUI(t, 0x80008000));
+	emit(g, AND(acc, acc, t));
+	*fail = g->p;
+	emit(g, BNE(acc, X0, 0));
+}
+
+/* vector_small() for the vector at base + off (3 words): each in
+   [-2^30, 2^30), else a branch to fail. Uses acc, t, u. */
+static cold_gen void range_vector(struct gen *g, int base, int off, int acc, int t, int u, u8 **fail)
+{
+	emit(g, LUI(u, 0x40000000));
+	emit(g, LW(acc, base, off));
+	emit(g, ADD(acc, acc, u));
+	for (int w = 1; w < 3; w++) {
+		emit(g, LW(t, base, off + 4 * w));
+		emit(g, ADD(t, t, u));
+		emit(g, OR(acc, acc, t));
+	}
+	*fail = g->p;
+	emit(g, BLT(acc, X0, 0));
+}
+
+#define RTPS_BR_MAX	8
+
+/* RTPS with sf = 1 and lm = 0 as rv32rec_gte.c's rtps_lm0(), on registers
+   outside the pool (x7, x8, x10, x11, x14, x15, x28, x29), with the
+   known ranges of the rotation matrix and TR, OF and DQ (byte 0 of
+   rv32rec_gte_known, 0xf; OF and DQ set here). The straight path takes
+   no clamp but IR3 and IR0, H < 2 SZ3 and Q < 2^16: then OF + IR Q
+   (|IR Q| < 2^31) overflows 32 bits only far outside the SX, SY range
+   and MAC0 = DQB + DQA Q does not overflow. Cold paths: SZ3 and IR3 clamps, H >= 2 SZ3,
+   IR1, IR2 clamps, and the SX, SY and MAC0 step in 64 bits. The known
+   ranges out call the handler with the pool saved, before any output is
+   written. */
+static cold_gen void emit_rtps(struct gen *g, const struct rv32rec_env *env)
+{
+	/* divtab - 0x100, indexed by (d + 0x40) >> 7 in [0x100, 0x200] */
+	u32 tab = (u32)env->gte_divtab - 0x100;
+	s32 tlo = (s32)(tab << 20) >> 20;
+	u8 *cold, *ranged, *to_c[RTPS_BR_MAX], *to_g[RTPS_BR_MAX];
+	u8 *sz_cold, *ovf, *divide, *sz_fifo;
+	unsigned nc = 0, ng = 0;
+
+	emit(g, LBU(X29, SP, KNOWN_SP));
+	emit(g, ADDI(X10, X29, -(0xf | RV32REC_GTE_Q)));
+	cold = g->p;
 	emit(g, BNE(X10, X0, 0));
-	emit(g, LW(X10, S0, CC(24)));
-	emit(g, MUL(X11, X5, X17));
-	emit(g, LW(X31, S0, CC(25)));
-	emit(g, MUL(X30, X6, X17));
-	emit(g, ADD(X12, X10, X11));
-	emit(g, XOR(X10, X12, X10));
-	emit(g, XOR(X11, X12, X11));
-	emit(g, AND(X10, X10, X11));
-	s64[1] = g->p;
-	emit(g, BLT(X10, X0, 0));
-	emit(g, ADD(X10, X31, X30));
-	emit(g, XOR(X31, X10, X31));
-	emit(g, XOR(X30, X10, X30));
-	emit(g, AND(X31, X31, X30));
-	s64[2] = g->p;
-	emit(g, BLT(X31, X0, 0));
-	emit(g, SRAI(X12, X12, 16));
-	emit(g, SRAI(X31, X10, 16));
-	sdone = g->p;
-	/* SX (t5), SY (a2): [-0x400, 0x3ff], bits 14, 13; SXY in t5 */
-	emit(g, ADDI(X10, X0, 0x3ff));
-	emit(g, ADDI(X11, X0, -0x400));
-	rtps_clamp(g, X30, X12, X10, X11, X12, 14);
-	rtps_clamp(g, X12, X31, X10, X11, X31, 13);
-	emit(g, ZEXT_H(X30, X30));
-	emit(g, SLLI(X12, X12, 16));
-	emit(g, OR(X30, X30, X12));
-	/* The SZ and SXY FIFOs */
-	emit(g, LHU(X10, S0, CD(17)));
-	emit(g, LHU(X11, S0, CD(18)));
-	emit(g, LHU(X12, S0, CD(19)));
-	emit(g, SH(X10, S0, CD(16)));
-	emit(g, SH(X11, S0, CD(17)));
-	emit(g, SH(X12, S0, CD(18)));
-	emit(g, SH(X7, S0, CD(19)));
-	emit(g, LW(X10, S0, CD(13)));
-	emit(g, LW(X11, S0, CD(14)));
-	emit(g, SW(X10, S0, CD(12)));
-	emit(g, SW(X11, S0, CD(13)));
-	emit(g, SW(X30, S0, CD(14)));
-	/* MAC0 (t6), MAC0 >> 12 (a0) = DQB + DQA Q */
-	emit(g, LH(X10, S0, CC(27)));
-	emit(g, LW(X11, S0, CC(28)));
-	emit(g, MUL(X12, X10, X17));
-	emit(g, SRLI(X7, X17, 16));
-	m64[0] = g->p;
+	ranged = g->p;
+	/* MAC1-3 (x28, x29, x14) = TR + (R V0 >> 12): XACC rows */
+	emit(g, ADDI(X8, S0, CD(0)));
+	emit32(g, PIE_VLD_L64_IP(7, X8, 0));
+	emit(g, ADDI(X15, X0, 12));
+	for (int row = 0; row < 3; row++) {
+		int mac = row == 0 ? X28 : row == 1 ? X29 : X14;
+
+		emit32(g, PIE_ZERO_XACC);
+		emit32(g, PIE_VMULAS_XACC(4 + row, 7));
+		emit32(g, PIE_SRS_XACC(mac, X15));
+		emit(g, LW(X10, S0, CC(5 + row)));
+		emit(g, ADD(mac, mac, X10));
+	}
+	emit(g, SW(X28, S0, CD(25)));
+	emit(g, SW(X29, S0, CD(26)));
+	emit(g, SW(X14, S0, CD(27)));
+	/* IR1, IR2 = MAC1, MAC2 in s16; SZ3 = MAC3 in [0, 0xffff] */
+	/* (scratch in x10, x11 for 16-bit forms) */
+	emit(g, LUI(X15, 0x8000));
+	emit(g, ADD(X10, X28, X15));
+	emit(g, ADD(X11, X29, X15));
+	emit(g, OR(X10, X10, X11));
+	emit(g, OR(X10, X10, X14));
+	emit(g, SRLI(X10, X10, 16));
+	sz_cold = g->p;
+	emit(g, BNE(X10, X0, 0));
+	emit(g, SH(X28, S0, CD(9)));
+	emit(g, SH(X29, S0, CD(10)));
+	/* IR3 = min(MAC3, 0x7fff); FLAG (x15) bit 22 above */
+	emit(g, ADDI(X15, X15, -1));
+	emit(g, MIN(X7, X14, X15));
+	emit(g, SH(X7, S0, CD(11)));
+	emit(g, SRLI(X15, X14, 15));
+	emit(g, SLLI(X15, X15, 22));
+	/* Q (x10): gte.c divide() in x7, x8, x10, x11; x28, x29 keep IR1,
+	   IR2. With c = clz(SZ3), H < 2 SZ3: n = H << (c - 1) < 2^32, d = SZ3
+	   << (c - 16), seed u from divtab - 0x100 at (d + 0x40) >> 7, e =
+	   (0x2000080 - u d) >> 8, r = (u e + 0x80) >> 8; then n 2r =
+	   (H << (c - 16)) r 2^16, so Q = its high word plus bit 31 of the low
+	   word (gte_divider.c's rounding). */
+	divide = g->p;
+	emit(g, LHU(X7, S0, CC(26)));
+	emit(g, SLLI(X10, X14, 1));
+	ovf = g->p;
+	emit(g, BGEU(X7, X10, 0));
+	emit(g, CLZ(X10, X14));
+	emit(g, ADDI(X8, X10, -1));
+	emit(g, SLL(X7, X7, X8));
+	emit(g, ADDI(X10, X10, -16));
+	emit(g, SLL(X11, X14, X10));
+	emit(g, ADDI(X10, X11, 0x40));
+	emit(g, SRLI(X10, X10, 7));
+	emit(g, LUI(X8, tab - (u32)tlo));
+	emit(g, ADD(X10, X10, X8));
+	emit(g, LBU(X10, X10, tlo));
+	emit(g, ADDI(X10, X10, 0x101));
+	emit(g, MUL(X11, X11, X10));
+	emit(g, LW(X8, SP, UNR_SP));
+	emit(g, SUB(X11, X8, X11));
+	emit(g, SRLI(X11, X11, 8));
+	emit(g, MUL(X11, X11, X10));
+	emit(g, ADDI(X11, X11, 0x80));
+	emit(g, SRLI(X11, X11, 8));
+	emit(g, SLLI(X11, X11, 1));
+	emit(g, MUL(X8, X7, X11));
+	emit(g, MULHU(X10, X7, X11));
+	emit(g, SRLI(X8, X8, 31));
+	emit(g, ADD(X10, X10, X8));
+	emit(g, SRLI(X11, X10, 16));
+	to_g[ng++] = g->p;
+	emit(g, BNE(X11, X0, 0));
+	/* SX, SY = (OF + IR Q) >> 16 in [-0x400, 0x3ff]: SXY (x28) */
+	emit(g, MUL(X28, X28, X10));
+	emit(g, MUL(X29, X29, X10));
+	emit(g, LW(X7, S0, CC(24)));
+	emit(g, ADD(X28, X28, X7));
+	emit(g, LW(X7, S0, CC(25)));
+	emit(g, ADD(X29, X29, X7));
+	emit(g, SRAI(X28, X28, 16));
+	emit(g, SRAI(X29, X29, 16));
+	emit(g, ADDI(X7, X28, 0x400));
+	emit(g, ADDI(X11, X29, 0x400));
+	emit(g, OR(X7, X7, X11));
+	emit(g, SRLI(X7, X7, 11));
+	to_g[ng++] = g->p;
 	emit(g, BNE(X7, X0, 0));
-	emit(g, ADD(X31, X11, X12));
-	emit(g, XOR(X7, X31, X11));
-	emit(g, XOR(X12, X31, X12));
-	emit(g, AND(X7, X7, X12));
-	m64[1] = g->p;
-	emit(g, BLT(X7, X0, 0));
-	emit(g, SRAI(X10, X31, 12));
-	mdone = g->p;
-	/* MAC1-3, IR1-3, MAC0, IR0 ([0, 0x1000], bit 12), FLAG */
-	emit(g, SW(X13, S0, CD(25)));
-	emit(g, SW(X14, S0, CD(26)));
-	emit(g, SW(X15, S0, CD(27)));
-	emit(g, SH(X5, S0, CD(9)));
-	emit(g, SH(X6, S0, CD(10)));
-	emit(g, MIN(X11, X15, X28));
-	emit(g, MAX(X11, X11, X29));
-	emit(g, SH(X11, S0, CD(11)));
-	emit(g, SW(X31, S0, CD(24)));
+	/* MAC0 (x8) = DQB + DQA Q (bit 7: no overflow); IR0 in [0, 0x1000],
+	   bit 12. Bits 22 and 12 do not set bit 31. x28, x29 keep SX2, SY2. */
+	emit(g, LH(X7, S0, CC(27)));
+	emit(g, LW(X11, S0, CC(28)));
+	emit(g, MUL(X7, X7, X10));
+	emit(g, ADD(X8, X11, X7));
+	emit(g, SW(X8, S0, CD(24)));
+	emit(g, SRAI(X8, X8, 12));
 	emit(g, LUI(X11, 0x1000));
-	rtps_clamp(g, X12, X10, X11, X0, X10, 12);
-	emit(g, SH(X12, S0, CD(8)));
-	emit(g, LUI(X10, 0x7f87e000));
-	emit(g, AND(X10, X16, X10));
-	emit(g, SNEZ(X10, X10));
-	emit(g, SLLI(X10, X10, 31));
-	emit(g, OR(X16, X16, X10));
-	emit(g, SW(X16, S0, CC(31)));
+	emit(g, MIN(X7, X8, X11));
+	emit(g, MAX(X7, X7, X0));
+	emit(g, SLTU(X11, X11, X8));
+	emit(g, SLLI(X11, X11, 12));
+	emit(g, OR(X15, X15, X11));
+	emit(g, SH(X7, S0, CD(8)));
+	/* The SXY and SZ FIFOs, FLAG */
+	emit(g, LW(X7, S0, CD(13)));
+	emit(g, LW(X10, S0, CD(14)));
+	emit(g, SW(X7, S0, CD(12)));
+	emit(g, SW(X10, S0, CD(13)));
+	emit(g, SH(X28, S0, CD(14)));
+	emit(g, SH(X29, S0, CD(14) + 2));
+	sz_fifo = g->p;
+	emit(g, LHU(X7, S0, CD(17)));
+	emit(g, LHU(X10, S0, CD(18)));
+	emit(g, LHU(X11, S0, CD(19)));
+	emit(g, SH(X7, S0, CD(16)));
+	emit(g, SH(X10, S0, CD(17)));
+	emit(g, SH(X11, S0, CD(18)));
+	emit(g, SH(X14, S0, CD(19)));
+	emit(g, SW(X15, S0, CC(31)));
+	emit(g, LUI(X7, SPAD_TAG));
 	emit(g, JALR(X0, RA, 0));
+	/* Known ranges missing: the rows into q4-q6, the rotation matrix and
+	   TR (bits 0, 1) as rv32rec_gte.c checks them, then OFX, OFY, DQB and
+	   DQA (bits 2, 3) and the rows (RV32REC_GTE_Q) */
+	patch(cold, g->p);
+	pie_rows(g);
+	emit(g, ANDI(X10, X29, 3));
+	emit(g, XORI(X10, X10, 3));
+	u8 *have = g->p;
+	emit(g, BEQ(X10, X0, 0));
+	range_matrix(g, S0, CC(0), X10, X11, X7, &to_c[nc++]);
+	range_vector(g, S0, CC(5), X10, X11, X7, &to_c[nc++]);
+	emit(g, ORI(X29, X29, 3));
+	patch(have, g->p);
+	emit(g, LUI(X7, 0x40000000));
+	emit(g, LW(X10, S0, CC(24)));
+	emit(g, ADD(X10, X10, X7));
+	emit(g, LW(X11, S0, CC(25)));
+	emit(g, ADD(X11, X11, X7));
+	emit(g, OR(X10, X10, X11));
+	emit(g, LW(X11, S0, CC(28)));
+	emit(g, ADD(X11, X11, X7));
+	emit(g, OR(X10, X10, X11));
+	emit(g, LH(X11, S0, CC(27)));
+	emit(g, SLLI(X11, X11, 16));
+	emit(g, ADD(X11, X11, X7));
+	emit(g, OR(X10, X10, X11));
+	to_c[nc++] = g->p;
+	emit(g, BLT(X10, X0, 0));
+	emit(g, ORI(X29, X29, 0xc | RV32REC_GTE_Q));
+	emit(g, SB(X29, SP, KNOWN_SP));
+	emit(g, JAL(X0, (s32)(ranged - g->p)));
+	/* SZ3 = MAC3 clamped to [0, 0xffff] (bits 18, 31); IR3 = MAC3
+	   clamped to s16, bit 22; IR1, IR2 out of s16 below */
+	patch(sz_cold, g->p);
+	emit(g, ADD(X7, X28, X15));
+	emit(g, ADD(X10, X29, X15));
+	emit(g, OR(X7, X7, X10));
+	emit(g, SRLI(X7, X7, 16));
+	u8 *ir_cold = g->p;
+	emit(g, BNE(X7, X0, 0));
+	emit(g, SH(X28, S0, CD(9)));
+	emit(g, SH(X29, S0, CD(10)));
+	emit(g, ADDI(X7, X15, -1));
+	emit(g, MIN(X10, X14, X7));
+	emit(g, SUB(X11, X0, X15));
+	emit(g, MAX(X10, X10, X11));
+	emit(g, SH(X10, S0, CD(11)));
+	emit(g, XOR(X10, X10, X14));
+	emit(g, SNEZ(X10, X10));
+	emit(g, SLLI(X15, X10, 22));
+	emit(g, SRAI(X10, X14, 31));
+	emit(g, XORI(X10, X10, -1));
+	emit(g, ZEXT_H(X14, X10));
+	emit(g, LUI(X10, 1u << 31 | 1u << 18));
+	emit(g, OR(X15, X15, X10));
+	emit(g, JAL(X0, (s32)(divide - g->p)));
+	/* IR1-3 clamped to s16 (bits 24, 23, 22), SZ3 to [0, 0xffff] (bit
+	   18); FLAG (x28) with bit 31 */
+	patch(ir_cold, g->p);
+	emit(g, ADDI(X7, X15, -1));
+	emit(g, SUB(X11, X0, X15));
+	for (int i = 0; i < 3; i++) {
+		int mac = i == 0 ? X28 : i == 1 ? X29 : X14, t = i == 0 ? X28 : X29;
+
+		emit(g, MIN(X10, mac, X7));
+		emit(g, MAX(X10, X10, X11));
+		emit(g, SH(X10, S0, CD(9 + i)));
+		emit(g, XOR(t, X10, mac));
+		emit(g, SNEZ(t, t));
+		emit(g, SLLI(t, t, 24 - i));
+		if (i)
+			emit(g, OR(X28, X28, t));
+	}
+	li(g, X7, 0xffff);
+	emit(g, MIN(X10, X14, X7));
+	emit(g, MAX(X10, X10, X0));
+	emit(g, XOR(X29, X10, X14));
+	emit(g, SNEZ(X29, X29));
+	emit(g, SLLI(X29, X29, 18));
+	emit(g, OR(X28, X28, X29));
+	emit(g, ADDI(X14, X10, 0));
+	emit(g, LUI(X7, 0x7f87e000));
+	emit(g, AND(X7, X28, X7));
+	emit(g, SNEZ(X7, X7));
+	emit(g, SLLI(X7, X7, 31));
+	emit(g, OR(X15, X28, X7));
+	/* The divide path takes IR1, IR2 in x28, x29 */
+	emit(g, LH(X28, S0, CD(9)));
+	emit(g, LH(X29, S0, CD(10)));
+	emit(g, JAL(X0, (s32)(divide - g->p)));
 	/* H >= 2 SZ3: Q = 0x1ffff, bit 17 */
 	patch(ovf, g->p);
-	li(g, X17, 0x1ffff);
-	emit(g, LUI(X31, 1u << 17));
-	emit(g, OR(X16, X16, X31));
-	emit(g, JAL(X0, (s32)(qdone - g->p)));
-	/* SX, SY from 64-bit sums, with the MAC0 flags */
-	for (int k = 0; k < 3; k++)
-		patch(s64[k], g->p);
-	emit(g, LW(X10, S0, CC(24)));
-	rtps_mac64(g, X12, X5, X17, X10, X11, X31, X30, 16);
-	emit(g, LW(X10, S0, CC(25)));
-	rtps_mac64(g, X10, X6, X17, X10, X11, X31, X30, 16);
-	emit(g, ADDI(X31, X10, 0));
-	emit(g, JAL(X0, (s32)(sdone - g->p)));
-	/* MAC0 from a 64-bit sum */
-	patch(m64[0], g->p);
-	patch(m64[1], g->p);
-	emit(g, MUL(X12, X10, X17));
-	emit(g, MULH(X7, X10, X17));
-	emit(g, ADD(X12, X12, X11));
-	emit(g, SLTU(X31, X12, X11));
-	emit(g, ADD(X7, X7, X31));
-	emit(g, SRAI(X31, X11, 31));
-	emit(g, ADD(X7, X7, X31));
-	emit(g, SRAI(X31, X12, 31));
-	{
-		u8 *fits = g->p;
-
-		emit(g, BEQ(X31, X7, 0));
-		emit(g, SRLI(X31, X7, 31));
-		emit(g, LUI(X11, 1u << 16));
-		emit(g, SRL(X11, X11, X31));
-		emit(g, OR(X16, X16, X11));
-		patch(fits, g->p);
+	emit(g, LUI(X7, 1u << 17));
+	emit(g, OR(X15, X15, X7));
+	emit(g, ADDI(X10, X7, -1));
+	u8 *qset = g->p;
+	emit(g, JAL(X0, 0));
+	/* SX, SY and MAC0 in 64 bits (Q <= 0x1ffff): MAC0 flags bits 16, 15;
+	   SX, SY clamps bits 14, 13; IR0 bit 12; then bit 31 */
+	while (ng)
+		patch(to_g[--ng], g->p);
+	emit(g, LUI(X7, 0x20000));
+	emit(g, ADDI(X7, X7, -1));
+	emit(g, MIN(X10, X10, X7));
+	patch(qset, g->p);
+	emit(g, LW(X7, S0, CD(13)));
+	emit(g, LW(X11, S0, CD(14)));
+	emit(g, SW(X7, S0, CD(12)));
+	emit(g, SW(X11, S0, CD(13)));
+	u8 *wide[3], *join[3];
+	for (int i = 0; i < 3; i++) {
+		/* x29:x28 = OF + IR Q (SX, SY), DQB + DQA Q (MAC0) */
+		if (i < 2) {
+			emit(g, LH(X28, S0, CD(9 + i)));
+			emit(g, LW(X7, S0, CC(24 + i)));
+		} else {
+			emit(g, LH(X28, S0, CC(27)));
+			emit(g, LW(X7, S0, CC(28)));
+		}
+		emit(g, MULH(X29, X28, X10));
+		emit(g, MUL(X28, X28, X10));
+		emit(g, ADD(X28, X28, X7));
+		emit(g, SLTU(X11, X28, X7));
+		emit(g, ADD(X29, X29, X11));
+		emit(g, SRAI(X7, X7, 31));
+		emit(g, ADD(X29, X29, X7));
+		/* Within 32 bits (x29 = sign of x28) the shift is one srai;
+		   else the flag and the 64-bit shift out of line */
+		if (i == 2)
+			emit(g, SW(X28, S0, CD(24)));
+		emit(g, SRAI(X11, X28, 31));
+		wide[i] = g->p;
+		emit(g, BNE(X11, X29, 0));
+		emit(g, SRAI(X28, X28, i < 2 ? 16 : 12));
+		join[i] = g->p;
+		if (i < 2) {
+			emit(g, ADDI(X7, X0, 0x3ff));
+			emit(g, MIN(X11, X28, X7));
+			emit(g, ADDI(X7, X0, -0x400));
+			emit(g, MAX(X11, X11, X7));
+			emit(g, SH(X11, S0, CD(14) + 2 * i));
+			emit(g, XOR(X7, X11, X28));
+			emit(g, SNEZ(X7, X7));
+			emit(g, SLLI(X7, X7, 14 - i));
+			emit(g, OR(X15, X15, X7));
+		} else {
+			emit(g, LUI(X11, 0x1000));
+			emit(g, MIN(X7, X28, X11));
+			emit(g, MAX(X7, X7, X0));
+			emit(g, SH(X7, S0, CD(8)));
+			emit(g, XOR(X7, X7, X28));
+			emit(g, SNEZ(X7, X7));
+			emit(g, SLLI(X7, X7, 12));
+			emit(g, OR(X15, X15, X7));
+		}
 	}
-	emit(g, ADDI(X31, X12, 0));
-	emit(g, SRLI(X10, X12, 12));
-	emit(g, SLLI(X11, X7, 20));
-	emit(g, OR(X10, X10, X11));
-	emit(g, JAL(X0, (s32)(mdone - g->p)));
-	/* The handler */
-	patch(slow, g->p);
-	emit(g, ADDI(SP, SP, -16));
+	emit(g, LUI(X7, 0x7f87e000));
+	emit(g, AND(X7, X15, X7));
+	emit(g, SNEZ(X7, X7));
+	emit(g, SLLI(X7, X7, 31));
+	emit(g, OR(X15, X15, X7));
+	emit(g, JAL(X0, (s32)(sz_fifo - g->p)));
+	/* Out of 32 bits: bit 16 (positive) or 15, x29:x28 >> 16 (12) */
+	for (int i = 0; i < 3; i++) {
+		int sh = i < 2 ? 16 : 12;
+
+		patch(wide[i], g->p);
+		emit(g, SRLI(X11, X29, 31));
+		emit(g, LUI(X7, 1u << 16));
+		emit(g, SRL(X7, X7, X11));
+		emit(g, OR(X15, X15, X7));
+		emit(g, SRLI(X28, X28, sh));
+		emit(g, SLLI(X29, X29, 32 - sh));
+		emit(g, OR(X28, X28, X29));
+		emit(g, JAL(X0, (s32)(join[i] - g->p)));
+	}
+	/* The handler with the pool and ra saved */
+	while (nc)
+		patch(to_c[--nc], g->p);
+	sp_move(g, -48);
 	emit(g, SW(RA, SP, 0));
+	for (unsigned k = 0; k < sizeof(pool); k++)
+		emit(g, SW(pool[k], SP, 4 + 4 * k));
 	emit(g, ADDI(X10, S0, OFF(CP2)));
 	li(g, X11, 0x4a080001);
-	li(g, X5, env->gte_handler(0x4a080001));
-	emit(g, JALR(RA, X5, 0));
+	li(g, X7, env->gte_handler(0x4a080001));
+	c_call(g, X7);
 	emit(g, LW(RA, SP, 0));
-	emit(g, ADDI(SP, SP, 16));
+	for (unsigned k = 0; k < sizeof(pool); k++)
+		emit(g, LW(pool[k], SP, 4 + 4 * k));
+	sp_move(g, 48);
 	emit(g, JALR(X0, RA, 0));
 }
 
 #undef CD
 #undef CC
 
-size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
+/* RTPT with sf = 1 (rv32rec_gte.c rtpt()): each vertex as the fast RTPS
+   path (no clamp but IR3 and IR0, H < 2 SZ3, Q < 2^16, no MAC overflow,
+   known ranges as RTPS). Inputs are written last (SZ3 FIFO slot 19 and
+   SXY2 after the third vertex), so any other case runs gte.c's handler
+   from the start; the call clobbers the pool. lm = 1 clamps IR1-3 at 0. */
+static cold_gen void emit_rtpt(struct gen *g, struct rv32rec_env *env, u32 addr, u8 *base, int lm)
+{
+	/* divtab - 0x100, as the RTPS routine */
+	u32 tab = (u32)env->gte_divtab - 0x100;
+	s32 tlo = (s32)(tab << 20) >> 20;
+	u32 code = 0x4a280030 | (u32)lm << 10;
+	u8 *fail[24];
+	unsigned nfail = 0;
+
+	env->rtpt[lm] = addr + (u32)(g->p - base);
+	emit(g, LBU(X29, SP, KNOWN_SP));
+	emit(g, ADDI(X10, X29, -(0xf | RV32REC_GTE_Q)));
+	u8 *cold = g->p, *ranged;
+	emit(g, BNE(X10, X0, 0));
+	ranged = g->p;
+	/* The call empties the pool: FLAG (x5; the OR of MAC3 until the end),
+	   TR (x6, x12, x13), H (x16),
+	   OFX, OFY (x17, x30) stay in registers. */
+	emit(g, LW(X6, S0, OFF(CP2C.r[5])));
+	emit(g, LW(X12, S0, OFF(CP2C.r[6])));
+	emit(g, LW(X13, S0, OFF(CP2C.r[7])));
+	emit(g, LHU(X16, S0, OFF(CP2C.r[26])));
+	emit(g, LW(X17, S0, OFF(CP2C.r[24])));
+	emit(g, LW(X30, S0, OFF(CP2C.r[25])));
+	/* V of each vertex (x31, PIE base register) */
+	emit(g, ADDI(X31, S0, OFF(CP2D.r[0])));
+	/* The divide's constant (x8) */
+	emit(g, LW(X8, SP, UNR_SP));
+	for (int v = 0; v < 3; v++) {
+		/* MAC1-3 (x28, x29, x14) = TR + (R V >> 12): XACC rows, shift 12 in x10 */
+		emit32(g, PIE_VLD_L64_IP(7, X31, 8));
+		emit(g, ADDI(X10, X0, 12));
+		for (int row = 0; row < 3; row++) {
+			int mac = row == 0 ? X28 : row == 1 ? X29 : X14;
+
+			emit32(g, PIE_ZERO_XACC);
+			emit32(g, PIE_VMULAS_XACC(4 + row, 7));
+			emit32(g, PIE_SRS_XACC(mac, X10));
+			emit(g, ADD(mac, mac, row == 0 ? X6 : row == 1 ? X12 : X13));
+		}
+		/* MAC1-3 and IR3 are outputs of the last vertex only; a fail
+		   path runs the handler from the inputs. */
+		if (v == 2) {
+			emit(g, SW(X28, S0, OFF(CP2D.r[25])));
+			emit(g, SW(X29, S0, OFF(CP2D.r[26])));
+			emit(g, SW(X14, S0, OFF(CP2D.r[27])));
+		}
+		/* IR1, IR2 = MAC1, MAC2 in range (lm = 1: [0, 0x7fff]); SZ3 = MAC3 in
+		   [0, 0xffff] */
+		if (lm) {
+			emit(g, OR(X7, X28, X29));
+			emit(g, SRLI(X7, X7, 15));
+			emit(g, SRLI(X10, X14, 16));
+			emit(g, OR(X7, X7, X10));
+		} else {
+			emit(g, LUI(X7, 0x8000));
+			emit(g, ADD(X10, X28, X7));
+			emit(g, ADD(X7, X29, X7));
+			emit(g, OR(X7, X7, X10));
+			emit(g, OR(X7, X7, X14));
+			emit(g, SRLI(X7, X7, 16));
+		}
+		fail[nfail++] = g->p;
+		emit(g, BNE(X7, X0, 0));
+		/* IR1-3 are outputs of the last vertex only: IR1, IR2 = MAC1,
+		   MAC2 (x28, x29 kept), IR3 = min(MAC3, 0x7fff) (MAC3 >= 0) */
+		if (v == 2) {
+			emit(g, SH(X28, S0, OFF(CP2D.r[9])));
+			emit(g, SH(X29, S0, OFF(CP2D.r[10])));
+			emit(g, LUI(X7, 0x8000));
+			emit(g, ADDI(X7, X7, -1));
+			emit(g, MIN(X10, X14, X7));
+			emit(g, SH(X10, S0, OFF(CP2D.r[11])));
+		}
+		/* FLAG bit 22: MAC3 >= 0x8000 for some vertex, from the OR */
+		if (v == 0)
+			emit(g, ADDI(X5, X14, 0));
+		else
+			emit(g, OR(X5, X5, X14));
+		/* Q (x10), as the RTPS routine */
+		emit(g, SLLI(X10, X14, 1));
+		fail[nfail++] = g->p;
+		emit(g, BGEU(X16, X10, 0));
+		emit(g, CLZ(X10, X14));
+		emit(g, ADDI(X11, X10, -1));
+		emit(g, SLL(X7, X16, X11));
+		emit(g, ADDI(X10, X10, -16));
+		emit(g, SLL(X11, X14, X10));
+		emit(g, ADDI(X10, X11, 0x40));
+		emit(g, SRLI(X10, X10, 7));
+		emit(g, LUI(X15, tab - (u32)tlo));
+		emit(g, ADD(X10, X10, X15));
+		emit(g, LBU(X10, X10, tlo));
+		emit(g, ADDI(X10, X10, 0x101));
+		emit(g, MUL(X15, X10, X11));
+		emit(g, SUB(X15, X8, X15));
+		emit(g, SRLI(X15, X15, 8));
+		emit(g, MUL(X15, X10, X15));
+		emit(g, ADDI(X15, X15, 0x80));
+		emit(g, SRLI(X15, X15, 8));
+		emit(g, SLLI(X15, X15, 1));
+		emit(g, MUL(X11, X7, X15));
+		emit(g, MULHU(X10, X7, X15));
+		emit(g, SRLI(X11, X11, 31));
+		emit(g, ADD(X10, X10, X11));
+		emit(g, SRLI(X11, X10, 16));
+		fail[nfail++] = g->p;
+		emit(g, BNE(X11, X0, 0));
+		/* SX, SY (x28, x29) in [-0x400, 0x3ff] */
+		emit(g, MUL(X28, X28, X10));
+		emit(g, MUL(X29, X29, X10));
+		emit(g, ADD(X28, X28, X17));
+		emit(g, ADD(X29, X29, X30));
+		emit(g, SRAI(X28, X28, 16));
+		emit(g, SRAI(X29, X29, 16));
+		emit(g, ADDI(X7, X28, 0x400));
+		emit(g, ADDI(X11, X29, 0x400));
+		emit(g, OR(X7, X7, X11));
+		emit(g, SRLI(X7, X7, 11));
+		fail[nfail++] = g->p;
+		emit(g, BNE(X7, X0, 0));
+		if (v < 2) {
+			/* Outputs only: SZ slots 17, 18 and SXY0, SXY1 */
+			emit(g, SH(X14, S0, OFF(CP2D.r[17 + v])));
+			emit(g, SH(X28, S0, OFF(CP2D.r[12 + v])));
+			emit(g, SH(X29, S0, OFF(CP2D.r[12 + v]) + 2));
+		}
+	}
+	/* MAC0 (x15) = DQB + DQA Q of the last vertex (bit 7: no overflow);
+	   IR0 in [0, 0x1000], bit 12 */
+	emit(g, LH(X7, S0, OFF(CP2C.r[27])));
+	emit(g, LW(X11, S0, OFF(CP2C.r[28])));
+	emit(g, MUL(X7, X7, X10));
+	emit(g, ADD(X15, X11, X7));
+	/* All in range: the inputs now (SZ0 = SZ3, then SZ3, SXY2) */
+	emit(g, LHU(X7, S0, OFF(CP2D.r[19])));
+	emit(g, SH(X7, S0, OFF(CP2D.r[16])));
+	emit(g, SH(X14, S0, OFF(CP2D.r[19])));
+	emit(g, SH(X28, S0, OFF(CP2D.r[14])));
+	emit(g, SH(X29, S0, OFF(CP2D.r[14]) + 2));
+	emit(g, SW(X15, S0, OFF(CP2D.r[24])));
+	emit(g, SRAI(X15, X15, 12));
+	emit(g, LUI(X11, 0x1000));
+	emit(g, MIN(X7, X15, X11));
+	emit(g, MAX(X7, X7, X0));
+	emit(g, SLTU(X11, X11, X15));
+	emit(g, SLLI(X11, X11, 12));
+	emit(g, SH(X7, S0, OFF(CP2D.r[8])));
+	/* bit 22 from the OR of MAC3 (each in [0, 0xffff]) */
+	emit(g, SRLI(X5, X5, 15));
+	emit(g, SLLI(X5, X5, 22));
+	emit(g, OR(X5, X5, X11));
+	emit(g, SW(X5, S0, OFF(CP2C.r[31])));
+	emit(g, LUI(X7, SPAD_TAG));
+	emit(g, JALR(X0, RA, 0));
+	/* Known ranges missing: as the RTPS routine */
+	patch(cold, g->p);
+	pie_rows(g);
+	emit(g, ANDI(X10, X29, 3));
+	emit(g, XORI(X10, X10, 3));
+	u8 *have = g->p;
+	emit(g, BEQ(X10, X0, 0));
+	range_matrix(g, S0, OFF(CP2C.r[0]), X10, X11, X7, &fail[nfail++]);
+	range_vector(g, S0, OFF(CP2C.r[5]), X10, X11, X7, &fail[nfail++]);
+	emit(g, ORI(X29, X29, 3));
+	patch(have, g->p);
+	emit(g, LUI(X7, 0x40000000));
+	emit(g, LW(X10, S0, OFF(CP2C.r[24])));
+	emit(g, ADD(X10, X10, X7));
+	emit(g, LW(X11, S0, OFF(CP2C.r[25])));
+	emit(g, ADD(X11, X11, X7));
+	emit(g, OR(X10, X10, X11));
+	emit(g, LW(X11, S0, OFF(CP2C.r[28])));
+	emit(g, ADD(X11, X11, X7));
+	emit(g, OR(X10, X10, X11));
+	emit(g, LH(X11, S0, OFF(CP2C.r[27])));
+	emit(g, SLLI(X11, X11, 16));
+	emit(g, ADD(X11, X11, X7));
+	emit(g, OR(X10, X10, X11));
+	fail[nfail++] = g->p;
+	emit(g, BLT(X10, X0, 0));
+	emit(g, ORI(X29, X29, 0xc | RV32REC_GTE_Q));
+	emit(g, SB(X29, SP, KNOWN_SP));
+	emit(g, JAL(X0, (s32)(ranged - g->p)));
+	/* Anything else, also the ranges: gte.c's handler from the start
+	   (rv32rec_gte.c's checks the ranges), ra saved */
+	while (nfail)
+		patch(fail[--nfail], g->p);
+	sp_move(g, -16);
+	emit(g, SW(RA, SP, 0));
+	emit(g, ADDI(X10, S0, OFF(CP2)));
+	li(g, X11, code);
+	li(g, X7, env->gte_handler(code));
+	c_call(g, X7);
+	emit(g, LW(RA, SP, 0));
+	sp_move(g, 16);
+	emit(g, JALR(X0, RA, 0));
+}
+
+static cold_gen u8 *emit_mvmva_entry(struct gen *g, struct rv32rec_env *env, int ir)
+{
+	u8 *slow;
+
+	(void)env;
+	emit(g, LW(X8, SP, KNOWN_SP));
+	emit(g, AND(X8, X8, X14));
+	slow = g->p;
+	emit(g, BNE(X8, X14, 0));
+	emit(g, SW(X0, S0, OFF(CP2C.r[31])));
+	/* V (x8, x14, x29): IR1-3 words or V0-2 pairs */
+	emit(g, LH(X8, X29, 0));
+	emit(g, LH(X14, X29, ir ? 4 : 2));
+	emit(g, LH(X29, X29, ir ? 8 : 4));
+	return slow;
+}
+
+/* MVMVA with known ranges (the matrix and the translation, as
+   rv32rec_gte.c's mvmva()): rows in 32 bits, IR clamps in a cold tail
+   that sets FLAG bits there; FLAG starts at 0 (no MAC flag can be set).
+   Entries by sf, lm, cv = 3 and v = 3 (env->mvmva); arguments as there. Uses only
+   registers outside the pool; the handler path saves the pool. */
+static cold_gen void emit_mvmva(struct gen *g, struct rv32rec_env *env, u32 addr, u8 *base)
+{
+	u8 *sat[3], *back[3], *to_fix[16], *fix_fail[3], *slow, *at, *cut[3], *body[8];
+	unsigned nfix = 0;
+
+	/* Ranges out (the fix tail's failure, below; x7 = after the entry's
+	   call): the command (a1) from the body x7 is in (sf, lm), the
+	   site's pointers and x14, then gte.c's MVMVA, which takes any
+	   fields, with the pool and ra saved. First, so that the jump here
+	   is short. */
+	slow = g->p;
+	li(g, X11, 0x4a000012);
+	emit32(g, JAL(X8, 4));
+	at = g->p;
+	emit(g, SUB(X7, X7, X8));
+	emit(g, SRLI(X7, X7, 1));
+	/* sf: bodies 4-7; lm: bodies 2, 3, 6, 7 (bounds in halfwords,
+	   patched below) */
+	cut[0] = g->p;
+	emit32(g, SLTIU(X8, X7, 0));
+	cut[1] = g->p;
+	emit32(g, SLTIU(X15, X7, 0));
+	emit(g, XOR(X15, X15, X8));
+	emit(g, XORI(X8, X8, 1));
+	emit(g, SLLI(X8, X8, 19));
+	emit(g, OR(X11, X11, X8));
+	cut[2] = g->p;
+	emit32(g, SLTIU(X8, X7, 0));
+	emit(g, XORI(X8, X8, 1));
+	emit(g, OR(X15, X15, X8));
+	emit(g, SLLI(X15, X15, 10));
+	emit(g, OR(X11, X11, X15));
+	/* mx from the matrix (x28) */
+	emit(g, ADDI(X7, S0, OFF(CP2C.r[0])));
+	emit(g, SUB(X7, X28, X7));
+	emit(g, SLLI(X7, X7, 12));
+	emit(g, OR(X11, X11, X7));
+	/* v from the vector (x29): V0-V2 0-2, IR1 (word 9) past them 3 */
+	emit(g, ADDI(X7, S0, OFF(CP2D.r[0])));
+	emit(g, SUB(X7, X29, X7));
+	emit(g, SRLI(X7, X7, 3));
+	emit(g, ADDI(X8, X0, 3));
+	emit(g, MIN(X7, X7, X8));
+	emit(g, SLLI(X7, X7, 15));
+	emit(g, OR(X11, X11, X7));
+	/* cv from the vector bit in x14 (TR 0, BK 1), none: 3 */
+	emit(g, ANDI(X7, X14, RV32REC_GTE_VECTOR(0) | RV32REC_GTE_VECTOR(1)));
+	u8 *cv3 = g->p, *cv_done;
+	emit(g, BEQ(X7, X0, 0));
+	emit(g, SRLI(X7, X7, 9));
+	emit(g, SLLI(X7, X7, 13));
+	cv_done = g->p;
+	emit(g, JAL(X0, 0));
+	patch(cv3, g->p);
+	emit(g, LUI(X7, 3u << 13));
+	patch(cv_done, g->p);
+	emit(g, OR(X11, X11, X7));
+	sp_move(g, -48);
+	emit(g, SW(RA, SP, 0));
+	for (unsigned k = 0; k < sizeof(pool); k++)
+		emit(g, SW(pool[k], SP, 4 + 4 * k));
+	emit(g, ADDI(X10, S0, OFF(CP2)));
+	li(g, X15, env->gte_handler(0x4a000012 | 3u << 17));
+	c_call(g, X15);
+	emit(g, LW(RA, SP, 0));
+	for (unsigned k = 0; k < sizeof(pool); k++)
+		emit(g, LW(pool[k], SP, 4 + 4 * k));
+	sp_move(g, 48);
+	emit(g, JALR(X0, RA, 0));
+
+	for (int b = 0; b < 8; b++) {
+		int sf = b >> 2, lm = b >> 1 & 1, tr = !(b & 1);
+		u8 *to_rows;
+
+		body[b] = g->p;
+		/* The IR1-3 entry, then the V entry; then the rows */
+		u8 *cold[2];
+
+		env->mvmva[b << 1 | 1] = addr + (u32)(g->p - base);
+		cold[1] = emit_mvmva_entry(g, env, 1);
+		to_rows = g->p;
+		emit(g, JAL(X0, 0));
+		env->mvmva[b << 1] = addr + (u32)(g->p - base);
+		cold[0] = emit_mvmva_entry(g, env, 0);
+		patch(to_rows, g->p);
+		for (int r = 0; r < 3; r++) {
+			emit(g, LH(X11, X28, 6 * r));
+			emit(g, MUL(X11, X11, X8));
+			emit(g, LH(X15, X28, 6 * r + 2));
+			emit(g, MUL(X15, X15, X14));
+			emit(g, ADD(X11, X11, X15));
+			emit(g, LH(X15, X28, 6 * r + 4));
+			emit(g, MUL(X15, X15, X29));
+			emit(g, ADD(X11, X11, X15));
+			if (sf)
+				emit(g, SRAI(X11, X11, 12));
+			if (tr) {
+				emit(g, LW(X15, X10, 4 * r));
+				/* sf = 0: the low 32 bits of the 44-bit sum */
+				if (!sf)
+					emit(g, SLLI(X15, X15, 12));
+				emit(g, ADD(X11, X11, X15));
+			}
+			emit(g, SW(X11, S0, OFF(CP2D.r[25 + r])));
+			if (lm)
+				emit(g, SRLI(X15, X11, 15));
+			else {
+				emit(g, SEXT_H(X15, X11));
+				emit(g, XOR(X15, X15, X11));
+			}
+			sat[r] = g->p;
+			emit(g, BNE(X15, X0, 0));
+			emit(g, SH(X11, S0, OFF(CP2D.r[9 + r])));
+			back[r] = g->p;
+		}
+		emit(g, JALR(X0, RA, 0));
+		/* Ranges not known: checked in the shared tail, then on after the
+		   entry's check; out of range, the slow tail with x7 = the return
+		   address of this cold stub (its body gives sf and lm) */
+		for (int k = 0; k < 2; k++) {
+			u8 *after = cold[k] + 4;
+
+			patch(cold[k], g->p);
+			to_fix[nfix++] = g->p;
+			emit(g, JAL(X7, 0));
+			emit(g, LUI(X7, SPAD_TAG));
+			emit(g, JAL(X0, (s32)(after - g->p)));
+		}
+		/* IR r clamped to [lo, 0x7fff]; FLAG bit 24 - r (bit 31 for 24, 23) */
+		for (int r = 0; r < 3; r++) {
+			u8 *neg, *store;
+
+			patch(sat[r], g->p);
+			neg = g->p;
+			emit(g, BLT(X11, X0, 0));
+			li(g, X15, 0x7fff);
+			store = g->p;
+			emit(g, JAL(X0, 0));
+			patch(neg, g->p);
+			li(g, X15, lm ? 0 : (u32)-0x8000);
+			patch(store, g->p);
+			emit(g, SH(X15, S0, OFF(CP2D.r[9 + r])));
+			emit(g, LW(X15, S0, OFF(CP2C.r[31])));
+			emit(g, LUI(X11, (1u << (24 - r)) | (r < 2 ? 1u << 31 : 0)));
+			emit(g, OR(X15, X15, X11));
+			emit(g, SW(X15, S0, OFF(CP2C.r[31])));
+			emit(g, JAL(X0, (s32)(back[r] - g->p)));
+		}
+	}
+	/* The ranges the entry needs (x14): the matrix (x28) and, with a vector
+	   bit, the translation (x10), as rv32rec_gte.c; then the bits are
+	   known and the entry goes on (x7). x29 is kept. */
+	for (unsigned k = 0; k < nfix; k++)
+		patch(to_fix[k], g->p);
+	range_matrix(g, X28, 0, X11, X15, X8, &fix_fail[0]);
+	/* TR or BK (cv 0, 1) */
+	emit(g, ANDI(X15, X14, RV32REC_GTE_VECTOR(0) | RV32REC_GTE_VECTOR(1)));
+	u8 *no_vector = g->p;
+	emit(g, BEQ(X15, X0, 0));
+	range_vector(g, X10, 0, X11, X15, X8, &fix_fail[1]);
+	patch(no_vector, g->p);
+	emit(g, LW(X8, SP, KNOWN_SP));
+	emit(g, OR(X8, X8, X14));
+	emit(g, SW(X8, SP, KNOWN_SP));
+	emit(g, JALR(X0, X7, 0));
+	patch(fix_fail[0], g->p);
+	patch(fix_fail[1], g->p);
+	emit(g, JAL(X0, (s32)(slow - g->p)));
+	/* The body bounds, as halfwords from at */
+	if (!emit_over) {
+		static const u8 rd[3] = { X8, X15, X8 }, to[3] = { 4, 2, 6 };
+
+		for (int c = 0; c < 3; c++) {
+			assert(body[to[c]] - at < 4096);
+			write32(cut[c], SLTIU(rd[c], X7, (s32)(body[to[c]] - at) / 2));
+		}
+	}
+}
+
+
+/* DPCS with sf = 1 as gte.c: with FC known in [-2^30, 2^30) (vector 2 of
+   rv32rec_gte_known, checked and set here) the first MAC step has no
+   overflow and IR = FC - (C << 4), the second fits 32 bits. Registers
+   outside the pool only; without the range the handler, pool saved. */
+static cold_gen void emit_dpcs(struct gen *g, struct rv32rec_env *env, u32 addr, u8 *base, int lm)
+{
+	u32 code = 0x00080010 | (u32)lm << 10;
+	u8 *cold, *ranged, *fail;
+
+	env->dpcs[lm] = addr + (u32)(g->p - base);
+	emit(g, LBU(X29, SP, KNOWN_SP + 1));
+	emit(g, ANDI(X11, X29, RV32REC_GTE_VECTOR(2) >> 8));
+	cold = g->p;
+	emit(g, BEQ(X11, X0, 0));
+	ranged = g->p;
+	/* RGB FIFO; CODE2 = CODE */
+	emit(g, LW(X11, S0, OFF(CP2D.r[21])));
+	emit(g, LW(X28, S0, OFF(CP2D.r[22])));
+	emit(g, SW(X11, S0, OFF(CP2D.r[20])));
+	emit(g, SW(X28, S0, OFF(CP2D.r[21])));
+	emit(g, LBU(X11, S0, OFF(CP2D.r[6]) + 3));
+	emit(g, SB(X11, S0, OFF(CP2D.r[22]) + 3));
+	li(g, X7, 0x7fff);
+	li(g, X14, (u32)-0x8000);
+	emit(g, LH(X10, S0, OFF(CP2D.r[8])));
+	emit(g, ADDI(X15, X0, 0));
+	for (int i = 0; i < 3; i++) {
+		/* IR = FC - (C << 4) in s16, bit 24 - i */
+		emit(g, LW(X28, S0, OFF(CP2C.r[21 + i])));
+		emit(g, LBU(X29, S0, OFF(CP2D.r[6]) + i));
+		emit(g, SLLI(X29, X29, 4));
+		emit(g, SUB(X28, X28, X29));
+		emit(g, MIN(X11, X28, X7));
+		emit(g, MAX(X11, X11, X14));
+		emit(g, XOR(X28, X11, X28));
+		emit(g, SNEZ(X28, X28));
+		emit(g, SLLI(X28, X28, 24 - i));
+		emit(g, OR(X15, X15, X28));
+		/* MAC = (IR0 IR + (C << 16)) >> 12; IR in [lo, 0x7fff], bit
+		   24 - i; colour MAC >> 4 in [0, 0xff], bit 21 - i */
+		emit(g, MUL(X11, X11, X10));
+		emit(g, SLLI(X29, X29, 12));
+		emit(g, ADD(X11, X11, X29));
+		emit(g, SRAI(X11, X11, 12));
+		emit(g, SW(X11, S0, OFF(CP2D.r[25 + i])));
+		emit(g, MIN(X28, X11, X7));
+		emit(g, MAX(X28, X28, lm ? X0 : X14));
+		emit(g, SH(X28, S0, OFF(CP2D.r[9 + i])));
+		emit(g, XOR(X28, X28, X11));
+		emit(g, SNEZ(X28, X28));
+		emit(g, SLLI(X28, X28, 24 - i));
+		emit(g, OR(X15, X15, X28));
+		emit(g, SRAI(X11, X11, 4));
+		emit(g, SRLI(X28, X11, 8));
+		emit(g, SNEZ(X28, X28));
+		emit(g, SLLI(X28, X28, 21 - i));
+		emit(g, OR(X15, X15, X28));
+		emit(g, MAX(X11, X11, X0));
+		emit(g, ADDI(X28, X0, 0xff));
+		emit(g, MIN(X11, X11, X28));
+		emit(g, SB(X11, S0, OFF(CP2D.r[22]) + i));
+	}
+	/* bit 31 from bits 24, 23 (no other bit of 30-23, 18-13 here) */
+	emit(g, SRLI(X11, X15, 23));
+	emit(g, SNEZ(X11, X11));
+	emit(g, SLLI(X11, X11, 31));
+	emit(g, OR(X15, X15, X11));
+	emit(g, SW(X15, S0, OFF(CP2C.r[31])));
+	emit(g, LUI(X7, SPAD_TAG));
+	emit(g, JALR(X0, RA, 0));
+	/* FC range not known: check it once */
+	patch(cold, g->p);
+	range_vector(g, S0, OFF(CP2C.r[21]), X10, X11, X7, &fail);
+	emit(g, ORI(X29, X29, RV32REC_GTE_VECTOR(2) >> 8));
+	emit(g, SB(X29, SP, KNOWN_SP + 1));
+	emit(g, JAL(X0, (s32)(ranged - g->p)));
+	/* FC out of range: the handler with the pool and ra saved */
+	patch(fail, g->p);
+	sp_move(g, -48);
+	emit(g, SW(RA, SP, 0));
+	for (unsigned k = 0; k < sizeof(pool); k++)
+		emit(g, SW(pool[k], SP, 4 + 4 * k));
+	emit(g, ADDI(A0, S0, OFF(CP2)));
+	li(g, A1, code);
+	li(g, T5, env->gte_handler(code));
+	c_call(g, T5);
+	emit(g, LW(RA, SP, 0));
+	for (unsigned k = 0; k < sizeof(pool); k++)
+		emit(g, LW(pool[k], SP, 4 + 4 * k));
+	sp_move(g, 48);
+	emit(g, JALR(X0, RA, 0));
+}
+
+/* Read-only IRQ registers and timer 1/2 counts or timer modes. a1 keeps
+   the guest address; t2 is the pending instruction count. */
+static cold_gen void shared_io_read(struct gen *g, const struct rv32rec_env *env, int k)
+{
+	u8 *page[3], *irq, *miss[5], *mode, *done, *one;
+	unsigned nm = 0;
+	static const u32 pages[] = { 0x1f80, 0x9f80, 0xbf80 };
+
+	emit(g, SRLI(T0, A1, 16));
+	for (unsigned i = 0; i < 3; i++) {
+		li(g, T1, pages[i]);
+		page[i] = g->p;
+		emit(g, BEQ(T0, T1, 0));
+	}
+	emit(g, JALR(X0, RA, 4));
+	for (unsigned i = 0; i < 3; i++)
+		patch(page[i], g->p);
+	emit(g, ZEXT_H(T0, A1));
+	li(g, T1, 0x1070);
+	emit(g, SUB(T0, T0, T1));
+	emit(g, SLTIU(T1, T0, 8));
+	irq = g->p;
+	emit(g, BNE(T1, X0, 0));
+	if (env->rcnts) {
+		emit(g, ADDI(T0, T0, 0x1070 - 0x1100));
+		emit(g, SLTIU(T1, T0, 0x30));
+		miss[nm++] = g->p;
+		emit(g, BEQ(T1, X0, 0));
+		emit(g, ANDI(T1, T0, k < 2 ? 14 : 15));
+		mode = g->p;
+		emit(g, BEQ(T1, X0, 0));
+		emit(g, XORI(T1, T1, 4));
+		miss[nm++] = g->p;
+		emit(g, BNE(T1, X0, 0));
+		/* A mode read clears its two reached flags. */
+		emit(g, SRLI(A0, T0, 4));
+		li(g, T1, sizeof(Rcnt));
+		emit(g, MUL(A0, A0, T1));
+		li(g, T1, env->rcnts);
+		emit(g, ADD(A0, A0, T1));
+		emit(g, LHU(T0, A0, offsetof(Rcnt, mode)));
+		li(g, T1, 0x1800);
+		emit(g, ANDN(T1, T0, T1));
+		emit(g, SH(T1, A0, offsetof(Rcnt, mode)));
+		emit(g, ADDI(A0, T0, 0));
+		done = g->p;
+		emit(g, JAL(X0, 0));
+		patch(mode, g->p);
+		/* Timer 0's sync modes keep their C helper. */
+		emit(g, SLTIU(T1, T0, 0x10));
+		miss[nm++] = g->p;
+		emit(g, BNE(T1, X0, 0));
+		emit(g, SRLI(A0, T0, 4));
+		li(g, T1, sizeof(Rcnt));
+		emit(g, MUL(A0, A0, T1));
+		li(g, T1, env->rcnts);
+		emit(g, ADD(A0, A0, T1));
+		emit(g, ADD(T1, S3, T2));
+		cycle_at(g);
+		emit(g, LW(T1, A0, offsetof(Rcnt, cycleStart)));
+		emit(g, SUB(T0, T0, T1));
+		emit(g, LW(T2, A0, offsetof(Rcnt, rate)));
+		emit(g, ADDI(T1, X0, 1));
+		one = g->p;
+		emit(g, BGEU(T1, T2, 0));
+		emit(g, DIVU(T0, T0, T2));
+		patch(one, g->p);
+		emit(g, ZEXT_H(A0, T0));
+		patch(done, g->p);
+		if (k < 2) {
+			emit(g, ANDI(T1, A1, 1));
+			emit(g, SLLI(T1, T1, 3));
+			emit(g, SRL(A0, A0, T1));
+			if (k == 0) {
+				emit(g, SLLI(A0, A0, 24));
+				emit(g, SRAI(A0, A0, 24));
+			} else
+				emit(g, ANDI(A0, A0, 255));
+		} else if (k == 2)
+			emit(g, SEXT_H(A0, A0));
+		emit(g, JALR(X0, RA, 0));
+	}
+	while (nm)
+		patch(miss[--nm], g->p);
+	emit(g, JALR(X0, RA, 4));
+	patch(irq, g->p);
+	li(g, T1, env->hw + 0x1070);
+	emit(g, ADD(T0, T0, T1));
+	emit(g, load_insn(k, 0));
+	emit(g, JALR(X0, RA, 0));
+}
+
+cold_gen size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 {
 	static const u32 pages[] = { 0x1f800000, 0x9f800000, 0xbf800000 };
 	/* Nothing is written past room; output that does not fit returns 0. */
-	struct gen g = { .p = out, .base = out, .end = (u8 *)out + room };
+	struct gen g = { .p = out, .base = out, .end = (u8 *)out + room, .rvc = env->rvc };
 	size_t n;
 	s32 lo = (s32)((u32)env->hw << 20) >> 20;
-	u8 *b, *add[4], *zero, *cap, *store, *nb, *nb2, *cb, *set;
+	u8 *b, *add[4], *zero, *cap, *store, *nb, *nb2, *cb, *set, *io[5] = { NULL };
 
+	sp_push = 0;
 	if (room < 2048)
 		return 0;
 	patch_failed = 0;
 	emit_over = 0;
+	/* C calls: x30 = the function, x31 = the return. The caller's sp (slot
+	   word 0) gets the generated code's sp and x31 below it. */
+	g.c_call = g.p;
+	env->c_call = addr + (u32)(g.p - (u8 *)out);
+	li(&g, RA, env->slots);
+	emit(&g, LW(RA, RA, 0));
+	emit(&g, ADDI(RA, RA, -16));
+	emit(&g, SW(SP, RA, 0));
+	emit(&g, SW(T6, RA, 4));
+	emit(&g, ADDI(SP, RA, 0));
+	emit(&g, JALR(RA, T5, 0));
+	emit(&g, LUI(P1, SPAD_TAG));
+	emit(&g, LW(T6, SP, 4));
+	emit(&g, LW(SP, SP, 0));
+	emit(&g, JALR(X0, T6, 0));
+	/* The same from sp unmoved: x31 in the entry frame */
+	env->c_call0 = addr + (u32)(g.p - (u8 *)out);
+	emit(&g, LW(SP, SP, FRAME_CSP));
+	emit(&g, SW(T6, SP, FRAME_RET));
+	emit(&g, JALR(RA, T5, 0));
+	emit(&g, LUI(P1, SPAD_TAG));
+	emit(&g, LW(T6, SP, FRAME_RET));
+	{
+		/* sp takes its final value in one instruction: an interrupt
+		   frame goes below it at any point */
+		s32 lo = (s32)((u32)env->slots << 20) >> 20;
+
+		emit(&g, LUI(T5, (u32)env->slots - (u32)lo));
+		emit(&g, ADDI(SP, T5, lo));
+	}
+	emit(&g, JALR(X0, T6, 0));
 	/* Loads and stores: the scratchpad as psxmem.c maps it; stores also
 	   RAM through the write LUT, aligned, on a page with a page_code byte
 	   of 0. A hit returns to ra; other addresses return to ra + 4. */
@@ -7862,7 +9328,10 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 		else
 			env->spad_load[k] = addr + (u32)(g.p - (u8 *)out);
 		emit(&g, SRLI(T0, A1, 10));
-		for (unsigned i = 0; i < 3; i++) {
+		/* pages[0] is the tag in P1 */
+		hit[0] = g.p;
+		emit(&g, BEQ(T0, P1, 0));
+		for (unsigned i = 1; i < 3; i++) {
 			emit(&g, LUI(T1, pages[i] >> 10));
 			hit[i] = g.p;
 			emit(&g, BEQ(T0, T1, 0));
@@ -7898,7 +9367,21 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 				if (miss[i])
 					patch(miss[i], g.p);
 		}
-		emit(&g, JALR(X0, RA, 4));
+		/* Signed byte and halfword I/O reads keep the helper. */
+		if (store || k == 0 || k == 2)
+			emit(&g, JALR(X0, RA, 4));
+		else if (env->io_read[k]) {
+			/* The I/O reads follow the first routines only. */
+			s32 ilo = (s32)((u32)env->io_read[k] << 20) >> 20;
+
+			emit32(&g, LUI(T1, (u32)env->io_read[k] - (u32)ilo));
+			emit32(&g, JALR(X0, T1, ilo));
+		} else {
+			/* The same size, set at the end */
+			io[k] = g.p;
+			emit32(&g, NOP);
+			emit32(&g, NOP);
+		}
 		for (unsigned i = 0; i < 3; i++)
 			patch(hit[i], g.p);
 		emit(&g, ANDI(T0, A1, 0x400 - size));
@@ -7916,7 +9399,7 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 	/* The GTE stall checks with t0 instructions still to add. At busy -
 	   now <= 44, the stall's cycles go to the cycle count as in
 	   stall_add, so now becomes busy. Then busy = now (COP2 transfers, as
-	   gteCheckStall(0) sets it) or now + a2 (commands). [0] computes now
+	   gteCheckStall(0) sets it) or now + x28 (commands). [0] computes now
 	   in 32 bits (RV32REC_STEP32), [1] in 64. */
 	for (int wide = 0; wide < 2; wide++)
 		for (int cmd = 0; cmd < 2; cmd++) {
@@ -7968,11 +9451,11 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 	emit(&g, SUB(T0, T0, T2));
 	zero = g.p;
 	emit(&g, BGE(X0, T0, 0));
+	/* Above the cap s4 and *budget stay: they are budget() of the count
+	   before, which was above the cap too (same subCycle and step). */
 	li(&g, T1, RV32REC_BUDGET_CYCLES);
 	cap = g.p;
-	emit(&g, BGE(T1, T0, 0));
-	emit(&g, ADDI(T0, T1, 0));
-	patch(cap, g.p);
+	emit(&g, BLT(T1, T0, 0));
 	/* The smallest n with subCycle + n * step >= d << 16 */
 	emit(&g, SLLI(T0, T0, 16));
 	emit(&g, LW(T1, S0, OFF(subCycle)));
@@ -7988,6 +9471,7 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 	patch(store, g.p);
 	li(&g, T0, env->budget);
 	emit(&g, SW(S4, T0, 0));
+	patch(cap, g.p);
 	if (env->cb) {
 		emit(&g, JALR(X0, RA, 0));
 		/* A callback leaves at the next unit boundary. */
@@ -7998,14 +9482,19 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 		patch(b, g.p);
 	emit(&g, JALR(X0, RA, 0));
 	env->rtps = 0;
-	if (env->gte_rtps && env->gte_handler && env->gte_known && env->gte_divtab) {
+	memset(env->mvmva, 0, sizeof(env->mvmva));
+	memset(env->rtpt, 0, sizeof(env->rtpt));
+	if (env->gte_rtps && env->gte_handler && env->gte_divtab) {
 		env->rtps = addr + (u32)(g.p - (u8 *)out);
 		emit_rtps(&g, env);
+		emit_mvmva(&g, env, addr, out);
+		emit_rtpt(&g, env, addr, out, 0);
+		emit_rtpt(&g, env, addr, out, 1);
 	}
 	/* NCLIP: MAC0 = SX0 (SY1 - SY2) + SX1 (SY2 - SY0) + SX2 (SY0 - SY1),
 	   each product in s32. The sum is 4 t + 0..9 with t the sum of the
-	   products >> 2, so for -2^29 <= t <= 2^29 - 3 it fits s32: MAC0 is
-	   the wrapped sum and FLAG 0. Otherwise gte.c's handler runs, with ra
+	   products >> 2, so for -2^28 <= t < 2^28 it fits s32: MAC0 is the
+	   wrapped sum and FLAG 0. Otherwise gte.c's handler runs, with ra
 	   and the pool registers saved. */
 	env->nclip = 0;
 	if (env->gte_handler) {
@@ -8029,36 +9518,35 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 		emit(&g, ADD(T1, T1, A0));
 		emit(&g, SRAI(A0, T2, 2));
 		emit(&g, ADD(T1, T1, A0));
-		emit(&g, LUI(A0, 1u << 29));
-		emit(&g, ADD(T1, T1, A0));
-		li(&g, A0, (1u << 30) - 2);
+		emit(&g, SLLI(A0, T1, 3));
+		emit(&g, SRAI(A0, A0, 3));
 		b = g.p;
-		emit(&g, BGEU(T1, A0, 0));
+		emit(&g, BNE(A0, T1, 0));
 		emit(&g, ADD(A3, A3, T0));
 		emit(&g, ADD(A3, A3, T2));
 		emit(&g, SW(A3, S0, OFF(CP2D.r[24])));
 		emit(&g, SW(X0, S0, OFF(CP2C.r[31])));
 		emit(&g, JALR(X0, RA, 0));
 		patch(b, g.p);
-		emit(&g, ADDI(SP, SP, -48));
+		sp_move(&g, -48);
 		for (unsigned k = 0; k < sizeof(saved); k++)
 			emit(&g, SW(saved[k], SP, 4 * k));
 		emit(&g, ADDI(A1, X0, 0x06));
 		emit(&g, ADDI(A0, S0, OFF(CP2)));
 		li(&g, T0, env->gte_handler(0x06));
-		emit(&g, JALR(RA, T0, 0));
+		c_call(&g, T0);
 		for (unsigned k = 0; k < sizeof(saved); k++)
 			emit(&g, LW(saved[k], SP, 4 * k));
-		emit(&g, ADDI(SP, SP, 48));
+		sp_move(&g, 48);
 		emit(&g, JALR(X0, RA, 0));
 	}
 	/* busy_set: t1 = n | lat << 8; gteBusyCycle = the cycle at n
 	   instructions pending + lat, as busy_emit(), then the frame flag.
 	   busy_set - 8 returns first when the flag is set. busy holds lat
 	   meanwhile. */
-	emit(&g, LW(T0, SP, FRAME_BZ));
+	emit32(&g, LW(T0, SP, FRAME_BZ));
 	set = g.p;
-	emit(&g, BNE(T0, X0, 0));
+	emit32(&g, BNE(T0, X0, 0));
 	env->busy_set = addr + (u32)(g.p - (u8 *)out);
 	emit(&g, SRLI(T2, T1, 8));
 	emit(&g, SW(T2, S0, OFF(gteBusyCycle)));
@@ -8086,21 +9574,23 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 	/* slow_build, entered from a stub with t0 = the stub entry + 4: builds
 	   its slow path and goes on there. Keeps every register but t0. */
 	env->slow_build = addr + (u32)(g.p - (u8 *)out);
-	emit(&g, ADDI(SP, SP, -BUILD_FRAME_SIZE));
+	sp_move(&g, -BUILD_FRAME_SIZE);
 	for (unsigned k = 0; k < sizeof(build_saved); k++)
 		emit(&g, SW(build_saved[k], SP, 4 * k));
 	emit(&g, SW(T0, SP, BUILD_FRAME_SIZE - 4));
 	emit(&g, ADDI(A0, T0, 0));
 	emit(&g, ADDI(A1, SP, 0));
 	li(&g, T0, env->slow_build_fn);
-	emit(&g, JALR(RA, T0, 0));
+	c_call(&g, T0);
 	emit(&g, ADDI(T0, A0, 0));
 	b = g.p;
 	emit(&g, BEQ(T0, X0, 0));
 	for (unsigned k = 0; k < sizeof(build_saved); k++)
 		emit(&g, LW(build_saved[k], SP, 4 * k));
-	emit(&g, ADDI(SP, SP, BUILD_FRAME_SIZE));
+	sp_move(&g, BUILD_FRAME_SIZE);
 	emit(&g, JALR(X0, T0, 0));
+	/* No path: the frame is still pushed here. */
+	sp_push += BUILD_FRAME_SIZE;
 	/* No path: leave before the access with the instructions pending
 	   there (the descriptor's byte 4); the dispatcher runs the access
 	   as a request. A pending GTE busy cycle is stored first, unless
@@ -8115,7 +9605,7 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 	emit(&g, SRLI(T1, A3, 7));
 	cb = g.p;
 	emit(&g, BEQ(T1, X0, 0));
-	emit(&g, LW(T1, SP, BUILD_FRAME_SIZE + FRAME_BZ));
+	emit(&g, LW(T1, SP, FRAME_BZ));
 	nb2 = g.p;
 	emit(&g, BNE(T1, X0, 0));
 	patch(cb, g.p);
@@ -8130,9 +9620,42 @@ size_t rv32rec_shared(void *out, u32 addr, size_t room, struct rv32rec_env *env)
 	emit(&g, LBU(T0, A4, RV32REC_STUB_BYTES));
 	for (unsigned k = 0; k < sizeof(build_saved); k++)
 		emit(&g, LW(build_saved[k], SP, 4 * k));
-	emit(&g, ADDI(SP, SP, BUILD_FRAME_SIZE));
+	sp_move(&g, BUILD_FRAME_SIZE);
 	emit(&g, ADD(S3, S3, T0));
 	exit_now(&g, RET(EXEC, 0));
+	/* exit_tail: pc = the word at ra, a0 = the exit code, the exit
+	   sequence (exit_slot()) */
+	for (int k = 0; k < 2; k++) {
+		env->exit_tail[k] = addr + (u32)(g.p - (u8 *)out);
+		emit(&g, LW(T0, RA, 0));
+		emit(&g, SW(T0, S0, OFF(pc)));
+		emit(&g, ADDI(A0, X0, k ? RET(CUT, 0) : RET(BRANCH, 1)));
+		emit(&g, JALR(X0, S1, 0));
+	}
+	/* One set of I/O reads, after the first routines; copies jump here. */
+	for (int k = 0; k < 5; k++) {
+		u32 at;
+		s32 ilo;
+
+		if (!io[k])
+			continue;
+		at = addr + (u32)(g.p - (u8 *)out);
+		ilo = (s32)(at << 20) >> 20;
+		if (io[k] + 8 <= g.end) {
+			write32(io[k], LUI(T1, at - (u32)ilo));
+			write32(io[k] + 4, JALR(X0, T1, ilo));
+		}
+		shared_io_read(&g, env, k);
+		env->io_read[k] = at;
+	}
+	/* DPCS after the routines of the first call only (the region copies
+	   end before it; sites call this one copy) */
+	if (!env->shared_size) {
+		memset(env->dpcs, 0, sizeof(env->dpcs));
+		if (env->rtps)
+			emit_dpcs(&g, env, addr, out, 0);
+	}
+	assert(!sp_push);
 	n = patch_failed || emit_over ? 0 : g.p - (u8 *)out;
 	emit_over = 0;
 	return n;

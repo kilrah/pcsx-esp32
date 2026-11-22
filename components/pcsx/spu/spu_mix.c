@@ -4,6 +4,15 @@
 
 /* SPU channel mixing with the P4 vector unit; see spu_mix.h. */
 
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#if defined(CONFIG_PCSX_RV32REC) && CONFIG_PCSX_RV32REC
+#include "../rv32rec/rv32rec_gte.h"
+#define GTE_PIE_USED()	rv32rec_gte_pie_used()
+#else
+#define GTE_PIE_USED()	((void)0)
+#endif
 #include "spu_mix.h"
 
 #include <stdint.h>
@@ -30,6 +39,7 @@ int spu_mix(int *sum, const int *src, int count, int lv, int rv)
             || (unsigned)lv > 0x3fff || (unsigned)rv > 0x3fff)
         return 0;
     spu_mix_esp_pie(sum, src, count, lv, rv);
+    GTE_PIE_USED();
     return 1;
 }
 
@@ -181,6 +191,7 @@ int spu_mix_check(void)
     else if (failed)
         ESP_LOGE(TAG, "PIE stays off: an earlier check failed");
     heap_caps_free(b);
+    GTE_PIE_USED();
     checked = !failed;
     return checked;
 }

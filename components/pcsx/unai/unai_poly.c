@@ -7,6 +7,15 @@
    flat lighting each CLUT color, light and dither value gives one output
    color, so the colors are kept in a table filled on first use. */
 
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#if defined(CONFIG_PCSX_RV32REC) && CONFIG_PCSX_RV32REC
+#include "../rv32rec/rv32rec_gte.h"
+#define GTE_PIE_USED()	rv32rec_gte_pie_used()
+#else
+#define GTE_PIE_USED()	((void)0)
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -133,9 +142,10 @@ static UNAI_HOT_C void lit_use_table(struct lit_table *t, const uint16_t *cba, u
 	for (int i = 0; i < t->nfilled; i++) {
 		int32_t *e = t->e + (t->filled[i] & 63);
 #if defined(PCSX_UNAI_ROWS_ASM) && defined(PCSX_UNAI_PIE)
-		if (t->filled[i] & 64)
+		if (t->filled[i] & 64) {
 			unai_poly_lit_clear(e);
-		else
+			GTE_PIE_USED();
+		} else
 #endif
 		{
 			e[0] = e[16] = e[64] = e[80] = 0;
@@ -730,6 +740,7 @@ static __attribute__((noinline)) int gouraud_pie(uint16_t *dst, uint32_t count, 
 		st[52 + j] = sb * 0x10001;
 	}
 	unai_poly_gouraud_d_esp_pie(dst, count >> 3, &gp_st, count & 7);
+	GTE_PIE_USED();
 	return 1;
 }
 
@@ -819,7 +830,10 @@ static uint32_t gd_pie(uint16_t *dst, uint32_t count, const uint8_t *tba,
 	st->v_inc = v_inc;
 	st->umask = umask;
 	st->vmask = vmask;
-	return 8 * unai_poly_4bpp_gd_esp_pie(dst, count >> 3, st);
+	unsigned done = unai_poly_4bpp_gd_esp_pie(dst, count >> 3, st);
+
+	GTE_PIE_USED();
+	return 8 * done;
 }
 #endif
 
@@ -939,11 +953,13 @@ static inline __attribute__((always_inline)) void poly_gt(struct unai_poly_gt_cm
 void unai_poly_gt(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4])
 {
 	poly_gt(c, dither_words, 0);
+	GTE_PIE_USED();
 }
 
 void unai_poly_gt_il(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4])
 {
 	poly_gt(c, dither_words, 1);
+	GTE_PIE_USED();
 }
 #endif
 

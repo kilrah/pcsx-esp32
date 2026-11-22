@@ -11,6 +11,7 @@
    ranges found are kept in rv32rec_gte_known until a write clears it. */
 
 #include "../core/include/compiler_features.h"
+#include "rv32rec.h"
 #include "rv32rec_gte.h"
 #include "../core/libpcsxcore/gte_divider.h"
 
@@ -22,12 +23,28 @@
 #define C(n)	(regs->CP2C.p[n])
 #define CS(n)	((s32)regs->CP2C.r[n])
 
+/* With PCSX_CPU0_STACK_REGS the board places these after psxRegs. */
+#ifndef PCSX_CPU0_STACK_REGS
 u32 rv32rec_gte_known;
+u32 rv32rec_gte_unr = RV32REC_GTE_UNR;
+#endif
+
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+
+/* Read only when a PIE function returns: PSRAM */
+EXT_RAM_BSS_ATTR void *rv32rec_gte_task;
+#else
+void *rv32rec_gte_task, *rv32rec_gte_self;
+int rv32rec_gte_core;
+#endif
+
+#define KR	RV32REC_GTE_MATRIX(0)
+#define KT	RV32REC_GTE_VECTOR(0)
 
 void rv32rec_gte_ctc2(int reg)
 {
-	if (reg < 24)
-		rv32rec_gte_forget();
+	rv32rec_gte_known &= ~rv32rec_gte_group(reg);
 }
 
 #ifdef RV32REC_STATS
@@ -75,20 +92,18 @@ static inline int vector_small(s32 x, s32 y, s32 z)
 		| ((u32)z + 0x40000000u)) >> 31);
 }
 
-/* Checks the matrix and the vector of need (one rv32rec_gte_known bit
-   each, or no vector) that are not known yet, and records those in range;
-   nonzero when both are. */
+/* Checks the matrices and vectors of need (rv32rec_gte_known bits) that
+   are not known yet, and records those in range; nonzero when all are. */
 static inline force_inline int check_ranges(const psxCP2Regs *regs, u32 need)
 {
-	u32 miss = need & ~rv32rec_gte_known, m = miss & 7, v = miss & 0x38;
+	u32 miss = need & ~rv32rec_gte_known;
 
 	CHECKED();
-	if (m && !matrix_small(&regs->CP2C.r[8 * __builtin_ctz(m)]))
-		return 0;
-	if (v) {
-		const u32 *w = &regs->CP2C.r[8 * __builtin_ctz(v >> 3) + 5];
+	for (int s = 0; s < 3; s++) {
+		const u32 *w = &regs->CP2C.r[8 * s];
 
-		if (!vector_small(w[0], w[1], w[2]))
+		if ((miss & RV32REC_GTE_MATRIX(s) && !matrix_small(w))
+				|| (miss & RV32REC_GTE_VECTOR(s) && !vector_small(w[5], w[6], w[7])))
 			return 0;
 	}
 	rv32rec_gte_known |= miss;
@@ -104,8 +119,8 @@ static inline void verify_known(const psxCP2Regs *regs, u32 need)
 	for (int s = 0; s < 3; s++) {
 		const u32 *w = &regs->CP2C.r[8 * s];
 
-		if ((known >> s & 1 && !matrix_small(w))
-				|| (known >> (3 + s) & 1 && !vector_small(w[5], w[6], w[7])))
+		if ((known & RV32REC_GTE_MATRIX(s) && !matrix_small(w))
+				|| (known & RV32REC_GTE_VECTOR(s) && !vector_small(w[5], w[6], w[7])))
 			abort();
 	}
 #endif
@@ -159,7 +174,7 @@ struct rt_out {
 
 static inline force_inline int rt_load(const psxCP2Regs *regs, struct rt *m)
 {
-	if (!in_range(regs, 1u | 8u))
+	if (!in_range(regs, KR | KT))
 		return 0;
 	m->trx = CS(5);
 	m->try = CS(6);
@@ -296,7 +311,8 @@ static inline force_inline void mvmva(psxCP2Regs *regs, u32 code, int v3, int cv
 	const s32 *cv = (const s32 *)&regs->CP2C.r[(code >> 10 & 0x18) + 5];
 	u32 flags = 0;
 
-	if (!in_range(regs, 1u << (m >> 3) | (cv3 ? 0 : 8u << (code >> 13 & 3)))) {
+	if (!in_range(regs, RV32REC_GTE_MATRIX(m >> 3)
+			| (cv3 ? 0 : RV32REC_GTE_VECTOR(code >> 13 & 3)))) {
 		SLOW();
 		(nf ? gteGetHandler_nf(code) : gteGetHandler(code))(regs, code);
 		return;
@@ -395,7 +411,7 @@ static inline force_inline void ncc_vertex(psxCP2Regs *regs, u32 *flags, s32 vx,
 }
 
 /* Light and colour matrices and BK */
-#define NCC_NEED	(2u | 4u | 16u)
+#define NCC_NEED	(RV32REC_GTE_MATRIX(1) | RV32REC_GTE_MATRIX(2) | RV32REC_GTE_VECTOR(1))
 
 static int ncc_check(const psxCP2Regs *regs)
 {

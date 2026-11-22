@@ -413,10 +413,27 @@ class Rv32JitTest(unittest.TestCase):
             with self.subTest(rtps=rtps):
                 self.run_case("gte_rtps", dict(GTE_ENV, RV32REC_TEST_RTPS=rtps))
 
+    def test_rtpt_routine_matches_interpreter(self):
+        for rtps in ("1", "0"):
+            with self.subTest(rtps=rtps):
+                self.run_case("gte_rtpt", dict(GTE_ENV, RV32REC_TEST_RTPS=rtps))
+
+    def test_gte_known_groups_match_interpreter(self):
+        for rtps in ("1", "0"):
+            with self.subTest(rtps=rtps):
+                self.run_case("gte_known", dict(GTE_ENV, RV32REC_TEST_RTPS=rtps))
+
+    def test_dpcs_routine_matches_interpreter(self):
+        for rtps in ("1", "0"):
+            with self.subTest(rtps=rtps):
+                self.run_case("gte_dpcs", dict(GTE_ENV, RV32REC_TEST_RTPS=rtps))
+
     def test_flagless_gte_commands(self):
-        for nf in ("0", "1"):
-            with self.subTest(nf=nf):
-                self.run_case("gte_nf", dict(GTE_ENV, RV32REC_TEST_NF=nf))
+        for rtps in ("1", "0"):
+            for nf in ("0", "1"):
+                with self.subTest(rtps=rtps, nf=nf):
+                    self.run_case("gte_nf", dict(GTE_ENV, RV32REC_TEST_NF=nf,
+                                                 RV32REC_TEST_RTPS=rtps))
 
     def test_nclip_routine_at_an_exception(self):
         self.run_case("gte_nclip_obs", GTE_ENV)
@@ -441,6 +458,18 @@ class Rv32JitTest(unittest.TestCase):
     def test_gte_busy_cycle_does_not_wrap_into_stalls(self):
         self.run_case("gte_wrap", GTE_ENV)
 
+    def test_forward_joins_match_the_interpreter(self):
+        self.run_case("join_stress")
+
+    def test_forward_joins_keep_registers_only_before_plain_work(self):
+        self.run_case("join_plain")
+
+    def test_forward_join_drops_a_register_one_arrival_lacks(self):
+        self.run_case("join_arrivals")
+
+    def test_forward_join_keeps_nothing_with_an_unseen_arrival(self):
+        self.run_case("join_unseen")
+
     def test_jr_code_cache(self):
         for ways in ("0", "1", "2"):
             for lazy in ("0", "1"):
@@ -453,6 +482,12 @@ class Rv32JitTest(unittest.TestCase):
     def test_busy_thresholds_at_each_step_and_phase(self):
         self.run_case("busy_thresholds", GTE_ENV)
 
+    def test_gte_phase_check_edges(self):
+        self.run_case("gte_phase_edges", GTE_ENV)
+
+    def test_gte_stalls_at_the_budget_cap(self):
+        self.run_case("gte_stall_cap", GTE_ENV)
+
     def test_past_busy_cycles_in_a_state_run_the_same(self):
         self.run_case("busy_state", GTE_ENV)
 
@@ -461,6 +496,21 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_pending_busy_cycle_at_a_stub(self):
         self.run_case("busy_retry", GTE_ENV)
+
+    def test_resume_resume_only_with_its_block(self):
+        self.run_case("resume_owner", GTE_ENV)
+
+    def test_resume_falls_back_after_any_change(self):
+        self.run_case("resume_controls", GTE_ENV)
+
+    def test_resume_refused_after_a_block_leaves_dispatch(self):
+        self.run_case("resume_removed", GTE_ENV)
+
+    def test_resume_no_resume_into_reused_bytes(self):
+        self.run_case("resume_reuse", GTE_ENV)
+
+    def test_resume_no_token_at_the_vsync_check(self):
+        self.run_case("resume_bios", GTE_ENV)
 
     def test_pending_busy_cycle_kept_after_a_slow_path(self):
         for case in ("busy_exits", "busy_exits_no_path"):
@@ -611,6 +661,95 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_link_patches_stop_at_a_failed_publication(self):
         self.run_case("link_fail")
+
+    def test_block_that_fills_the_cursor_takes_it(self):
+        self.run_case("cursor_exact")
+
+    def test_dormant_blocks_revive(self):
+        self.run_case("dormant")
+
+    def test_dormant_owner_exit_waits_for_revival(self):
+        self.run_case("dormant_owner_link")
+
+    def test_unlink_keeps_other_targets_of_a_chain(self):
+        self.run_case("unlink_chain")
+
+    def test_flush_empties_all_dormant_lists(self):
+        self.run_case("dormant_flush")
+
+    def test_dormant_list_after_a_revival(self):
+        self.run_case("dormant_group_list")
+
+    def test_reused_span_records_start_clean(self):
+        self.run_case("span_reuse")
+
+    def test_saved_words_apart_from_built_paths(self):
+        self.run_case("lazy_saved")
+
+    def test_blocks_sleep_while_their_page_is_written(self):
+        self.run_case("smc_dormant")
+
+    def test_kept_link_of_a_page_moves_at_revival(self):
+        self.run_case("kept_same_page")
+
+    def test_kept_link_to_the_same_place_is_not_written(self):
+        self.run_case("kept_same_place")
+
+    def test_live_owner_link_is_cleared(self):
+        self.run_case("kept_live_owner")
+
+    def test_dormant_owner_link_leaves_the_lists(self):
+        self.run_case("kept_detached")
+
+    def test_cycle_and_self_links_through_dormancy(self):
+        self.run_case("kept_cycle")
+
+    def test_failed_publish_in_revival_keeps_records_listed(self):
+        self.run_case("kept_publish_fail")
+
+    def test_same_value_store_keeps_the_page(self):
+        self.run_case("store_same")
+
+    def test_kept_link_to_a_freed_target_is_cleared(self):
+        self.run_case("kept_freed_target")
+
+    def test_step_block_link_is_cleared(self):
+        self.run_case("kept_step_owner")
+
+    def test_running_block_leaves_after_writing_its_page(self):
+        self.run_case("kept_running")
+
+    def test_jr_ra_ways_follow_the_kept_link_rules(self):
+        for ways in ("1", "2"):
+            with self.subTest(ways=ways):
+                self.run_case("kept_jrc", dict(ENV, RV32REC_TEST_JRC=ways))
+
+    def test_spill_reads_checked_before_a_revival(self):
+        self.run_case("dormant_spill")
+
+    def test_block_built_again_at_its_old_place(self):
+        self.run_case("dormant_aba")
+
+    def test_hole_cut_by_room_left_for_the_cursor(self):
+        self.run_case("hole_short")
+
+    def test_freed_spans_join(self):
+        self.run_case("span_join")
+
+    def test_t1_records_sign_blocks(self):
+        self.run_case("t1_sig")
+
+    def test_region_retired_for_room(self):
+        self.run_case("victim")
+
+    def test_saved_words_in_their_own_region(self):
+        self.run_case("data_region")
+
+    def test_no_dormant_blocks_after_a_region_retire(self):
+        self.run_case("pressure")
+
+    def test_dormant_blocks_give_back_link_records(self):
+        self.run_case("trim")
 
     def test_translations_dropped_at_the_output_end(self):
         self.run_case("emit_bound")
@@ -767,6 +906,35 @@ class Rv32JitSmallRoomTest(Rv32JitTest):
     test_pending_entry = step_counts(Rv32JitTest.test_pending_entry)
     test_slow_paths_written_in_full = step_counts(Rv32JitTest.test_slow_paths_written_in_full)
     test_swl_swr_match_interpreter = step_counts(Rv32JitTest.test_swl_swr_match_interpreter)
+
+
+class Rv32JitSmallLinksTest(unittest.TestCase):
+    """256 link records, filled by real compiles: recovery at depth zero
+    frees records before a block or step block is built, and builds the
+    owners that lost an exit again"""
+    defines = ("RV32REC_LINKS=256",)
+    setUpClass = classmethod(Rv32JitTest.setUpClass.__func__)
+    run_case = Rv32JitTest.run_case
+
+    def test_shortage_frees_records_first(self):
+        for case in ("link_zero", "one_link", "cursor_only", "step_only"):
+            with self.subTest(case=case):
+                self.run_case(case)
+
+    def test_lost_owner_built_again(self):
+        self.run_case("link_lost")
+
+    def test_block_worth_kept_free(self):
+        self.run_case("link_dense")
+
+    def test_jr_way_without_record(self):
+        self.run_case("link_jrc")
+
+    def test_publication_failure_in_recovery(self):
+        self.run_case("link_publish_fail")
+
+    def test_step_blocks_alone(self):
+        self.run_case("link_step_loop")
 
 
 class Rv32JitSmallSlowTest(unittest.TestCase):

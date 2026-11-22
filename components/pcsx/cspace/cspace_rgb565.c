@@ -4,6 +4,15 @@
 
 /* BGR555 to RGB565 conversion, two pixels per 32-bit word. */
 
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#if defined(CONFIG_PCSX_RV32REC) && CONFIG_PCSX_RV32REC
+#include "../rv32rec/rv32rec_gte.h"
+#define GTE_PIE_USED()	rv32rec_gte_pie_used()
+#else
+#define GTE_PIE_USED()	((void)0)
+#endif
 #include <stdint.h>
 
 #include "../core/frontend/cspace.h"
@@ -53,6 +62,7 @@ static int pie_check(void)
 		memset(dst, 0xa5, sizeof(dst));
 		uint32_t cfg = pie_cfg_check_begin(m);
 		bgr555_to_rgb565_esp_pie(dst, src, 64);
+		GTE_PIE_USED();
 		if (!pie_cfg_check_end(cfg, m)) {
 			LOGE("PIE check failed: mode %u: CFG changed", m);
 			return 0;
@@ -93,6 +103,7 @@ void bgr555_to_rgb565(void *dst_, const void *src_, int pixels)
 			int n = pixels & ~7;
 			if (n) {
 				bgr555_to_rgb565_esp_pie(d, s, n);
+				GTE_PIE_USED();
 				d += n / 2;
 				s += n / 2;
 				pixels -= n;

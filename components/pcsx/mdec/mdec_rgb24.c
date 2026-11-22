@@ -6,6 +6,15 @@
    Y * 1024 + C + 2^19 overflows 32 bits, so the result equals the core's
    32-bit code whatever the vector adds do on overflow. */
 
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#if defined(CONFIG_PCSX_RV32REC) && CONFIG_PCSX_RV32REC
+#include "../rv32rec/rv32rec_gte.h"
+#define GTE_PIE_USED()	rv32rec_gte_pie_used()
+#else
+#define GTE_PIE_USED()	((void)0)
+#endif
 #include <stdint.h>
 #include <string.h>
 
@@ -70,7 +79,10 @@ static int convert(const int *blk, unsigned char *image)
 
     if (((uintptr_t)blk & 15) || ((uintptr_t)image & 3) || !terms(blk, k))
         return 0;
-    return mdec_rgb24_esp_pie(image, (const int32_t *)blk + 128, k);
+    int r = mdec_rgb24_esp_pie(image, (const int32_t *)blk + 128, k);
+
+    GTE_PIE_USED();
+    return r;
 }
 
 int mdec_rgb24(const int *blk, unsigned char *image)

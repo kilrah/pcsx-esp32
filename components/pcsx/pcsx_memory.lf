@@ -66,7 +66,6 @@ entries:
     rv32rec:mem_done (noflash_text)
     rv32rec:budget_set (noflash_text)
     rv32rec:enter (noflash_text)
-    rv32rec:walk_links (noflash_text)
     psxevents:irq_test (noflash_text)
     if PCSX_IRAM_MORE_HOT = y:
         rv32rec_gte:mvmva_0110 (noflash_text)

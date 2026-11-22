@@ -11,7 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../components/pcsx/rv32rec/rv32rec.h"
 #include "../../components/pcsx/rv32rec/rv32rec_gte.h"
+
+#define KM(s)	RV32REC_GTE_MATRIX(s)
+#define KV(s)	RV32REC_GTE_VECTOR(s)
 
 psxRegisters psxRegs;
 
@@ -270,11 +274,11 @@ static void check_partial_known(void)
         gteGetHandler(mv)(&a, mv);
         rv32rec_gte_handler(mv)(&b, mv);
         same(&a, &b, mv);
-        assert(rv32rec_gte_known == 1u && rv32rec_gte_slow == slow);
+        assert(rv32rec_gte_known == KM(0) && rv32rec_gte_slow == slow);
         gteGetHandler(rtps)(&c, rtps);
         rv32rec_gte_handler(rtps)(&d, rtps);
         same(&c, &d, rtps);
-        assert(rv32rec_gte_slow == slow + 1 && rv32rec_gte_known == 1u);
+        assert(rv32rec_gte_slow == slow + 1 && rv32rec_gte_known == KM(0));
         compared += 2;
     }
 }
@@ -321,13 +325,14 @@ static void check_ncc_ranges(void)
         gteGetHandler(mv)(&a, mv);
         rv32rec_gte_handler(mv)(&b, mv);
         same(&a, &b, mv);
-        assert(rv32rec_gte_known == (bad >= 2 ? 0u : 2u | 16u));
+        assert(rv32rec_gte_known == (bad >= 2 ? 0u : KM(1) | KV(1)));
         slow = rv32rec_gte_slow;
         gteGetHandler(ncc)(&c, ncc);
         rv32rec_gte_handler(ncc)(&d, ncc);
         same(&c, &d, ncc);
         assert(rv32rec_gte_slow == slow + (bad != 0));
-        assert(rv32rec_gte_known == (bad == 0 ? 2u | 4u | 16u : bad == 1 ? 2u | 16u : 0u));
+        assert(rv32rec_gte_known == (bad == 0 ? KM(1) | KM(2) | KV(1)
+                                     : bad == 1 ? KM(1) | KV(1) : 0u));
         compared += 2;
     }
 }
@@ -368,14 +373,42 @@ static void check_random(unsigned rounds)
     assert(slow > rounds && fast > rounds);
 }
 
-/* The CTC2 hook clears the known ranges for registers 0-23 only. */
+/* The CTC2 hook clears the known ranges of the register's group: byte 0
+   for registers 0-7, 24, 25, 27 and 28, byte 1 for 8-23, none for 26 and
+   29-31. */
 static void check_ctc2_hook(void)
 {
     for (int reg = 0; reg < 32; reg++) {
-        rv32rec_gte_known = 0x3f;
+        int g0 = reg < 8 || reg == 24 || reg == 25 || reg == 27 || reg == 28;
+        int g1 = reg >= 8 && reg < 24;
+
+        rv32rec_gte_known = 0xffff;
         rv32rec_gte_ctc2(reg);
-        assert(rv32rec_gte_known == (reg < 24 ? 0u : 0x3fu));
+        assert(rv32rec_gte_known == (g0 ? 0xff00u : g1 ? 0x00ffu : 0xffffu));
     }
+}
+
+/* A PIE function clears the rows bit only in the task that runs generated
+   code, on CPU0; in another task (its own PIE registers) or on CPU1 the
+   known word stays. */
+static void check_pie_used_task(void)
+{
+    static int emu, other;
+
+    rv32rec_gte_task = &emu;
+    rv32rec_gte_self = &other;
+    rv32rec_gte_known = 0xffff;
+    rv32rec_gte_pie_used();
+    assert(rv32rec_gte_known == 0xffff);
+    rv32rec_gte_self = &emu;
+    rv32rec_gte_core = 1;
+    rv32rec_gte_pie_used();
+    assert(rv32rec_gte_known == 0xffff);
+    rv32rec_gte_core = 0;
+    rv32rec_gte_pie_used();
+    assert(rv32rec_gte_known == (0xffff & ~RV32REC_GTE_Q));
+    rv32rec_gte_task = rv32rec_gte_self = NULL;
+    rv32rec_gte_forget();
 }
 
 int main(int argc, char **argv)
@@ -384,6 +417,7 @@ int main(int argc, char **argv)
 
     check_selection();
     check_ctc2_hook();
+    check_pie_used_task();
     check_limits();
     check_partial_known();
     check_ncc_ranges();

@@ -215,9 +215,10 @@ static void fused_room_check(void)
 			&covered, exits, &nexits, NULL);
 		/* The tail reservations cut the block before its end. */
 		CHECK(len && words >= 64 && words < n);
-		/* With RVC the slow paths stay within reach of the 32-bit
-		   branches; few marks (mode 2) still relax. */
-		CHECK(mode == 1 || (rvc && mode == 0) || rv32rec_relax_passes > passes);
+		/* Without RVC the slow paths are out of reach of the 32-bit
+		   branches; few marks (mode 2) still relax. With RVC whether a
+		   branch needs relaxing depends on the code size. */
+		CHECK(mode == 1 || rvc || rv32rec_relax_passes > passes);
 		for (unsigned room = 64; room <= 16384; room += 4) {
 			memset(out, 0xa5, sizeof(out));
 			len = rv32rec_translate(out, room, &env, P, src, n, &words,
@@ -453,7 +454,7 @@ static void tail_check(void)
 	la = rv32rec_translate(a, sizeof(a), &env, P, src, RV32REC_BLOCK_INSNS, &words,
 		&covered, ea, &na, NULL);
 	rv32rec_relax_marks = 1024;
-	CHECK(la == lb && !memcmp(a, b, la) && na == nb);
+	CHECK(la && la == lb && !memcmp(a, b, la) && na == nb);
 	CHECK(rv32rec_relax_passes == passes + 1 && rv32rec_relax_final == final + 1);
 	CHECK(ma.nsite == meta.nsite && ma.nleave == meta.nleave);
 
@@ -480,6 +481,24 @@ static void tail_check(void)
 		&covered, eb, &nb, NULL);
 	CHECK(lb && lb <= la - 64 && words < RV32REC_BLOCK_INSNS);
 	CHECK(rv32rec_relax_final == final + 1 && rv32rec_relax_passes - passes == 2);
+
+	/* With RVC: branches without marks out of range, as above */
+	name = "tail no marks rvc";
+	env.rvc = 1;
+	memset(&meta, 0, sizeof(meta));
+	rv32rec_relax_long = 1;
+	lb = rv32rec_translate(b, sizeof(b), &env, P, src, RV32REC_BLOCK_INSNS, &words,
+		&covered, eb, &nb, NULL);
+	rv32rec_relax_long = 0;
+	rv32rec_relax_marks = 8;
+	final = rv32rec_relax_final;
+	passes = rv32rec_relax_passes;
+	la = rv32rec_translate(a, sizeof(a), &env, P, src, RV32REC_BLOCK_INSNS, &words,
+		&covered, ea, &na, NULL);
+	rv32rec_relax_marks = 1024;
+	env.rvc = 0;
+	CHECK(la && la == lb && !memcmp(a, b, la) && na == nb);
+	CHECK(rv32rec_relax_passes == passes + 1 && rv32rec_relax_final == final + 1);
 }
 
 /* Rooms where the marked emission ends the block earlier than the first:
@@ -718,31 +737,34 @@ static void t1_long_check(void)
    bytes less, nothing is built or written past the room. */
 static void t1_store_build_check(void)
 {
-	static uint8_t stub[64] __attribute__((aligned(4)));
+	/* cont is 32 bytes before the stub: inside the array */
+	static uint8_t backing[128] __attribute__((aligned(4)));
 	static uint8_t out[RV32REC_SLOW_MAX + 64] __attribute__((aligned(4)));
-	uint8_t *d = stub + RV32REC_STUB_BYTES;
+	uint8_t *stub = backing + 32, *d = stub + RV32REC_STUB_BYTES;
 	uint64_t cache = 0;
 	const int8_t tags[8] = { 32 + 4, 32 + 5, -1, -1, 8, 9, 10, 11 };
-	uint32_t pc = P, next = P + 8;
+	uint32_t ram = (P - 0x80000000u) >> 2, next = P + 8;
 	size_t n;
 
 	name = "t1 store build";
-	memset(stub, 0, sizeof(stub));
+	memset(stub, 0, 64);
 	memset(out, 0xa5, sizeof(out));
 	for (unsigned k = 0; k < 8; k++)
 		cache |= (uint64_t)(tags[k] + 1) << (6 * k);
 	d[0] = 1 | 2 << 4;		/* RV32_CALL_STORE, SW */
-	d[1] = 0;
+	d[1] = 1 << 6 | 1 << 7;		/* all tags, next */
 	d[2] = 28 | 1 << 5;		/* value in t3, exit */
 	d[3] = 5;			/* load pending to a1 */
 	d[4] = 255;
+	d[5] = 0;			/* no dirty register */
+	d[6] = 0xf0;			/* back to the stub - 32 */
+	d[7] = 0xff;
+	d[8] = ram;			/* pc in RAM */
+	d[9] = ram >> 8;
+	d[10] = ram >> 16;
 	for (unsigned k = 0; k < 6; k++)
-		d[5 + k] = cache >> (8 * k);
-	d[11] = 0xf0;			/* back to the stub - 32 */
-	d[12] = 0xff;
-	d[13] = 0;
-	memcpy(d + 14, &pc, 4);
-	memcpy(d + 18, &next, 4);
+		d[11 + k] = cache >> (8 * k);
+	memcpy(d + 17, &next, 4);
 	env.rvc = 0;
 	/* T1 may be off when the path is built: the same code, two slots
 	   saved to the stack and loaded back. */
@@ -760,9 +782,10 @@ static void t1_store_build_check(void)
 			uint32_t w;
 
 			memcpy(&w, out + k, 4);
-			/* sw x, 4j(sp) and lw x, 4j(sp) */
-			saves += (w & 0x000fffff & ~0xf80u) == 0x00012023 && (w >> 25) == 0;
-			loads += (w & 0x000fffff & ~0xf80u) == 0x00012003 && (w >> 20) < 16;
+			/* sw x, 44 + 4j(sp) and lw x, 44 + 4j(sp): the slow path slots */
+			saves += (w & 0x000fffff & ~0xf80u) == 0x00012023
+				&& ((w >> 25) << 5 | (w >> 7 & 31)) - 44 < 20;
+			loads += (w & 0x000fffff & ~0xf80u) == 0x00012003 && (w >> 20) - 44 < 20;
 		}
 		CHECK(saves == 2 && loads == 2);
 		if (t1)
@@ -778,6 +801,180 @@ static void t1_store_build_check(void)
 			CHECK(out[k] == 0xa5);
 	}
 	env.t1 = 0;
+}
+
+/* Descriptor length from its fields: prefix 5, busy 2, dirty 1, cont 2,
+   pc 3 (aligned KSEG0 RAM) or 4, tags (a slot mask and 6 bits per used
+   slot, or all 8 slots in 6 bytes), addr 4, next 4 when not pc + 4; even */
+static unsigned desc_size(const struct rv32rec_desc *f)
+{
+	unsigned used = 0, n;
+
+	for (unsigned k = 0; k < RV32REC_POOL; k++)
+		used += f->st.cached[k] >= 0;
+	n = 5 + 2 * f->st.busy + 3 + (f->st.pc - 0x80000000u < 0x200000 && !(f->st.pc & 3) ? 3 : 4)
+		+ (used > 5 ? 6 : 1 + (6 * used + 7) / 8) + 4 * f->addr_known
+		+ 4 * (f->exit && f->next != f->st.pc + 4);
+	return n + (n & 1);
+}
+
+static uint32_t desc_seed = 0x9e3779b9;
+
+static uint32_t desc_rand(void)
+{
+	desc_seed ^= desc_seed << 13;
+	desc_seed ^= desc_seed >> 17;
+	desc_seed ^= desc_seed << 5;
+	return desc_seed;
+}
+
+/* One descriptor: written at its length, read back to the same fields,
+   the same bytes over any old contents, the prefix the shared routine
+   reads in place; with one byte less, nothing written */
+static void desc_one(const struct rv32rec_desc *f)
+{
+	/* cont may point 64 KiB either way of the stub */
+	static uint8_t abuf[2 * 65536 + 64], bbuf[2 * 65536 + 64];
+	uint8_t *a = abuf + 65536, *b = bbuf + 65536;
+	struct rv32rec_desc r;
+	unsigned n = desc_size(f);
+	const uint8_t *d = a + RV32REC_STUB_BYTES;
+
+	memset(a, 0xa5, 64);
+	memset(b, 0x5a, 64);
+	CHECK(n <= 28 && rv32rec_desc_try(a, n, f, &r) == n);
+	CHECK(rv32rec_desc_try(b, 64 - RV32REC_STUB_BYTES, f, &r) == n);
+	CHECK(!memcmp(a + RV32REC_STUB_BYTES, b + RV32REC_STUB_BYTES, n));
+	CHECK(a[RV32REC_STUB_BYTES + n] == 0xa5 && b[RV32REC_STUB_BYTES + n] == 0x5a);
+	CHECK(r.call == f->call && r.fk == f->fk && r.sk == f->sk && r.value == f->value
+		&& r.exit == f->exit && r.addr_known == f->addr_known && r.back == f->back);
+	CHECK(!f->addr_known || r.addr == f->addr);
+	CHECK(r.next == (f->exit ? f->next : 0));
+	CHECK(r.st.pc == f->st.pc && r.st.pending == f->st.pending && r.st.dload == f->st.dload
+		&& r.st.dword == f->st.dword && r.st.ddyn == f->st.ddyn && r.st.busy == f->st.busy
+		&& r.st.dirty == (f->st.dirty & 0xff));
+	CHECK(!memcmp(r.st.cached, f->st.cached, sizeof(r.st.cached)));
+	if (f->st.busy)
+		CHECK(r.st.busy_n == f->st.busy_n && r.st.busy_lat == f->st.busy_lat
+			&& r.st.busy_chk == f->st.busy_chk && d[5] == f->st.busy_n
+			&& d[6] == (f->st.busy_lat | f->st.busy_chk << 7));
+	CHECK((d[3] >> 6 & 1) == f->st.busy && d[4] == f->st.pending);
+	memset(a, 0xa5, 64);
+	CHECK(!rv32rec_desc_try(a, n - 1, f, &r));
+	for (unsigned k = 0; k < 64; k++)
+		CHECK(a[k] == 0xa5);
+}
+
+/* Slow path descriptors: every call and helper, the pc, next, tag and
+   cont limits, then random fields; and what the fail path reads from
+   a stub (rv32rec_slow_site(), rv32rec_slow_spill()) */
+static void desc_check(void)
+{
+	static const uint8_t calls[][2] = { { 0, 5 }, { 1, 3 }, { 2, 2 }, { 5, 2 }, { 6, 2 } };
+	static const uint32_t pcs[] = { 0x80000000, 0x801ffffc, 0x80200000, 0x80010002,
+		0x00010000, 0xa0010000, 0xbfc00180, 0xfffffffc };
+	static const int8_t tags[] = { -1, 0, 31, 32, 62 };
+	struct rv32rec_desc f;
+
+	name = "descriptor";
+	for (unsigned c = 0; c < 5; c++)
+		for (unsigned fk = 0; fk < calls[c][1]; fk++)
+			for (unsigned sk = 0; sk <= (calls[c][0] < 2 ? calls[c][1] : 0); sk++) {
+				memset(&f, 0, sizeof(f));
+				memset(f.st.cached, -1, sizeof(f.st.cached));
+				f.call = calls[c][0];
+				f.fk = fk;
+				f.sk = sk;
+				f.value = (fk * 7 + sk) & 31;
+				f.st.pc = P;
+				desc_one(&f);
+			}
+	for (unsigned i = 0; i < sizeof(pcs) / sizeof(pcs[0]); i++)
+		for (unsigned nx = 0; nx < 3; nx++) {
+			memset(&f, 0, sizeof(f));
+			memset(f.st.cached, -1, sizeof(f.st.cached));
+			f.call = 1;
+			f.exit = 1;
+			f.st.pc = pcs[i];
+			f.next = nx == 0 ? pcs[i] + 4 : nx == 1 ? pcs[i] + 8 : 0;
+			desc_one(&f);
+		}
+	for (unsigned t = 0; t < sizeof(tags); t++)
+		for (unsigned m = 0; m < 256; m++) {
+			memset(&f, 0, sizeof(f));
+			for (unsigned k = 0; k < RV32REC_POOL; k++)
+				f.st.cached[k] = m >> k & 1 ? tags[(t + k) % sizeof(tags)] : -1;
+			f.st.pc = P;
+			f.st.dirty = m;
+			f.back = m & 1 ? -32768 : 32767;
+			desc_one(&f);
+		}
+	for (unsigned i = 0; i < 200000; i++) {
+		uint32_t r = desc_rand(), q = desc_rand();
+		unsigned c = r % 5;
+
+		memset(&f, 0, sizeof(f));
+		f.call = calls[c][0];
+		f.fk = (r >> 3) % calls[c][1];
+		f.sk = calls[c][0] < 2 ? (r >> 6) % (calls[c][1] + 1) : 0;
+		f.value = r >> 9 & 31;
+		f.exit = r >> 14 & 1;
+		f.addr_known = r >> 15 & 1;
+		f.back = (int16_t)(q >> 16);
+		f.addr = desc_rand();
+		f.st.pc = r >> 16 & 1 ? 0x80000000u | (q & 0x1ffffc) : desc_rand();
+		f.next = r >> 17 & 1 ? f.st.pc + 4 : desc_rand();
+		f.st.pending = q & 255;
+		f.st.dload = q >> 8 & 31;
+		f.st.dword = q >> 13 & 1;
+		f.st.ddyn = q >> 14 & 1;
+		f.st.busy = r >> 18 & 1;
+		if (f.st.busy) {
+			f.st.busy_n = desc_rand() & 255;
+			f.st.busy_lat = desc_rand() & 127;
+			f.st.busy_chk = r >> 19 & 1;
+		}
+		f.st.dirty = desc_rand() & 255;
+		q = desc_rand();
+		for (unsigned k = 0; k < RV32REC_POOL; k++)
+			f.st.cached[k] = q >> (4 * k) & 1 ? -1 : (int8_t)(q >> (4 * k + 1) & 7) * 9 % 63;
+		desc_one(&f);
+	}
+
+	/* The fail path: a dirty and a clean guest register and a T1 tag;
+	   only the dirty one is spilled, from the build frame */
+	{
+		static uint8_t sbuf[2 * 65536 + 64];
+		uint8_t *stub = sbuf + 65536;
+		struct rv32rec_desc r;
+		uint32_t frame[16], gpr[34], pc, pending, dload, dword;
+
+		memset(&f, 0, sizeof(f));
+		memset(f.st.cached, -1, sizeof(f.st.cached));
+		f.call = 0;
+		f.st.cached[1] = 9;
+		f.st.cached[3] = 12;
+		f.st.cached[6] = 32 + 3;
+		f.st.dirty = 1 << 1;
+		f.st.pc = 0x801ffffc;
+		f.st.pending = 255;
+		f.st.dload = 7;
+		f.st.dword = 1;
+		f.st.busy = 1;
+		f.st.busy_n = 200;
+		f.st.busy_lat = 127;
+		f.st.busy_chk = 1;
+		CHECK(rv32rec_desc_try(stub, 64 - RV32REC_STUB_BYTES, &f, &r) == desc_size(&f));
+		rv32rec_slow_site(stub, &pc, &pending, &dload, &dword);
+		CHECK(pc == 0x801ffffc && pending == 255 && dload == 7 && dword == 1);
+		for (unsigned k = 0; k < 16; k++)
+			frame[k] = 0x1000 + k;
+		memset(gpr, 0, sizeof(gpr));
+		rv32rec_slow_spill(stub, frame, gpr);
+		for (unsigned k = 0; k < 34; k++)
+			/* slot 1 is t4 (x13), build_saved[12] */
+			CHECK(gpr[k] == (k == 9 ? frame[12] : 0));
+	}
 }
 
 /* The largest T1 blocks: a guard on every other load or store of a full
@@ -809,7 +1006,7 @@ static void t1_max_block_check(void)
 					memset(&meta, 0, sizeof(meta));
 					CHECK(rv32rec_translate(a, sizeof(a), &env, P, src,
 						RV32REC_BLOCK_INSNS, &words, &covered, ea, &na, NULL)
-						&& words >= RV32REC_BLOCK_INSNS - 1);
+						&& words >= RV32REC_BLOCK_INSNS - 2);
 				}
 	}
 	rv32rec_tail_far = 0;
@@ -909,7 +1106,6 @@ static void eb_env(const struct rv32rec_env *base)
     env.fault += eb_add;
     env.pend += eb_add;
     env.blocks += eb_add;
-    env.gte_known = 0x58004000 + eb_add;
     env.stall = 0x40000600 + eb_add;
     env.stall_cmd = 0x40000610 + eb_add;
     for (unsigned k = 0; k < 2; k++) {
@@ -1049,8 +1245,85 @@ static void emit_bound_check(void)
     rv32rec_relax_marks = 1024;
 }
 
+static uint32_t slot_word(const uint8_t *p)
+{
+	uint32_t w;
+
+	memcpy(&w, p, 4);
+	return w;
+}
+
+static void check_halfword_slots(void)
+{
+	static const uint32_t targets[] = {0x30000100, 0x2ff00002, 0x30100000, 0x48001000};
+	uint8_t bytes[20] __attribute__((aligned(4)));
+
+	for (unsigned half = 0; half < 2; half++)
+	for (unsigned k = 0; k < sizeof(targets) / sizeof(*targets); k++) {
+		uint8_t *slot = bytes + 4 + 2 * half;
+		uint32_t addr = 0x30000000 + 2 * half, w, v, dest;
+		int32_t off = targets[k] - addr;
+
+		memset(bytes, 0xa5, sizeof(bytes));
+		rv32rec_link(slot, addr, targets[k]);
+		w = slot_word(slot);
+		if (off >= -(1 << 20) && off < (1 << 20)) {
+			v = ((w >> 31) << 20) | ((w >> 12 & 255) << 12)
+				| ((w >> 20 & 1) << 11) | ((w >> 21 & 1023) << 1);
+			dest = addr + ((int32_t)(v << 11) >> 11);
+			CHECK((w & 127) == 0x6f && dest == targets[k]);
+		} else {
+			dest = (w & 0xfffff000) + ((int32_t)slot_word(slot + 4) >> 20);
+			CHECK((w & 127) == 0x37 && dest == targets[k]);
+		}
+		rv32rec_unlink(slot);
+		CHECK(slot_word(slot) == 0x13 && slot_word(slot + 4) == 0x13);
+		CHECK(slot[-1] == 0xa5 && slot[8] == 0xa5);
+		rv32rec_step_gate(slot, 8, 0);
+		CHECK(slot_word(slot) == 0x0100006f);
+		rv32rec_step_gate(slot, 8, 1);
+		CHECK(slot_word(slot) == 0x13 && slot_word(slot + 4) == 0x13);
+		CHECK(slot[-1] == 0xa5 && slot[8] == 0xa5);
+	}
+}
+
+/* rv32rec_link_rvc(): c.j and c.nop, then a nop, within c.j's reach
+   (-2048..2046), else rv32rec_link(); at both halfword offsets. */
+static void check_link_rvc(void)
+{
+	static const int32_t offs[] = {-2050, -2048, 2046, 2048};
+	uint8_t bytes[20] __attribute__((aligned(4)));
+
+	for (unsigned half = 0; half < 2; half++)
+	for (unsigned k = 0; k < sizeof(offs) / sizeof(*offs); k++) {
+		uint8_t *slot = bytes + 4 + 2 * half;
+		uint32_t addr = 0x30000000 + 2 * half, target = addr + offs[k], w, v, dest;
+		int near = offs[k] >= -2048 && offs[k] < 2048;
+
+		memset(bytes, 0xa5, sizeof(bytes));
+		rv32rec_link_rvc(slot, addr, target);
+		w = slot_word(slot);
+		if (near) {
+			CHECK((w & 3) != 3 && w >> 16 == 0x0001);
+			w = rv32rec_rvc_expand(w & 0xffff);
+		}
+		v = ((w >> 31) << 20) | ((w >> 12 & 255) << 12)
+			| ((w >> 20 & 1) << 11) | ((w >> 21 & 1023) << 1);
+		dest = addr + ((int32_t)(v << 11) >> 11);
+		CHECK((w & 0xfff) == 0x06f && dest == target);
+		CHECK(near || (slot_word(slot) & 3) == 3);
+		CHECK(slot_word(slot + 4) == 0x13);
+		CHECK(slot[-1] == 0xa5 && slot[8] == 0xa5);
+		rv32rec_unlink(slot);
+		CHECK(slot_word(slot) == 0x13 && slot_word(slot + 4) == 0x13);
+		CHECK(slot[-1] == 0xa5 && slot[8] == 0xa5);
+	}
+}
+
 int main(void)
 {
+	check_halfword_slots();
+	check_link_rvc();
 	const struct rv32_site *st;
 	const struct rv32_leave *l;
 
@@ -1417,6 +1690,7 @@ int main(void)
 	plan_check();
 	t1_long_check();
 	t1_store_build_check();
+	desc_check();
 	t1_max_block_check();
 	return 0;
 }

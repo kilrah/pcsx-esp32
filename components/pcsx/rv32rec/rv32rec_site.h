@@ -5,6 +5,7 @@
 #ifndef RV32REC_SITE_H
 #define RV32REC_SITE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* Pool registers that cache guest registers within a block */
@@ -51,6 +52,22 @@ struct rv32_site {
 	uint8_t busy, busy_lat, busy_chk;
 	uint32_t busy_n;
 };
+
+#if defined(RV32REC_TEST) || defined(RV32REC_T1_TEST)
+/* A slow path descriptor's fields (tests); sk is the
+   scratchpad routine + 1 */
+struct rv32rec_desc {
+	uint8_t call, fk, sk, value, exit, addr_known;
+	int16_t back;
+	uint32_t next, addr;
+	struct rv32_site st;
+};
+
+size_t rv32rec_desc_try(void *stub, size_t room, const struct rv32rec_desc *f,
+	struct rv32rec_desc *out);
+/* Reads the descriptor after stub; returns its length */
+size_t rv32rec_desc_read(const void *stub, struct rv32rec_desc *out);
+#endif
 
 /* How an exit sets psxRegs.pc */
 enum {

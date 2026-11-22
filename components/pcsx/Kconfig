@@ -124,7 +124,8 @@ config PCSX_RV32REC_CODE_KB
     depends on PCSX_RV32REC
     help
         PSRAM for generated code, in regions of up to 1 MiB that are
-        dropped in turn when it is full. The link table grows with it.
+        dropped in turn when it is full. The link table holds 3.5 links
+        per KiB (at least 16,384; 28 bytes each, in PSRAM).
 
 config PCSX_RV32REC_RVC
     bool "Compressed instructions in RV32 recompiler blocks"

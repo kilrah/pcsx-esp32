@@ -10,18 +10,19 @@
 
 struct psxRegisters;
 
-/* Calls the block body with s0 = regs, s1 = the shared exit, s3 = 0 and
-   s4 = budget. Generated code counts pending instructions in s3 and
-   treats an event as due when s3 >= s4. From a count of tg (tm) on, the
-   GTE (multiply/divide) busy cycle is not ahead of the cycle. Returns reason << 1 | branch in
-   the low word and s3 in the high word; the caller adds s3 instructions
-   to the cycle count. With branch set, pc is the result of a guest branch;
-   the caller then runs the branch test if an event is due. */
+/* Calls the block body with sp = regs - RV32REC_SLOTS, s1 = the shared
+   exit, s3 = 0 and s4 = budget. Generated code counts pending instructions
+   in s3 and treats an event as due when s3 >= s4. From a count of tg (tm)
+   on, the GTE (multiply/divide) busy cycle is not ahead of the cycle.
+   Returns reason << 1 | branch in the low word and s3 in the high word;
+   the caller adds s3 instructions to the cycle count. With branch set, pc
+   is the result of a guest branch; the caller then runs the branch test if
+   an event is due. */
 typedef uint64_t (*rv32rec_enter)(struct psxRegisters *regs, void *body,
 	int32_t budget, uint32_t tg, uint32_t tm);
 
-/* From RV32REC_X_EXEC on, the caller runs the instruction at pc in the
-   interpreter; the code has not run it. */
+/* From RV32REC_X_EXEC on, the caller runs the instruction at pc; the code
+   has not run it. */
 enum rv32rec_reason {
 	RV32REC_X_BRANCH,	/* unlinked branch exit */
 	RV32REC_X_DUE,		/* event due at a branch */
@@ -99,6 +100,12 @@ struct rv32rec_env {
 	uintptr_t page_pair;
 	uintptr_t ram;		/* guest RAM; fixed while code exists */
 	uintptr_t budget;	/* int32_t */
+	/* The slots below psxRegs (RV32REC_SLOTS bytes): word 0 is the
+	   caller's sp while generated code runs */
+	uintptr_t slots;
+	/* Calls C at x30 with the caller's stack; returns to x31. c_call0 is
+	   for code that has not moved sp. */
+	uintptr_t c_call, c_call0;
 	/* struct rv32rec_cb, for the callback entry of rv32rec_stub() */
 	uintptr_t cb;
 	/* struct rv32rec_fault, written at an overflow in a delay slot */
@@ -122,6 +129,10 @@ struct rv32rec_env {
 	   routines also write RAM through the write LUT. */
 	uintptr_t spad_load[5];
 	uintptr_t spad_store[3];
+	/* I/O reads after a scratchpad load miss, by spad_load kind (LBU,
+	   LHU, LW; 0 for the others): in the first shared routines only, 0
+	   while writing them */
+	uintptr_t io_read[5];
 	/* GTE stall checks of COP2 transfers and of GTE commands, the ones
 	   generated code calls: [0] with 32-bit cycle arithmetic, for a
 	   subCycleStep up to RV32REC_STEP32, else [1]. A stall adds its
@@ -131,6 +142,10 @@ struct rv32rec_env {
 	/* Adds t1 cycles to the cycle count and sets s4 and *budget to the
 	   new budget (MFHI and MFLO stalls) */
 	uintptr_t stall_add;
+	/* The tail of an unlinked exit_slot(): pc = the word after the call
+	   (at ra), a0 = RET(BRANCH, 1) ([0]) or RET(CUT, 0) ([1]), then the
+	   exit sequence */
+	uintptr_t exit_tail[2];
 	/* Stores a pending GTE busy cycle (t1 = n | lat << 8) and sets the
 	   frame flag; busy_set - 8 first returns when the flag is set */
 	uintptr_t busy_set;
@@ -142,9 +157,24 @@ struct rv32rec_env {
 	uintptr_t nclip;
 	uint8_t gte_nclip;
 	/* RTPS with sf = 1, lm = 0 (RV32_CALL_RTPS); built when gte_rtps,
-	   gte_known and gte_divtab are set */
+	   gte_divtab are set */
 	uintptr_t rtps;
 	uint8_t gte_rtps;
+	/* DPCS with sf = 1 by lm, only lm = 0 built (RV32_CALL_DPCS): one
+	   copy after the shared routines of the first rv32rec_shared() call,
+	   not in the region copies; built with the RTPS routine. The pool
+	   registers stay. */
+	uintptr_t dpcs[2];
+	/* MVMVA with mx 0-2 and cv other than 2 (RV32_CALL_MVMVA), by
+	   sf << 3 | lm << 2 | (cv == 3) << 1 | (v == 3); built with the RTPS
+	   routine. The site passes x28 = the matrix, x29 = the vector (V or
+	   IR1), x10 = the translation (cv 0, 1) and x14 = the
+	   rv32rec_gte_known bits it needs. Out of range, the routine forms
+	   the command from these and its entry and runs gte.c's MVMVA. */
+	uintptr_t mvmva[16];
+	/* RTPT with sf = 1 by lm (RV32_CALL_RTPT); built with the RTPS
+	   routine. It also uses the pool registers. */
+	uintptr_t rtpt[2];
 	/* gte_divider_tab */
 	uintptr_t gte_divtab;
 	/* The shared routines (rv32rec_shared()) and their copy at the start
@@ -159,7 +189,7 @@ struct rv32rec_env {
 	uint8_t stalls;		/* !DisableStalls when the code was built */
 	uint8_t cu2;		/* SR.CU2 when the code was built */
 	uint8_t hle;		/* Config.HLE when the code was built */
-	uint8_t rvc;		/* compressed instructions (C, Zcb) in blocks */
+	uint8_t rvc;		/* compressed instructions (C, Zcb) */
 	/* subCycleStep >= 0x10000 when the code was built: each instruction
 	   adds a cycle */
 	uint8_t step1;
@@ -173,9 +203,6 @@ struct rv32rec_env {
 	uint32_t (*gte_handler_nf)(uint32_t code);
 	/* At translation: the cycles of each GTE command (gte_cycletab) */
 	const uint8_t *gte_cycles;
-	/* uint32_t, cleared by CTC2 to registers 0-23 (rv32rec_gte_known);
-	   0: not cleared */
-	uintptr_t gte_known;
 	/* Slow paths built on first use: helper calls in block tails are
 	   stubs (RV32REC_STUB_BYTES and a descriptor) that call the shared
 	   slow_build routine, which calls slow_build_fn:
@@ -227,6 +254,52 @@ struct rv32rec_jrc {
 void rv32rec_jrc_way(void *way, uint32_t pc);
 void rv32rec_jrc_open(void *gate);
 
+/* Generated code runs with sp RV32REC_SLOTS bytes below psxRegs. Under
+   sp, RV32REC_LOW bytes take interrupt frames and the pushes of generated
+   code; C runs on the caller's stack. */
+#define RV32REC_SLOTS	64
+#define RV32REC_LOW	512
+
+/* rv32rec_gte_known, then rv32rec_gte_unr: two words at psxRegs +
+   RV32REC_KNOWN_AT, after psxRegisters. The board places them in its
+   psxRegs room at RV32REC_KNOWN_BOARD (main/cpu0_stack.h CPU0_GTE_KNOWN). */
+#define RV32REC_KNOWN_BOARD	880
+#ifdef PCSX_CPU0_STACK_REGS
+#define RV32REC_KNOWN_AT	RV32REC_KNOWN_BOARD
+#else
+#define RV32REC_KNOWN_AT	((sizeof(struct psxRegisters) + 3) & ~(size_t)3)
+#endif
+
+/* rv32rec_gte_unr: the divide's constant */
+#define RV32REC_GTE_UNR	0x2000080u
+
+/* rv32rec_gte_known bits, one byte per group of CP2C registers that a
+   CTC2 clears (rv32rec_gte_group()). Byte 0, registers 0-7, 24, 25, 27
+   and 28: the rotation matrix (matrix 0), TR (vector 0), OFX and OFY in
+   [-2^30, 2^30) (OF), DQA in [-2^14, 2^14) and DQB in [-2^30, 2^30) (DQ).
+   Byte 1, registers 8-23: the light and colour matrices (1, 2), BK and
+   FC (vectors 1, 2). A matrix bit: all entries in [-2^14, 2^14); a vector
+   bit: all in [-2^30, 2^30). Bits 16-31 are not used. */
+#define RV32REC_GTE_MATRIX(s)	(1u << ((s) ? 6 + 2 * (s) : 0))
+#define RV32REC_GTE_VECTOR(s)	(RV32REC_GTE_MATRIX(s) << 1)
+#define RV32REC_GTE_OF	0x04u
+#define RV32REC_GTE_DQ	0x08u
+/* q4-q6 hold the rotation matrix rows (the RTPS routines' PIE); byte 0,
+   so a CTC2 to the rotation matrix clears it */
+#define RV32REC_GTE_Q	0x10u
+
+/* The bits a CTC2 to control register reg clears */
+static inline uint32_t rv32rec_gte_group(int reg)
+{
+	if (reg < 8 || reg == 24 || reg == 25 || reg == 27 || reg == 28)
+		return 0xffu;
+	return reg < 24 ? 0xff00u : 0;
+}
+/* Bytes under sp that generated code leaves for an interrupt frame */
+#define RV32REC_IRQ_ROOM	160
+/* Where that area is for C, when not just under psxRegs (host tests) */
+extern uint8_t *rv32rec_low;
+
 /* A stub's entry: a link slot (rv32rec_link()) that calls slow_build
    until its path is built */
 #define RV32REC_STUB_BYTES	8
@@ -237,6 +310,9 @@ void rv32rec_jrc_open(void *gate);
 /* Translations dropped at the output end, then made again with fewer
    words */
 extern unsigned rv32rec_emit_drops;
+/* Set when a room test of the last translation took its short choice,
+   in any emission: more room could give other code. */
+extern unsigned char rv32rec_room_short;
 
 #ifdef RV32REC_T1_TEST
 /* Test hooks: every T1 guard fails; guards and covered loads emitted */
@@ -253,6 +329,8 @@ extern unsigned rv32rec_t1_watch_covered;
 extern unsigned rv32rec_t1_pre, rv32rec_t1_join_kept, rv32rec_t1_join_lost;
 /* Accesses and guards that test the scratchpad first */
 extern unsigned rv32rec_spad_first;
+/* 4b-join: pool registers kept over a forward label */
+extern unsigned rv32rec_join_kept;
 /* Code room of a translation, at most this when set */
 extern size_t rv32rec_room_cap;
 #endif
@@ -287,7 +365,7 @@ struct rv32rec_resident {
 #define RV32REC_CHECK	12
 #define RV32REC_BODY	16
 
-/* Link slots are 4-byte aligned and keep their length. */
+/* Link slots are 2-byte aligned and keep their length. */
 #define RV32REC_SLOT	8
 
 /* A block exit with a constant guest target. */
@@ -295,6 +373,7 @@ struct rv32rec_exit {
 	uint32_t slot;		/* offset of the link slot from out */
 	uint32_t target;	/* guest pc */
 	uint8_t check;		/* enter the target at its event check */
+	uint16_t prepare;	/* bytes before slot of the pending-load gate */
 };
 
 #define RV32REC_MAX_EXITS	(RV32REC_BLOCK_INSNS + 1)
@@ -314,6 +393,13 @@ struct rv32rec_cb {
 /* Writes the shared entry and exit at out, which is 4-byte aligned. The
    entry is at out, the callback entry at *cb_entry. Returns the size. */
 size_t rv32rec_stub(void *out, const struct rv32rec_env *env, size_t *cb_entry);
+/* Resume after a due island exit: pool, s2 and the token in
+   RV32REC_RESUME_WORDS words at
+   sp + RV32REC_RESUME_AT, the bottom of the area under sp; the resume
+   body's offset in the stub */
+#define RV32REC_RESUME_AT	(-RV32REC_LOW)
+#define RV32REC_RESUME_WORDS	10
+extern size_t rv32rec_resume_body, rv32rec_resume_save;
 
 /* Writes the resident routine for SYSCALL a0 = 1 or 2 (EnterCritical,
    ExitCritical) at out, which is 4-byte aligned, with at most room bytes.
@@ -410,11 +496,21 @@ size_t rv32rec_translate_step(void *out, size_t room,
 	const struct rv32rec_env *env, uint32_t pc,
 	const uint32_t *src, unsigned count, unsigned *words, unsigned *covered);
 
+/* Also links exits whose pending loads have been applied. */
+size_t rv32rec_translate_step_links(void *out, size_t room,
+	const struct rv32rec_env *env, uint32_t pc,
+	const uint32_t *src, unsigned count, unsigned *words, unsigned *covered,
+	struct rv32rec_exit *exits, unsigned *nexits);
+
 /* Points a link slot at code; addresses are as seen by generated code. */
 void rv32rec_link(void *slot, uint32_t slot_addr, uint32_t target_addr);
+/* rv32rec_link() with c.j where it reaches */
+void rv32rec_link_rvc(void *slot, uint32_t slot_addr, uint32_t target_addr);
 
 /* Returns a link slot to the shared exit. */
 void rv32rec_unlink(void *slot);
+
+void rv32rec_step_gate(void *gate, unsigned prepare, int open);
 
 /* Returns nonzero if the instruction is translated to native code. */
 int rv32rec_is_native(uint32_t code);
