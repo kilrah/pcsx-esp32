@@ -23,6 +23,9 @@
 #ifdef UNAI_ROWS_IL
 #define unai_poly_ft_rv			unai_poly_ft_rv_il
 #define unai_poly_4bpp_ld_rows_rv	unai_poly_4bpp_ld_rows_rv_il
+#define unai_poly_rows_ap		unai_poly_rows_ap_il
+#define unai_poly_rows_fill		unai_poly_rows_fill_il
+#define unai_poly_rows_rejoin		unai_poly_rows_rejoin_il
 #endif
 
 /* Byte offsets in struct unai_rows_rv (unai_poly.c) */
@@ -65,6 +68,7 @@
 #define FR_BODY		80
 #define FR_CFG		84
 #define FR_PASS		88
+#define FR_IDX		92	/* color index of a pixel pair (pair rows) */
 
 /* Registers: s0 st, s1 dst, s2 u, s3 v (bytes), s4 u step, s5 v step
    (bytes), s6 u mask, s7 v mask, s8 texture base, s9-s11 and t3 the light
@@ -72,6 +76,16 @@
    scratch. Rows: a0
    v step (texels), a1 x3, a2 x4, a3 u3, a4 v3, a5 rows left, a6 y, a7
    VRAM row. t0-t2 scratch. */
+
+/* Call of fill from a slow stub; the pair rows (unai_poly_rows_ap.S) call
+   it in the rows object */
+.macro fillcall
+#ifdef UNAI_ROWS_AP
+	call	unai_poly_rows_fill
+#else
+	jal	fill
+#endif
+.endm
 
 /* Light table entry of a texel at t0 to t2. Uses t1. */
 .macro lookup rk
@@ -89,7 +103,7 @@
 	.subsection RS_SUB + 1
 8:	bnez	t2, 9f
 	mv	t1, \rk
-	jal	fill
+	fillcall
 	bgez	t2, 9f
 	sh	t2, \off(s1)
 	j	9f
@@ -151,7 +165,7 @@
 	.subsection RS_SUB + 1
 8:	bnez	t2, 9f
 	mv	t1, \rk
-	jal	fill
+	fillcall
 	li	t6, 0x7bde
 	bgez	t2, 9f
 	blendst	\off
@@ -214,6 +228,129 @@
 	\m	s11, 4
 3:
 .endm
+
+#ifdef PCSX_GPU_APPROX
+/* Half horizontal texture resolution (pcsx_gpu_approx): pixels 2k and
+   2k + 1 of a VRAM row take the texel of pixel 2k, each with its own light
+   row (dither). A transparent texel leaves both. */
+
+/* Color index of the texel at u s2 (and v s3, or row t5 if fixed) to t0.
+   Uses t1. */
+.macro tex2 fixed
+.if \fixed
+	srli	t1, s2, 11
+	and	t1, t1, s6
+	add	t0, t1, t5
+.else
+	and	t0, s3, s7
+#ifdef PCSX_VRAM_STRIDE
+	srli	t1, t0, 5
+	add	t0, t0, t1
+#endif
+	srli	t1, s2, 11
+	and	t1, t1, s6
+	add	t0, t0, s8
+	add	t0, t0, t1
+.endif
+	lbu	t0, 0(t0)
+	srli	t1, s2, 8
+	andi	t1, t1, 4
+	srl	t0, t0, t1
+	andi	t0, t0, 15
+.endm
+
+/* Store entry t2 at off, plain or blended */
+.macro st2 b, off
+.if \b
+	blendst	\off
+.else
+	sh	t2, \off(s1)
+.endif
+.endm
+
+/* Pixels off and off + 2 from one texel with light rows rke and rko; u
+   and v move on two pixels */
+.macro pix2 rke, rko, off, fixed, b
+	tex2	\fixed
+	sh2add	t2, t0, \rke
+	lw	t2, 0(t2)
+	sh2add	t1, t0, \rko
+	lw	ra, 0(t1)
+	bgez	t2, 8f
+	bgez	ra, 8f
+	st2	\b, \off
+	mv	t2, ra
+	st2	\b, \off + 2
+	/* an entry not filled yet or a transparent texel; the texel read
+	   once stays for both pixels */
+	.subsection RS_SUB + 1
+8:	bgtz	t2, 9f
+	sw	t0, FR_IDX(sp)
+	bltz	t2, .Lp2e\@
+	mv	t1, \rke
+	fillcall
+.if \b
+	li	t6, 0x7bde
+.endif
+	bgez	t2, 9f
+.Lp2e\@:
+	st2	\b, \off
+	lw	t0, FR_IDX(sp)
+	sh2add	t1, t0, \rko
+	lw	t2, 0(t1)
+	bnez	t2, .Lp2o\@
+	mv	t1, \rko
+	fillcall
+.if \b
+	li	t6, 0x7bde
+.endif
+.Lp2o\@:
+	st2	\b, \off + 2
+	j	9f
+	.subsection RS_SUB
+9:	sh1add	s2, s4, s2
+.if !\fixed
+	sh1add	s3, s5, s3
+.endif
+.endm
+
+/* t4 pixels from s1 in pairs of a VRAM row with the pixel macro m1 for a
+   pixel alone */
+.macro span2 m1, fixed, b
+	andi	t0, s1, 2
+	beqz	t0, .Ls2a\@
+	\m1	s9, 0
+	addi	s1, s1, 2
+	/* light rows from pixel x + 1 */
+	mv	t1, s9
+	mv	s9, s10
+	mv	s10, s11
+	mv	s11, t3
+	mv	t3, t1
+	addi	t4, t4, -1
+	beqz	t4, .Ls2e\@
+.Ls2a\@:
+	addi	t4, t4, -4
+	bltz	t4, .Ls2t\@
+.Ls2l\@:
+	pix2	s9, s10, 0, \fixed, \b
+	pix2	s11, t3, 4, \fixed, \b
+	addi	s1, s1, 8
+	addi	t4, t4, -4
+	bgez	t4, .Ls2l\@
+.Ls2t\@:
+	andi	t0, t4, 2
+	beqz	t0, .Ls2o\@
+	pix2	s9, s10, 0, \fixed, \b
+	addi	s1, s1, 4
+	mv	s9, s11
+.Ls2o\@:
+	andi	t0, t4, 1
+	beqz	t0, .Ls2e\@
+	\m1	s9, 0
+.Ls2e\@:
+.endm
+#endif
 
 /* int unai_poly_ft_rv(const struct unai_poly_ft_cmd *c)
    Sets up and draws a supported 4 bpp polygon command as
@@ -380,6 +517,7 @@
 9:
 .endm
 
+#ifndef UNAI_ROWS_AP
 	UNAI_HOT_TEXT
 	.balign 4
 	.global unai_poly_ft_rv
@@ -720,10 +858,11 @@ unai_poly_ft_rv:
 	addi	sp, sp, FT_FRAME
 	ret
 	.size unai_poly_ft_rv, . - unai_poly_ft_rv
+#endif
 
 /* The row loop of .Lbody with the pixel macros p and pr; b: blending
    mode 0 (t6 holds 0x7bde in the spans) */
-.macro rows sfx, p, pr, b
+.macro rows sfx, p, pr, b, ap=0
 .Lrow\sfx:
 	/* xa and xb as gpuDrawPolyFT(); a row without pixels goes on at once */
 	lw	t5, RS_XMIN(s0)
@@ -771,7 +910,11 @@ unai_poly_ft_rv:
 	li	t6, 0x7bde
 .endif
 	beqz	a0, .Lfixed\sfx
+.if \ap
+	span2	\p, 0, \b
+.else
 	span	\p
+.endif
 .Lnext\sfx:
 	lw	t0, RS_DX3(s0)
 	lw	t1, RS_DX4(s0)
@@ -804,10 +947,15 @@ unai_poly_ft_rv:
 	add	t5, t5, t1
 #endif
 	add	t5, t5, s8
+.if \ap
+	span2	\pr, 1, \b
+.else
 	span	\pr
+.endif
 	j	.Lnext\sfx
 .endm
 
+#ifndef UNAI_ROWS_AP
 	UNAI_HOT_TEXT
 	.balign 4
 	.global unai_poly_4bpp_ld_rows_rv
@@ -850,6 +998,15 @@ unai_poly_4bpp_ld_rows_rv:
 	lw	s8, RS_TBA(s0)
 	lw	t0, RS_LIT(s0)
 	la	t1, unai_poly_lit_blend0
+#ifdef PCSX_GPU_APPROX
+	lui	t2, %hi(pcsx_gpu_approx)
+	lw	t2, %lo(pcsx_gpu_approx)(t2)
+	beqz	t2, 1f
+	jump	unai_poly_rows_ap, t3
+1:
+	.global unai_poly_rows_rejoin
+unai_poly_rows_rejoin:
+#endif
 	beq	t0, t1, .Lrowb
 	/* Each row loop with its slow stubs next to it, in reach of its
 	   branches; the return and the fill after them */
@@ -859,7 +1016,7 @@ unai_poly_4bpp_ld_rows_rv:
 	.set	RS_SUB, 4
 	.subsection RS_SUB
 	rows	b, pixb, pixb_row, 1
-	.subsection 6
+	.subsection 10
 
 .Lret:
 	lw	ra, 0(sp)
@@ -919,6 +1076,10 @@ unai_poly_4bpp_ld_rows_rv:
 	sw	t2, \off(a3)
 .endm
 
+#ifdef PCSX_GPU_APPROX
+	.global unai_poly_rows_fill
+unai_poly_rows_fill:
+#endif
 fill:
 	sw	a0, FR_FILL(sp)
 	sw	a2, FR_FILL + 8(sp)
@@ -1244,4 +1405,37 @@ fill_k:
 /* dither values of rows {0, 1, 4, 5} and {2, 3, 6, 7} */
 fill_dv:
 	.half	-64, -48, 0, 16, -32, -16, 32, 48
+#endif
+#endif
+
+#ifdef UNAI_ROWS_AP
+/* void unai_poly_rows_ap(void): the rows of .Lbody above with one texel per
+   pixel pair, entered from .Lbody with its registers set (t0 RS_LIT, t1
+   unai_poly_lit_blend0); returns with the frame's ra as .Lbody. In flash. */
+	.text
+	.balign 4
+	.global unai_poly_rows_ap
+	.type unai_poly_rows_ap, @function
+unai_poly_rows_ap:
+	/* pairs where |du| and |dv| are at most t2 (pcsx_gpu_approx, 1/1024
+	   texel per pixel; all ones: everywhere), else the rows above */
+	addi	t3, t2, 1
+	beqz	t3, 1f
+	neg	t3, s4
+	max	t3, s4, t3
+	neg	t4, a0
+	max	t4, a0, t4
+	maxu	t3, t3, t4
+	bleu	t3, t2, 1f
+	jump	unai_poly_rows_rejoin, t3
+1:
+	.set	RS_SUB, 0
+	.subsection RS_SUB
+	beq	t0, t1, .Lrowd
+	rows	c, pix, pix_row, 0, 1
+	.set	RS_SUB, 2
+	.subsection RS_SUB
+	rows	d, pixb, pixb_row, 1, 1
+	.subsection 4
+	.size unai_poly_rows_ap, . - unai_poly_rows_ap
 #endif

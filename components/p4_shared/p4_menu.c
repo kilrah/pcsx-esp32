@@ -24,6 +24,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
+#if CONFIG_PCSX_GPU_APPROX
+#include "esp_attr.h"
+#endif
 
 /* The 480-line mode until a choice is saved, from the panel rows */
 static enum pcsx_interlace interlace_default(void)
@@ -130,6 +133,9 @@ enum item
     ITEM_MUTE,
     ITEM_STALLS,
     ITEM_INTERLACE,
+#if CONFIG_PCSX_GPU_APPROX
+    ITEM_APPROX,
+#endif
     ITEM_AUTO_SAVE,
     ITEM_AUTO_LOAD,
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
@@ -156,6 +162,9 @@ static const char *const page_names[] = {"Main", "Settings", "Game List", "Setti
 static const char *const item_names[ITEMS] = {
     "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "File Transfer",
     "Settings", "Frameskip", "Threshold", "Volume", "Mute", "CPU Stalls", "Interlace",
+#if CONFIG_PCSX_GPU_APPROX
+    "GPU Approx",
+#endif
     "Auto Save", "Auto Load",
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     "Virtual Pad", "Pad Opacity",
@@ -169,6 +178,9 @@ static const enum page item_pages[ITEMS] = {
     [ITEM_MUTE] = PAGE_SETTINGS,
     [ITEM_STALLS] = PAGE_SETTINGS,
     [ITEM_INTERLACE] = PAGE_SETTINGS,
+#if CONFIG_PCSX_GPU_APPROX
+    [ITEM_APPROX] = PAGE_SETTINGS,
+#endif
     [ITEM_AUTO_SAVE] = PAGE_SETTINGS,
     [ITEM_AUTO_LOAD] = PAGE_SETTINGS,
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
@@ -204,6 +216,13 @@ static const char *const interlace_keys[PCSX_INTERLACE_MODES] = {
 static const char *const interlace_names[PCSX_INTERLACE_MODES] = {
     "Progressive", "Discard", "Bob", "Weave",
 };
+#if CONFIG_PCSX_GPU_APPROX
+/* As in the settings file; frontend task only, in PSRAM. The mode itself
+   is in pcsx_control. */
+static EXT_RAM_BSS_ATTR int approx_saved;
+static const char *const approx_keys[PCSX_GPU_APPROX_MODES] = {"off", "auto", "auto+", "full"};
+static const char *const approx_names[PCSX_GPU_APPROX_MODES] = {"Off", "Auto", "Auto+", "Full"};
+#endif
 /* The menu's state slot (0-9 or MENU_AUTO_SLOT), set by the console task
    and read by the frontend task */
 static atomic_uint state_slot;
@@ -431,6 +450,10 @@ static bool item_value(enum item item, char *value, size_t size)
         snprintf(value, size, "< %s >", atomic_load(&stalls_on) ? "On" : "Off");
     else if (item == ITEM_INTERLACE)
         snprintf(value, size, "< %s >", interlace_names[pcsx_board_interlace()]);
+#if CONFIG_PCSX_GPU_APPROX
+    else if (item == ITEM_APPROX)
+        snprintf(value, size, "< %s >", approx_names[pcsx_control_gpu_approx()]);
+#endif
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     else if (item == ITEM_VIRTUAL_PAD)
         snprintf(value, size, p4_board_virtual_pad_enabled() ? "< On >" : "< Off >");
@@ -895,6 +918,11 @@ static void direction(uint16_t buttons)
         atomic_store(&stalls_on, !atomic_load(&stalls_on));
     else if (menu.items[menu.cursor] == ITEM_INTERLACE)
         step_interlace(right ? 1 : -1);
+#if CONFIG_PCSX_GPU_APPROX
+    else if (menu.items[menu.cursor] == ITEM_APPROX)
+        pcsx_control_set_gpu_approx((enum pcsx_gpu_approx)((pcsx_control_gpu_approx()
+                + (right ? 1 : PCSX_GPU_APPROX_MODES - 1)) % PCSX_GPU_APPROX_MODES));
+#endif
     else if (menu.items[menu.cursor] == ITEM_AUTO_SAVE)
         atomic_store(&state_auto_save, !atomic_load(&state_auto_save));
     else if (menu.items[menu.cursor] == ITEM_AUTO_LOAD)
@@ -1695,6 +1723,15 @@ void p4_menu_init(void)
             if (!strcmp(key, interlace_keys[i]) && p4_board_interlace_modes() >> i & 1)
                 interlace_saved = i;
     atomic_store(&interlace_mode, interlace_saved);
+#if CONFIG_PCSX_GPU_APPROX
+    approx_saved = PCSX_GPU_APPROX_OFF;
+    if (p4_setting_get("gpu_approx", key, sizeof(key)))
+        for (int i = 0; i < PCSX_GPU_APPROX_MODES; i++)
+            if (!strcmp(key, approx_keys[i]))
+                approx_saved = i;
+    pcsx_control_set_gpu_approx((enum pcsx_gpu_approx)approx_saved);
+    ESP_LOGI(TAG, "GPU approx: %s", approx_keys[approx_saved]);
+#endif
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     pad_init();
 #endif
@@ -1714,6 +1751,7 @@ enum
     SAVE_AUTO_LOAD,
     SAVE_PAD,
     SAVE_PAD_OPACITY,
+    SAVE_APPROX,
 };
 static unsigned save_failed;
 
@@ -1775,6 +1813,11 @@ static bool settings_save(bool force)
     unsigned threshold = atomic_load(&frameskip_threshold);
     bool stalls = atomic_load(&stalls_on);
     int interlace = atomic_load(&interlace_mode);
+#if CONFIG_PCSX_GPU_APPROX
+    int approx = pcsx_control_gpu_approx();
+#else
+    int approx = 0, approx_saved = 0;
+#endif
     unsigned slot = atomic_load(&state_slot);
     bool auto_save = atomic_load(&state_auto_save), auto_load = atomic_load(&state_auto_load);
     bool saved = true;
@@ -1784,7 +1827,7 @@ static bool settings_save(bool force)
     saved = pad_upkeep(force);
 #endif
     if (frames == frames_saved && threshold == threshold_saved && stalls == stalls_saved
-            && interlace == interlace_saved && slot == state_slot_saved
+            && interlace == interlace_saved && approx == approx_saved && slot == state_slot_saved
             && auto_save == auto_save_saved && auto_load == auto_load_saved
             && !(force && save_failed))
         return saved;
@@ -1816,6 +1859,13 @@ static bool settings_save(bool force)
         saved &= save(SAVE_INTERLACE, "interlace", interlace_keys[interlace]);
         interlace_saved = interlace;
     }
+#if CONFIG_PCSX_GPU_APPROX
+    if (save_due(approx != approx_saved, SAVE_APPROX, force))
+    {
+        saved &= save(SAVE_APPROX, "gpu_approx", approx_keys[approx]);
+        approx_saved = approx;
+    }
+#endif
     if (save_due(slot != state_slot_saved, SAVE_SLOT, force))
     {
         saved &= save(SAVE_SLOT, "state_slot", slot == MENU_AUTO_SLOT ? "auto" : slot_name(slot));

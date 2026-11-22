@@ -1,8 +1,17 @@
 /* Copyright (C) 2026 Midworld Kim
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
+#ifdef UNAI_PIE_AP
+#define unai_poly_4bpp_gd_esp_pie	unai_poly_4bpp_gd_esp_pie_ap
+#define unai_poly_4bpp_gd_esp_pie_k	unai_poly_4bpp_gd_esp_pie_k_ap
+#define UNAI_PIE_PAIRS
+#elif defined(UNAI_PIE_A2)
+#define unai_poly_4bpp_gd_esp_pie	unai_poly_4bpp_gd_esp_pie_a2
+#define unai_poly_4bpp_gd_esp_pie_k	unai_poly_4bpp_gd_esp_pie_k_a2
+#define UNAI_PIE_PAIRS
+#endif
 /* first in iram0_text, ahead of code whose size changes often */
-#ifdef UNAI_ROWS_IL
+#if defined(UNAI_ROWS_IL) || defined(UNAI_PIE_PAIRS)
 #define UNAI_HOT_TEXT .text
 #else
 #define UNAI_HOT_TEXT .section .iram1.unai_poly_esp_pie, "ax", @progbits
@@ -45,6 +54,12 @@
 #define ST_VINC		(ST_TBA + 20)
 #define ST_UMASK	(ST_TBA + 24)
 #define ST_VMASK	(ST_TBA + 28)
+#ifdef UNAI_PIE_A2
+/* the rows and lights of pixel pairs (struct gd_pie a2_row), same layout */
+#define ST_ROWS		(26 * 16)
+#else
+#define ST_ROWS		0
+#endif
 
 /* CFG bits 7:4: vxrm, the rounding mode of instructions with rm = DYNAMIC */
 #define CFG_VXRM	0xf0
@@ -82,7 +97,11 @@
 /* Pixels 2j and 2j + 1 to 32-bit lane j of q0 */
 .macro pair j
 	texel	a3
+#ifdef UNAI_PIE_AP
+	mv	a4, a3
+#else
 	texel	a4
+#endif
 	slli	a4, a4, 16
 	or	a3, a3, a4
 	esp.movi.32.q	q0, a3, \j
@@ -125,6 +144,12 @@
 /* Texel of lane n of the partial pass to reg, or 1 (any opaque value; not
    stored) when n >= k. */
 .macro texel_k reg, n
+#ifdef UNAI_PIE_AP
+.if \n & 1
+	mv	\reg, a3
+	.exitm
+.endif
+#endif
 	lw	a5, 16(sp)
 	li	a4, \n
 	bltu	a4, a5, 1f
@@ -134,10 +159,105 @@
 2:
 .endm
 
+#ifdef UNAI_PIE_A2
+/* The 8 lanes of q1 to 16 pixels from base, each lane twice (a4, a5) */
+.macro store16 base
+	esp.orq	q2, q1, q1
+	esp.vzip.16	q1, q2
+	esp.movi.32.a	q1, a4, 0
+	esp.movi.32.a	q1, a5, 1
+	sw	a4, 0(\base)
+	esp.movi.32.a	q1, a4, 2
+	sw	a5, 4(\base)
+	esp.movi.32.a	q1, a5, 3
+	sw	a4, 8(\base)
+	esp.movi.32.a	q2, a4, 0
+	sw	a5, 12(\base)
+	esp.movi.32.a	q2, a5, 1
+	sw	a4, 16(\base)
+	esp.movi.32.a	q2, a4, 2
+	sw	a5, 20(\base)
+	esp.movi.32.a	q2, a5, 3
+	sw	a4, 24(\base)
+	sw	a5, 28(\base)
+.endm
+
+/* Texel of pixel px of the partial pass to reg, or 1 (opaque, not stored)
+   when px >= 16(sp) */
+.macro texel_px reg, px
+	lw	a5, 16(sp)
+	li	a4, \px
+	bltu	a4, a5, 1f
+	li	\reg, 1
+	j	2f
+1:	texel	\reg
+2:
+.endm
+
+/* Rows and lights of pixel pairs from those of each pixel: steps of 16
+   pixels, the dither values of even pixels (the three dither rows are the
+   same), the mask row, lights of pixels 0, 2, .. 14. Uses a3-a5, q0-q3. */
+.macro a2_setup
+	mv	a4, a2
+	addi	a5, a2, ST_ROWS
+	esp.vld.128.ip	q0, a4, 16	/* red up */
+	esp.vld.128.ip	q1, a4, 16	/* red down */
+	esp.vld.128.ip	q2, a4, 48	/* dither */
+	esp.vadd.u16	q0, q0, q0
+	esp.vadd.u16	q1, q1, q1
+	esp.orq	q3, q2, q2
+	esp.vunzip.16	q2, q3
+	esp.vst.128.ip	q0, a5, 16
+	esp.vst.128.ip	q1, a5, 16
+	esp.vst.128.ip	q2, a5, 48
+	esp.vld.128.ip	q0, a4, 16	/* green up */
+	esp.vld.128.ip	q1, a4, 80	/* green down */
+	esp.vadd.u16	q0, q0, q0
+	esp.vadd.u16	q1, q1, q1
+	esp.vst.128.ip	q0, a5, 16
+	esp.vst.128.ip	q1, a5, 16
+	esp.vst.128.ip	q2, a5, 64
+	esp.vld.128.ip	q0, a4, 16	/* blue up */
+	esp.vld.128.ip	q1, a4, 80	/* blue down */
+	esp.vadd.u16	q0, q0, q0
+	esp.vadd.u16	q1, q1, q1
+	esp.vst.128.ip	q0, a5, 16
+	esp.vst.128.ip	q1, a5, 16
+	esp.vst.128.ip	q2, a5, 64
+	esp.vld.128.ip	q0, a4, 64	/* mask */
+	esp.vst.128.ip	q0, a5, 64
+	/* a4, a5 at the lights: evens of light and light + 8 steps */
+	a2_light 0
+	a2_light 80
+	a2_light 176
+.endm
+
+/* One light of a2_setup; up: the byte offset of its up row */
+.macro a2_light up
+	addi	a3, a2, \up
+	esp.vld.128.ip	q0, a4, 16
+	esp.vld.128.ip	q1, a3, 16
+	esp.vld.128.ip	q2, a3, 0
+	esp.vadd.u16	q3, q0, q1
+	esp.vsub.u16	q3, q3, q2
+	esp.vunzip.16	q0, q3
+	esp.vst.128.ip	q0, a5, 16
+.endm
+#endif
+
+/* a3: the rows of the lighting */
+.macro rows_at
+#ifdef UNAI_PIE_A2
+	addi	a3, a2, ST_ROWS
+#else
+	mv	a3, a2
+#endif
+.endm
+
 /* The lighting of the eight pixels in q0 to q1 (st at a2) */
 .macro light8
-	mv	a3, a2
-	addi	a5, a2, ST_LIGHTS
+	rows_at
+	addi	a5, a2, ST_ROWS + ST_LIGHTS
 	component 0
 	esp.orq	q1, q3, q3		/* red */
 	component 5
@@ -159,6 +279,33 @@ unai_poly_4bpp_gd_esp_pie:
 	li	a3, 0
 	.global unai_poly_4bpp_gd_esp_pie_k
 unai_poly_4bpp_gd_esp_pie_k:
+#ifdef UNAI_PIE_PAIRS
+	/* pairs where |u step| and |v step| / 2 are at most pcsx_gpu_approx
+	   (1/1024 texel per pixel; all ones: everywhere), else the pass of
+	   each pixel */
+	lui	a4, %hi(pcsx_gpu_approx)
+	lw	a4, %lo(pcsx_gpu_approx)(a4)
+	addi	a5, a4, 1
+	beqz	a5, 1f
+	lw	a5, ST_UINC(a2)
+	neg	a6, a5
+	max	a5, a5, a6
+	bltu	a4, a5, 2f
+	lw	a5, ST_VINC(a2)
+	neg	a6, a5
+	max	a5, a5, a6
+	srli	a5, a5, 1
+	bgeu	a4, a5, 1f
+	/* the exact entry, not the pair name defined above */
+#undef unai_poly_4bpp_gd_esp_pie_k
+2:	tail	unai_poly_4bpp_gd_esp_pie_k
+#ifdef UNAI_PIE_AP
+#define unai_poly_4bpp_gd_esp_pie_k	unai_poly_4bpp_gd_esp_pie_k_ap
+#else
+#define unai_poly_4bpp_gd_esp_pie_k	unai_poly_4bpp_gd_esp_pie_k_a2
+#endif
+1:
+#endif
 	li	a7, 0
 	beqz	a1, 7f
 	addi	sp, sp, -48
@@ -182,6 +329,9 @@ unai_poly_4bpp_gd_esp_pie_k:
 	li	s1, 0x7fff
 	li	a4, 0
 	esp.movx.w.sar	a4
+#ifdef UNAI_PIE_A2
+	a2_setup
+#endif
 	addi	a3, a2, ST_CONST
 	esp.vld.128.ip	q5, a3, 16	/* 0x1f */
 	esp.vld.128.ip	q6, a3, 16	/* 0xff */
@@ -192,14 +342,34 @@ unai_poly_4bpp_gd_esp_pie_k:
 	lw	t1, ST_V(a2)
 	lw	t2, ST_UINC(a2)
 	lw	t3, ST_VINC(a2)
+#ifdef UNAI_PIE_PAIRS
+	slli	t2, t2, 1
+	slli	t3, t3, 1
+#endif
 	lw	t4, ST_UMASK(a2)
 	lw	t5, ST_VMASK(a2)
+#ifdef UNAI_PIE_A2
+	/* passes of 16 pixels: a1 full ones, then one of 16(sp) = 0..15
+	   pixels; 44(sp) keeps k */
+	lw	a4, 16(sp)
+	sw	a4, 44(sp)
+	slli	a1, a1, 3
+	addi	a5, a4, -3
+	li	a3, 5
+	bgeu	a5, a3, 3f
+	addi	a1, a1, -8
+	add	a1, a1, a4
+3:	andi	a4, a1, 15
+	sw	a4, 16(sp)
+	srli	a1, a1, 4
+#else
 	/* a partial last pass (3 <= k <= 7) is not one of the full passes */
 	lw	a4, 16(sp)
 	addi	a4, a4, -3
 	li	a5, 5
 	bgeu	a4, a5, 3f
 	addi	a1, a1, -1
+#endif
 3:	beqz	a1, 4f
 	pair	0
 	pair	1
@@ -209,8 +379,8 @@ unai_poly_4bpp_gd_esp_pie_k:
 	beqz	a1, 2f
 1:	/* this pass's lighting with the next pass's texels (s8-s11; a
 	   transparent one leaves s3 zero), then this pass's stores */
-	mv	a3, a2
-	addi	a5, a2, ST_LIGHTS
+	rows_at
+	addi	a5, a2, ST_ROWS + ST_LIGHTS
 	esp.vld.128.ip	q4, a5, 0
 	srli	a4, t0, 11
 	esp.vsld.16	q2, q4, q7
@@ -293,6 +463,10 @@ unai_poly_4bpp_gd_esp_pie_k:
 	add	t0, t0, t2
 	add	t1, t1, t3
 	mv	s3, s8
+#ifdef UNAI_PIE_AP
+	slli	a4, s8, 16
+	or	s8, s8, a4
+#else
 	srli	a4, t0, 11
 	and	a4, a4, t4
 	and	s4, t1, t5
@@ -316,6 +490,7 @@ unai_poly_4bpp_gd_esp_pie_k:
 	minu	s3, s3, a4
 	slli	a4, a4, 16
 	or	s8, s8, a4
+#endif
 	srli	a4, t0, 11
 	and	a4, a4, t4
 	and	s4, t1, t5
@@ -337,6 +512,10 @@ unai_poly_4bpp_gd_esp_pie_k:
 	add	t0, t0, t2
 	add	t1, t1, t3
 	minu	s3, s3, s9
+#ifdef UNAI_PIE_AP
+	slli	a4, s9, 16
+	or	s9, s9, a4
+#else
 	srli	a4, t0, 11
 	and	a4, a4, t4
 	and	s4, t1, t5
@@ -360,6 +539,7 @@ unai_poly_4bpp_gd_esp_pie_k:
 	minu	s3, s3, a4
 	slli	a4, a4, 16
 	or	s9, s9, a4
+#endif
 	srli	a4, t0, 11
 	and	a4, a4, t4
 	and	s4, t1, t5
@@ -381,6 +561,10 @@ unai_poly_4bpp_gd_esp_pie_k:
 	add	t0, t0, t2
 	add	t1, t1, t3
 	minu	s3, s3, s10
+#ifdef UNAI_PIE_AP
+	slli	a4, s10, 16
+	or	s10, s10, a4
+#else
 	srli	a4, t0, 11
 	and	a4, a4, t4
 	and	s4, t1, t5
@@ -404,6 +588,7 @@ unai_poly_4bpp_gd_esp_pie_k:
 	minu	s3, s3, a4
 	slli	a4, a4, 16
 	or	s10, s10, a4
+#endif
 	srli	a4, t0, 11
 	and	a4, a4, t4
 	and	s4, t1, t5
@@ -425,6 +610,10 @@ unai_poly_4bpp_gd_esp_pie_k:
 	add	t0, t0, t2
 	add	t1, t1, t3
 	minu	s3, s3, s11
+#ifdef UNAI_PIE_AP
+	slli	a4, s11, 16
+	or	s11, s11, a4
+#else
 	srli	a4, t0, 11
 	and	a4, a4, t4
 	and	s4, t1, t5
@@ -448,6 +637,15 @@ unai_poly_4bpp_gd_esp_pie_k:
 	minu	s3, s3, a4
 	slli	a4, a4, 16
 	or	s11, s11, a4
+#endif
+#ifdef UNAI_PIE_A2
+	store16 a0
+	esp.movi.32.q	q0, s8, 0
+	esp.movi.32.q	q0, s9, 1
+	esp.movi.32.q	q0, s10, 2
+	esp.movi.32.q	q0, s11, 3
+	addi	a0, a0, 32
+#else
 	esp.movi.32.a	q1, a4, 0
 	esp.movi.32.a	q1, a5, 1
 	sw	a4, 0(a0)
@@ -461,11 +659,70 @@ unai_poly_4bpp_gd_esp_pie_k:
 	esp.movi.32.q	q0, s10, 2
 	esp.movi.32.q	q0, s11, 3
 	addi	a0, a0, 16
+#endif
 	addi	a7, a7, 1
 	beqz	s3, 9f			/* the next pass is not drawn */
 	bne	a7, a1, 1b
 2:	/* the last full pass */
 	light8
+#ifdef UNAI_PIE_A2
+	store16 a0
+	addi	a7, a7, 1
+	addi	a0, a0, 32
+4:	/* the partial pass: 16(sp) = 0..15 pixels, texels of those only */
+	lw	a4, 16(sp)
+	beqz	a4, 10f
+	texel	a3
+	texel_px	a4, 2
+	slli	a4, a4, 16
+	or	a3, a3, a4
+	esp.movi.32.q	q0, a3, 0
+	texel_px	a3, 4
+	texel_px	a4, 6
+	slli	a4, a4, 16
+	or	a3, a3, a4
+	esp.movi.32.q	q0, a3, 1
+	texel_px	a3, 8
+	texel_px	a4, 10
+	slli	a4, a4, 16
+	or	a3, a3, a4
+	esp.movi.32.q	q0, a3, 2
+	texel_px	a3, 12
+	texel_px	a4, 14
+	slli	a4, a4, 16
+	or	a3, a3, a4
+	esp.movi.32.q	q0, a3, 3
+	light8
+	/* the pixels through the spare rows, words then a last halfword */
+	addi	a3, a2, ST_ROWS + ST_CONST
+	esp.orq	q2, q1, q1
+	esp.vzip.16	q1, q2
+	esp.vst.128.ip	q1, a3, 16
+	esp.vst.128.ip	q2, a3, -16
+	lw	a5, 16(sp)
+	srli	a4, a5, 1
+	beqz	a4, 6f
+5:	lw	s4, 0(a3)
+	addi	a3, a3, 4
+	sw	s4, 0(a0)
+	addi	a0, a0, 4
+	addi	a4, a4, -1
+	bnez	a4, 5b
+6:	andi	a4, a5, 1
+	beqz	a4, 10f
+	lhu	s4, 0(a3)
+	sh	s4, 0(a0)
+10:	/* pixels drawn: 16 per full pass and the partial ones */
+	slli	a7, a7, 4
+	lw	a4, 16(sp)
+	add	a7, a7, a4
+	j	12f
+9:	/* transparent texel: this pass stays to the C loop */
+	slli	a7, a7, 4
+12:	lw	a4, 44(sp)
+	bnez	a4, 11f
+	srli	a7, a7, 3		/* unai_poly_4bpp_gd_esp_pie(): passes */
+#else
 	/* two registers in turn: no store waits for its move */
 	esp.movi.32.a	q1, a4, 0
 	esp.movi.32.a	q1, a5, 1
@@ -483,7 +740,11 @@ unai_poly_4bpp_gd_esp_pie_k:
 	li	a5, 5
 	bgeu	a4, a5, 8f
 	texel	a3
+#ifdef UNAI_PIE_AP
+	mv	a4, a3
+#else
 	texel	a4
+#endif
 	slli	a4, a4, 16
 	or	a3, a3, a4
 	esp.movi.32.q	q0, a3, 0
@@ -532,6 +793,7 @@ unai_poly_4bpp_gd_esp_pie_k:
 	lw	a4, 16(sp)
 	beqz	a4, 11f			/* unai_poly_4bpp_gd_esp_pie(): passes */
 	slli	a7, a7, 3
+#endif
 11:	lw	a4, 8(sp)
 	esp.movx.w.cfg	a4
 	lw	s0, 0(sp)
@@ -551,6 +813,7 @@ unai_poly_4bpp_gd_esp_pie_k:
 	ret
 	.size unai_poly_4bpp_gd_esp_pie, . - unai_poly_4bpp_gd_esp_pie
 
+#ifndef UNAI_PIE_PAIRS
 /* Eight pixels of the pass into q4 from q0-q3 and q7, with the rows at a4
    (a4 advances past the shift and mask rows) */
 .macro gpass
@@ -647,3 +910,4 @@ unai_poly_gouraud_d_esp_pie:
 9:	esp.movx.w.cfg	a2
 	ret
 	.size unai_poly_gouraud_d_esp_pie, . - unai_poly_gouraud_d_esp_pie
+#endif

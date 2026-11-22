@@ -42,6 +42,16 @@ struct __attribute__((may_alias)) unai_poly_inn {
    clears it; spans of one command see no other VRAM writes. */
 extern int unai_poly_checked;
 
+#ifdef PCSX_GPU_APPROX
+/* Nonzero: the 4 bpp rows and PIE passes take one texel per pixel pair
+   (pcsx_control.c). Read with relaxed atomics per command, per half
+   triangle in the rows and per span. */
+extern int pcsx_gpu_approx;
+/* Nonzero with pcsx_gpu_approx: the Gouraud 4 bpp vector passes also take
+   one lighting and dither value per pixel pair */
+extern int pcsx_gpu_approx_light;
+#endif
+
 /* Draws a span of row y of a 4 bpp polygon with flat lighting and
    dithering, without mask bits. mode is the blending mode 1 or 3, or -1
    for none; dither the 4x4 dither values. Returns 0, drawing nothing, for
@@ -135,6 +145,9 @@ struct unai_poly_gt_cmd {
 	/* _il form only */
 	uint32_t phase;		/* rows y with (y ^ phase) & skip are skipped */
 	int32_t drew;		/* nonzero after a row with pixels */
+#ifdef PCSX_GPU_APPROX
+	void *pie_k;		/* the PIE pass entry _k, or its pair form */
+#endif
 };
 
 /* Sets up and draws the command as gpuDrawPolyGT() with the dithered

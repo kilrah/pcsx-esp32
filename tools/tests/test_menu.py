@@ -223,6 +223,18 @@ class MenuTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_menu_gpu_approx(self):
+        """The same checks with the GPU Approx item built in."""
+        headers = {**HEADERS, "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",
+                   "sdkconfig.h": HEADERS["sdkconfig.h"] + "#define CONFIG_PCSX_GPU_APPROX 1\n"
+                   "#define CONFIG_PCSX_GPU_APPROX_STEP 512\n"
+                   "#define CONFIG_PCSX_GPU_APPROX_STEP_PLUS 1024\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            binary = self.build(Path(directory), headers, "menu_test.c")
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_menu_virtual_pad(self):
         """The same checks with the virtual pad built in, on a board without a
         working panel, and the menu layers."""

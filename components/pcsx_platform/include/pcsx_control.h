@@ -52,4 +52,24 @@ enum pcsx_control_rule
 void pcsx_control_pin_rule(enum pcsx_control_rule rule, int pin);
 int pcsx_control_rule_pin(enum pcsx_control_rule rule);
 
+/* With CONFIG_PCSX_GPU_APPROX: one texel per pixel pair in the 4 bpp
+   polygon rows and vector passes (half horizontal texture resolution),
+   in all of them (FULL) or where the texture is magnified along x (AUTO
+   and AUTO_PLUS: u and v steps per pixel along x at most
+   CONFIG_PCSX_GPU_APPROX_STEP or CONFIG_PCSX_GPU_APPROX_STEP_PLUS / 1024
+   texel). In FULL and AUTO_PLUS the Gouraud vector passes also light
+   each pair once (the pair has one color). Off until
+   set (the menu sets the saved mode at boot); applies from the next half
+   triangle, command or span. */
+enum pcsx_gpu_approx
+{
+    PCSX_GPU_APPROX_OFF,
+    PCSX_GPU_APPROX_AUTO,
+    PCSX_GPU_APPROX_AUTO_PLUS,
+    PCSX_GPU_APPROX_FULL,
+    PCSX_GPU_APPROX_MODES
+};
+void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode);
+enum pcsx_gpu_approx pcsx_control_gpu_approx(void);
+
 #endif

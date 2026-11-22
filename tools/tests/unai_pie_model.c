@@ -208,8 +208,65 @@ unsigned unai_poly_4bpp_gd_esp_pie(uint16_t *dst, unsigned groups, struct gd_pie
 	return done;
 }
 
+#ifdef PCSX_GPU_APPROX
+/* GPU Approx: pair passes that differ from the C loop; the check must not
+   draw with them in any mode */
+int pcsx_gpu_approx, pcsx_gpu_approx_light;
+static unsigned pair_calls;
+
+static unsigned pair_pass(uint16_t *dst, unsigned groups)
+{
+	pair_calls++;
+	for (unsigned i = 0; i < 8 * groups; i++)
+		dst[i] = 0x1234;
+	return groups;
+}
+
+unsigned unai_poly_4bpp_gd_esp_pie_ap(uint16_t *dst, unsigned groups, struct gd_pie *pst)
+{
+	(void)pst;
+	return pair_pass(dst, groups);
+}
+
+unsigned unai_poly_4bpp_gd_esp_pie_a2(uint16_t *dst, unsigned groups, struct gd_pie *pst)
+{
+	(void)pst;
+	return pair_pass(dst, groups);
+}
+#endif
+
 int main(void)
 {
+#ifdef PCSX_GPU_APPROX
+	/* steps of Off, Auto, Auto+ and Full with and without pair lighting,
+	   set before the first span as the menu sets the saved mode */
+	static const int modes[][2] = {{0, 0}, {512, 0}, {1024, 1}, {-1, 0}, {-1, 1}};
+	for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+		pcsx_gpu_approx = modes[i][0];
+		pcsx_gpu_approx_light = modes[i][1];
+		pie_checked = 0;
+		pie_ok = 0;
+		assert(unai_poly_check() == 1 && cfg == 0x103 && !pair_calls);
+	}
+	/* after the check a span takes the pair pass */
+	{
+		static uint16_t clut[16], out[64];
+		static uint8_t tex[4 * UNAI_ROW_BYTES];
+		struct unai_poly_inn inn = {0};
+		int16_t dither[4][4] = {{0}};
+
+		for (int i = 0; i < 16; i++)
+			clut[i] = 0x7fff;
+		inn.tba = tex;
+		inn.cba = clut;
+		inn.mask_v00u = 1;
+		inn.gcol[0] = 0x40004000;
+		inn.gcol[1] = 0x4000;
+		assert(unai_poly_4bpp_gd(out, 32, &inn, dither, 0, 0) && pair_calls == 1);
+	}
+	printf("PASS unai PIE model with GPU Approx%s\n", LOGICAL ? " (logical right shifts)" : "");
+	return 0;
+#endif
 #if CFG_BROKEN
 	/* the check runs the pass in each rounding mode and restores CFG */
 	assert(unai_poly_check() == 0 && cfg == 0x103);

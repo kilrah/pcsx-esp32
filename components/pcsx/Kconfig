@@ -117,6 +117,42 @@ config PCSX_UNAI_PIE_OFF
         Debug: the check runs and the C loop draws all spans, with the same
         code as with the vector pass on.
 
+config PCSX_GPU_APPROX
+    bool "Approximate GPU option"
+    default n
+    depends on IDF_TARGET_ESP32P4
+    help
+        Adds the menu item GPU Approx (saved) and the console command
+        'approx off|auto|auto+|full'. Full: flat-lit 4 bpp polygon rows and
+        Gouraud 4 bpp vector passes take one texel per pixel pair (half
+        horizontal texture resolution); the Gouraud passes also take one
+        lighting and dither value per pair (each pair one color). Auto: the
+        texel per pair only in triangles whose texture is magnified along
+        the screen x axis (see PCSX_GPU_APPROX_STEP); with the default step
+        textures drawn 1:1 or smaller along x stay exact. Auto+: as Full in
+        triangles within PCSX_GPU_APPROX_STEP_PLUS. Off by default. The
+        code (about 12 KB) is in flash.
+
+config PCSX_GPU_APPROX_STEP
+    int "Largest texel step of GPU Approx Auto (1/1024 texel per pixel)"
+    default 512
+    range 1 65536
+    depends on PCSX_GPU_APPROX
+    help
+        In Auto, pixel pairs share a texel only in triangles whose texture
+        moves at most this many 1/1024 texels in u and in v from one pixel
+        to the next along the screen x axis (512: half a texel, magnified
+        two times or more along x). The y direction is not checked.
+
+config PCSX_GPU_APPROX_STEP_PLUS
+    int "Largest texel step of GPU Approx Auto+ (1/1024 texel per pixel)"
+    default 1024
+    range 1 65536
+    depends on PCSX_GPU_APPROX
+    help
+        The step of PCSX_GPU_APPROX_STEP for Auto+ (1024: one texel,
+        textures drawn 1:1 or larger along x).
+
 config PCSX_RV32REC_CODE_KB
     int "RV32 recompiler code cache size (KiB)"
     default 13312

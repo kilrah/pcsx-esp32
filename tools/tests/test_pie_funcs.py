@@ -85,6 +85,15 @@ class PieFuncsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("listed but no PIE: plain", result.stdout)
 
+    def test_optional_function_may_be_missing(self):
+        obj = self.assemble(CODE + "\t.globl pie_b\npie_b:\n\tesp.zero.q q4\n\tret\n")
+        self.assertEqual(self.check(obj, ["pie_a", "pie_b?"]).returncode, 0)
+        result = self.check(self.assemble(CODE), ["pie_a", "pie_b?"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        result = self.check(self.assemble(CODE), ["pie_c", "pie_a?"])
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("listed but no PIE: pie_c", result.stdout)
+
     def test_raw_dumps(self):
         obj = self.assemble(CODE)
         dump = obj.with_suffix(".bin")

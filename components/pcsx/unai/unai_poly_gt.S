@@ -36,6 +36,9 @@
 #define G_UMASK		64
 #define G_VMASK		68
 #define G_TEXEND	72
+#ifdef PCSX_GPU_APPROX
+#define G_PIEK		84
+#endif
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
 #endif
@@ -863,7 +866,13 @@ unai_poly_gt_rv:
 	j	7f
 6:	li	a3, 8			/* all passes full */
 7:	mv	a2, t0
+#ifdef PCSX_GPU_APPROX
+	/* the pass poly_gt() chose for this command */
+	lw	t1, G_PIEK(s11)
+	jalr	t1
+#else
 	call	unai_poly_4bpp_gd_esp_pie_k
+#endif
 	mv	t4, a0			/* pixels drawn */
 	lw	a0, GF_SAVE(sp)
 	lw	a1, GF_SAVE + 4(sp)

@@ -254,6 +254,8 @@ esptool --chip esp32p4 -p PORT write-flash \
   - `volume`, `volume +`, `volume -`: print the speaker volume, or change it
     by 3 dB, as `Volume: N dB`. `status` also prints it.
   - `mute`, `mute on`, `mute off`: print or change Mute, as `Mute: on`.
+  - `approx`, `approx off|auto|auto+|full` (with `CONFIG_PCSX_GPU_APPROX`): print
+    or change GPU Approx, as `GPU approx: auto`; saved as the menu choice.
   - `audio`, `audio on`, `audio off`, `audio stretch wsola|rate|off`: print
     or change the speaker state and the stretch, as `Audio: on, stretch
     wsola`. A change drops queued sound.
@@ -365,7 +367,16 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     lines at its own position) or Weave (VRAM as it is, 480 lines); the P4
     Nano has Progressive (line pairs averaged into its 240 lines), Discard
     (default) and Bob, the OSPTEK P4C5 all four (Bob by default);
-    `interlace=progressive|discard|bob|weave`. Virtual Pad
+    `interlace=progressive|discard|bob|weave`. GPU Approx (with
+    `CONFIG_PCSX_GPU_APPROX`): Off (default), Auto, Auto+ or Full. Full:
+    4 bpp polygons take one texel per pixel pair (half horizontal texture
+    detail, faster); Gouraud-lit ones also one color per pair. Auto: one
+    texel per pair only where a texture is magnified two times or more
+    along the screen x axis (`CONFIG_PCSX_GPU_APPROX_STEP` 512); textures
+    drawn 1:1 or smaller there stay as they are. Auto+: as Full where a
+    texture is drawn 1:1 or larger (`CONFIG_PCSX_GPU_APPROX_STEP_PLUS`
+    1024);
+    `gpu_approx=off|auto|auto+|full`. Virtual Pad
     On or Off (default) and Pad Opacity 25% (default), 50% or 100%, with a
     touch panel (OSPTEK P4C5); `virtual_pad=off|on`,
     `virtual_pad_opacity=25|50|100`. Auto Save On (default) or Off and
@@ -376,8 +387,8 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     `/sdcard/settings.txt` keeps `frameskip=off|auto|1-9`,
     `frameskip_threshold=N`, `stalls=on|off` and the menu slot
     `state_slot=auto|0-9`, saved between frames after the menu closes. Measured ranges run without frameskip; `measure` says
-    so when it is on. Stalls stay as chosen; `measure` says when they are
-    off.
+    so when it is on. Stalls and GPU Approx stay as chosen; `measure` says
+    when stalls are off or GPU Approx is on.
   - Wi-Fi (`CONFIG_PCSX_P4_WIFI`, on by default; off for WT9234): an
     ESP32-C5 by ESP-Hosted on SDMMC slot 1 (P4 Nano and P4C5). Wi-Fi is
     off at boot. It runs only while the Wi-Fi page or File Transfer is

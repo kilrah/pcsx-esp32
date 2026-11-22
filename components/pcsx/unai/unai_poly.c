@@ -631,6 +631,13 @@ struct gd_pie {
 	uint32_t u, v;
 	int32_t u_inc, v_inc;
 	uint32_t umask, vmask;
+#ifdef PCSX_GPU_APPROX
+	/* the pair pass with lighting per pair (unai_poly_esp_pie_a2.S): rows
+	   and lights in the layout above, set by the pass from the ones above */
+	int16_t a2_row[ROWS][8];
+	int16_t a2_spare[3][8];
+	uint16_t a2_light[3][8];
+#endif
 } __attribute__((aligned(16)));
 
 /* offsets in unai_poly_esp_pie.S */
@@ -639,8 +646,23 @@ _Static_assert(offsetof(struct gd_pie, light) == 21 * 16, "gd_pie lights");
 _Static_assert(offsetof(struct gd_pie, tba) == 24 * 16, "gd_pie scalars");
 _Static_assert(sizeof(void *) != 4 || offsetof(struct gd_pie, vmask) == 24 * 16 + 28,
 	"gd_pie scalars");
+#ifdef PCSX_GPU_APPROX
+_Static_assert(sizeof(void *) != 4 || offsetof(struct gd_pie, a2_row) == 26 * 16, "gd_pie a2 rows");
+#endif
 
 unsigned unai_poly_4bpp_gd_esp_pie(uint16_t *dst, unsigned groups, struct gd_pie *st);
+#ifdef PCSX_GPU_APPROX
+/* unai_poly_esp_pie_ap.S: one texel per pixel pair */
+unsigned unai_poly_4bpp_gd_esp_pie_ap(uint16_t *dst, unsigned groups, struct gd_pie *st);
+unsigned unai_poly_4bpp_gd_esp_pie_k(uint16_t *dst, unsigned groups, struct gd_pie *st,
+	unsigned k);
+unsigned unai_poly_4bpp_gd_esp_pie_k_ap(uint16_t *dst, unsigned groups, struct gd_pie *st,
+	unsigned k);
+/* unai_poly_esp_pie_a2.S: also one lighting per pixel pair */
+unsigned unai_poly_4bpp_gd_esp_pie_a2(uint16_t *dst, unsigned groups, struct gd_pie *st);
+unsigned unai_poly_4bpp_gd_esp_pie_k_a2(uint16_t *dst, unsigned groups, struct gd_pie *st,
+	unsigned k);
+#endif
 
 /* The state and the check's static buffers stay in PSRAM: internal RAM
    keeps the layout it has without the pass. */
@@ -658,7 +680,8 @@ void unai_poly_gouraud_d_esp_pie(uint16_t *dst, unsigned groups, const struct go
 
 static EXT_RAM_BSS_ATTR struct gouraud_pie gp_st;
 /* pie_ok: the pass is in use. The first span checks it on the drawing
-   task; a mismatch keeps it off. */
+   task; a mismatch keeps it off. With PCSX_GPU_APPROX pie_checked is 2
+   during the check, which draws with the exact passes in every mode. */
 static EXT_RAM_BSS_ATTR int pie_ok, pie_checked;
 
 #ifndef CONFIG_PCSX_UNAI_PIE_OFF
@@ -686,6 +709,10 @@ static void pie_rows(void)
 	row_set(gd_st.konst[0], 0x1f);
 	row_set(gd_st.konst[1], 0xff);
 	row_set(gd_st.konst[2], -8);
+#ifdef PCSX_GPU_APPROX
+	/* the constant rows of the pair pass */
+	memcpy(gd_st.a2_row, gd_st.row, sizeof(gd_st.row));
+#endif
 	row_set(gp_st.row[0], -11);
 	row_set(gp_st.row[1], 0x1f);
 	row_set(gp_st.row[2], -6);
@@ -830,7 +857,15 @@ static uint32_t gd_pie(uint16_t *dst, uint32_t count, const uint8_t *tba,
 	st->v_inc = v_inc;
 	st->umask = umask;
 	st->vmask = vmask;
+#ifdef PCSX_GPU_APPROX
+	unsigned done = !__atomic_load_n(&pcsx_gpu_approx, __ATOMIC_RELAXED) || pie_checked != 1 ?
+		unai_poly_4bpp_gd_esp_pie(dst, count >> 3, st) :
+		__atomic_load_n(&pcsx_gpu_approx_light, __ATOMIC_RELAXED) ?
+		unai_poly_4bpp_gd_esp_pie_a2(dst, count >> 3, st) :
+		unai_poly_4bpp_gd_esp_pie_ap(dst, count >> 3, st);
+#else
 	unsigned done = unai_poly_4bpp_gd_esp_pie(dst, count >> 3, st);
+#endif
 
 	GTE_PIE_USED();
 	return 8 * done;
@@ -911,6 +946,9 @@ _Static_assert(sizeof(void *) != 4 || (offsetof(struct unai_poly_gt_cmd, inn) ==
 	offsetof(struct unai_poly_gt_cmd, dw) == 44 && offsetof(struct unai_poly_gt_cmd, pie) == 60 &&
 	offsetof(struct unai_poly_gt_cmd, tex_end) == 72 && offsetof(struct unai_poly_gt_cmd, phase) == 76 &&
 	offsetof(struct unai_poly_gt_cmd, drew) == 80 &&
+#ifdef PCSX_GPU_APPROX
+	offsetof(struct unai_poly_gt_cmd, pie_k) == 84 &&
+#endif
 	offsetof(struct unai_poly_inn, u) == 8 &&
 	offsetof(struct unai_poly_inn, gcol) == 40 && offsetof(struct unai_poly_inn, ginc) == 48),
 	"unai_poly_gt_cmd offsets");
@@ -942,6 +980,13 @@ static inline __attribute__((always_inline)) void poly_gt(struct unai_poly_gt_cm
 		st->umask = c->umask;
 		st->vmask = c->vmask;
 		c->pie = st;
+#ifdef PCSX_GPU_APPROX
+		/* the pass of this command's spans */
+		c->pie_k = !__atomic_load_n(&pcsx_gpu_approx, __ATOMIC_RELAXED) ?
+			(void *)unai_poly_4bpp_gd_esp_pie_k :
+			__atomic_load_n(&pcsx_gpu_approx_light, __ATOMIC_RELAXED) ?
+			(void *)unai_poly_4bpp_gd_esp_pie_k_a2 : (void *)unai_poly_4bpp_gd_esp_pie_k_ap;
+#endif
 	}
 #endif
 	if (il)
@@ -1223,11 +1268,18 @@ int unai_poly_check(void)
 #ifdef PCSX_UNAI_PIE
 	/* the check draws its spans through unai_poly_4bpp_gd() and
 	   unai_poly_gouraud_d() */
+#ifdef PCSX_GPU_APPROX
+	pie_checked = 2;
+#else
 	pie_checked = 1;
+#endif
 #if CONFIG_PCSX_UNAI_PIE_LONG_CHECK
 	int passed = check_once(100000);
 #else
 	int passed = check_once(64);
+#endif
+#ifdef PCSX_GPU_APPROX
+	pie_checked = 1;
 #endif
 	pie_ok = passed > 0 && !pie_off;
 #ifdef PCSX_UNAI_ROWS_ASM

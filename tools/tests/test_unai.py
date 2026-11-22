@@ -117,13 +117,13 @@ class UnaiTest(unittest.TestCase):
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def run_model(self, root, logical, broken=0):
+    def run_model(self, root, logical, broken=0, defines=()):
         binary = root / "unai_pie_model"
         build = subprocess.run([
             shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
             "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
             "-g", "-DPCSX_UNAI_PIE", "-DUNAI_GCOL_64=0", "-DLOGICAL=" + logical,
-            "-DCFG_BROKEN=%d" % broken,
+            "-DCFG_BROKEN=%d" % broken, *defines,
             "-I" + str(root), "-I" + str(REPO / "components/pcsx/unai"),
             "-I" + str(REPO / "components/pcsx/pie"),
             str(REPO / "tools/tests/unai_pie_model.c"), "-o", str(binary),
@@ -146,6 +146,15 @@ class UnaiTest(unittest.TestCase):
                     self.assertIn("vector", stdout)
                     self.assertIn("(passed)", stdout)
                     self.assertNotIn("failed", stdout)
+
+    def test_vector_pass_check_with_gpu_approx(self):
+        # GPU Approx set before the first span: the check draws with the exact
+        # pass in every mode and passes; spans after it take the pair pass.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_headers(root)
+            stdout = self.run_model(root, "0", defines=("-DPCSX_GPU_APPROX",))
+            self.assertIn("PASS unai PIE model with GPU Approx", stdout)
 
     def test_vector_pass_cfg(self):
         # Passes that keep the caller's rounding mode or do not write CFG back

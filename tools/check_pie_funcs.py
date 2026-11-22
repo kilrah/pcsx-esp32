@@ -6,7 +6,8 @@ that can run in the emulator task must clear the q bit after it runs, so a
 new PIE function must be added to the list together with that clear.
 
 Usage: check_pie_funcs.py [--objdump PATH] [--list FILE] [--raw BASE] FILE...
---list: one function name per line ('#' starts a comment).
+--list: one function name per line ('#' starts a comment); a name ending
+in '?' is in some configurations only and may be missing.
 --raw: FILE is a memory dump loaded at BASE (hex), e.g. the HP ROM (--end
 END limits the scan); prints
 every word with a PIE opcode and fails when there is one (data decodes
@@ -29,6 +30,8 @@ unai_poly_check
 unai_poly_fill_half
 unai_poly_gouraud_d_esp_pie
 unai_poly_lit_clear
+unai_poly_4bpp_gd_esp_pie_k_ap?  # CONFIG_PCSX_GPU_APPROX only; the same hooks as _k
+unai_poly_4bpp_gd_esp_pie_k_a2?  # CONFIG_PCSX_GPU_APPROX only; the same hooks as _k
 # CPU1 tasks or the RTOS:
 audio_dot_esp_pie
 p4_audio_dot_check
@@ -58,7 +61,10 @@ def scan(text):
 
 
 def names(text):
-    return {l.split('#')[0].strip() for l in text.splitlines()} - {''}
+    """(names that must use PIE, names that may: '?' at the end)"""
+    listed = {l.split('#')[0].strip() for l in text.splitlines()} - {''}
+    return ({n for n in listed if not n.endswith('?')},
+            {n[:-1] for n in listed if n.endswith('?')})
 
 
 def main():
@@ -89,15 +95,16 @@ def main():
         count = sum(1 for l in out.splitlines() if re.match(r'^\s*[0-9a-f]+:', l))
         print(f'{count} instructions, {len(hits)} words with a PIE opcode, {len(text)} more as text')
         return 1 if hits or not count else 0
-    known = names(open(a.list).read()) if a.list else names(KNOWN)
+    known, optional = names(open(a.list).read()) if a.list else names(KNOWN)
     funcs, count = scan(subprocess.run([a.objdump, '-d', '--no-show-raw-insn'] + a.files,
                                        capture_output=True, text=True, check=True).stdout)
-    for f in sorted(funcs - known):
+    new, missing = funcs - known - optional, known - funcs
+    for f in sorted(new):
         print(f'new PIE function: {f}')
-    for f in sorted(known - funcs):
+    for f in sorted(missing):
         print(f'listed but no PIE: {f}')
     print(f'{count} instructions, {len(funcs)} PIE functions')
-    return 1 if funcs != known or not count else 0
+    return 1 if new or missing or not count else 0
 
 
 if __name__ == '__main__':

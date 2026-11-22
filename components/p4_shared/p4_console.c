@@ -51,6 +51,9 @@
 
 static const char *TAG = "p4_nano";
 static SemaphoreHandle_t lock;
+#if CONFIG_PCSX_GPU_APPROX
+static const char *const approx_keys[PCSX_GPU_APPROX_MODES] = {"off", "auto", "auto+", "full"};
+#endif
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
 /* With touch: the buttons of the last message and its time, apart from the
    held set the game sees, which the menu clears. */
@@ -124,6 +127,10 @@ static void measure_command(const char *args)
             ESP_LOGI(TAG, "Frameskip is off for the range");
         if (!pcsx_board_stalls())
             ESP_LOGI(TAG, "CPU stalls are off");
+#if CONFIG_PCSX_GPU_APPROX
+        if (pcsx_control_gpu_approx() != PCSX_GPU_APPROX_OFF)
+            ESP_LOGI(TAG, "GPU approx is %s", approx_keys[pcsx_control_gpu_approx()]);
+#endif
         /* A game stopped after a load starts the count with its next frame. */
         p4_menu_close();
         pcsx_control_set_running(true);
@@ -195,6 +202,28 @@ static void audio_command(const char *args)
     ESP_LOGI(TAG, "Audio: %s, stretch %s", enabled ? "on" : "off", name);
 }
 
+#if CONFIG_PCSX_GPU_APPROX
+/* "approx": the state; "approx off|auto|auto+|full": half horizontal
+   texture resolution nowhere, on magnified textures or everywhere (saved
+   with the menu settings) */
+static void approx_command(const char *args)
+{
+    int mode = -1;
+
+    for (int i = 0; i < PCSX_GPU_APPROX_MODES; i++)
+        if (!strcmp(args, approx_keys[i]))
+            mode = i;
+    if (args[0] && mode < 0)
+    {
+        ESP_LOGW(TAG, "Use approx [off|auto|auto+|full]");
+        return;
+    }
+    if (mode >= 0)
+        pcsx_control_set_gpu_approx((enum pcsx_gpu_approx)mode);
+    ESP_LOGI(TAG, "GPU approx: %s", approx_keys[pcsx_control_gpu_approx()]);
+}
+#endif
+
 /* Print or set the requested rule states. */
 static void rule_command(const char *args)
 {
@@ -264,6 +293,10 @@ static void command_line(const char *line)
         p4_sd_command(line[2] ? line + 3 : "");
     else if (strncmp(line, "audio", 5) == 0 && (!line[5] || line[5] == ' '))
         audio_command(line[5] ? line + 6 : "");
+#if CONFIG_PCSX_GPU_APPROX
+    else if (strncmp(line, "approx", 6) == 0 && (!line[6] || line[6] == ' '))
+        approx_command(line[6] ? line + 7 : "");
+#endif
     else if (strcmp(line, "volume") == 0 || strcmp(line, "volume +") == 0
             || strcmp(line, "volume -") == 0)
         volume(!line[6] ? 0 : line[7] == '+' ? 1 : -1);

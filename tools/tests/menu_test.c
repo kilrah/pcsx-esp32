@@ -116,7 +116,8 @@ void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
 /* The settings file: frameskip, frameskip_threshold, stalls, interlace and
    the state choices */
 static char setting_frameskip[16], setting_threshold[16], setting_stalls[16],
-        setting_interlace[16], setting_slot[16], setting_auto_save[16], setting_auto_load[16];
+        setting_interlace[16], setting_slot[16], setting_auto_save[16], setting_auto_load[16],
+        setting_approx[16];
 static unsigned setting_writes;
 static bool setting_fails;
 
@@ -128,7 +129,8 @@ static char *setting(const char *key)
             : !strcmp(key, "interlace") ? setting_interlace
             : !strcmp(key, "state_slot") ? setting_slot
             : !strcmp(key, "state_auto_save") ? setting_auto_save
-            : !strcmp(key, "state_auto_load") ? setting_auto_load : NULL;
+            : !strcmp(key, "state_auto_load") ? setting_auto_load
+            : !strcmp(key, "gpu_approx") ? setting_approx : NULL;
 }
 
 bool p4_setting_get(const char *key, char *value, size_t size)
@@ -341,10 +343,32 @@ void p4_lcd_menu_close(const uint16_t *saved)
     closed_with = saved;
 }
 
+#include "sdkconfig.h"
+#if CONFIG_PCSX_GPU_APPROX
+/* pcsx_control.c's GPU approx mode */
+static enum pcsx_gpu_approx approx_mode;
+
+void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode)
+{
+    approx_mode = mode;
+}
+
+enum pcsx_gpu_approx pcsx_control_gpu_approx(void)
+{
+    return approx_mode;
+}
+#endif
+
 #include "p4_menu.c"
 
 /* Auto Save and Auto Load on the settings page with CONFIG_PCSX_STATE_AUTO */
 #define AUTO_ROWS (STATE_AUTO ? 2 : 0)
+/* GPU Approx after Interlace with CONFIG_PCSX_GPU_APPROX */
+#if CONFIG_PCSX_GPU_APPROX
+#define APPROX_ROWS 1
+#else
+#define APPROX_ROWS 0
+#endif
 
 static uint16_t pixel(int x, int y)
 {
@@ -805,7 +829,7 @@ static void test_settings(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(menu.page == PAGE_SETTINGS && menu.rows == 5 + AUTO_ROWS && item() == ITEM_FRAMESKIP);
+    assert(menu.page == PAGE_SETTINGS && menu.rows == 5 + AUTO_ROWS + APPROX_ROWS && item() == ITEM_FRAMESKIP);
     assert(text_at(MENU_TEXT_X, MENU_TITLE_Y + 16, "Settings", P4_UI_COLOR_DIM));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y, "< Off >", P4_UI_COLOR_TEXT));
     press(PCSX_SERIAL_DOWN);
@@ -848,11 +872,11 @@ static void test_frameskip(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(item() == ITEM_FRAMESKIP && menu.rows == 5 + AUTO_ROWS);
+    assert(item() == ITEM_FRAMESKIP && menu.rows == 5 + AUTO_ROWS + APPROX_ROWS);
     /* Right: Auto, which brings Threshold; Right again: 1 */
     press(PCSX_SERIAL_RIGHT);
     assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes != before);
-    assert(menu.rows == 6 + AUTO_ROWS && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
+    assert(menu.rows == 6 + AUTO_ROWS + APPROX_ROWS && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
     assert(text_at(MENU_WIDE_RIGHT - 8 * 7, MENU_LIST_Y, "< Auto >", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y + 16, "< 50% >", P4_UI_COLOR_TEXT));
     /* Threshold in 10% steps, 10% to 90%; each step is a change for the core. */
@@ -870,7 +894,7 @@ static void test_frameskip(void)
     press(PCSX_SERIAL_RIGHT);
     press(PCSX_SERIAL_UP);
     press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 5 + AUTO_ROWS);
+    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 5 + AUTO_ROWS + APPROX_ROWS);
     assert(text_at(MENU_WIDE_RIGHT - 5 * 7, MENU_LIST_Y, "< 1 >", P4_UI_COLOR_TEXT));
     /* Up to 9, then Off; Left from Off wraps to 9 */
     for (int i = 0; i < 8; i++)
@@ -989,7 +1013,7 @@ static void test_stalls(void)
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
     go_to(ITEM_STALLS);
-    assert(menu.items[menu.rows - 2 - AUTO_ROWS] == ITEM_STALLS);
+    assert(menu.items[menu.rows - 2 - AUTO_ROWS - APPROX_ROWS] == ITEM_STALLS);
     int y = MENU_LIST_Y + menu.cursor * 16;
     assert(text_at(MENU_TEXT_X, y, "CPU Stalls", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< On >", P4_UI_COLOR_TEXT));
@@ -1037,6 +1061,81 @@ static void test_stalls(void)
     p4_menu_init();
 }
 
+#if CONFIG_PCSX_GPU_APPROX
+/* GPU Approx: Off, Auto, Auto+ and Full in turn, saved by key, Off when
+   the saved key is unknown */
+static void test_approx(void)
+{
+    setting_writes = 0;
+    setting_approx[0] = '\0';
+    p4_menu_init();
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_OFF);
+    p4_menu_upkeep();
+    assert(!setting_writes);
+
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    go_to(ITEM_APPROX);
+    assert(menu.items[menu.rows - 1 - AUTO_ROWS] == ITEM_APPROX);
+    int y = MENU_LIST_Y + menu.cursor * 16;
+    assert(text_at(MENU_TEXT_X, y, "GPU Approx", P4_UI_COLOR_TEXT));
+    assert(text_at(MENU_WIDE_RIGHT - 7 * 7, y, "< Off >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_AUTO);
+    assert(text_at(MENU_WIDE_RIGHT - 8 * 7, y, "< Auto >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_AUTO_PLUS);
+    assert(text_at(MENU_WIDE_RIGHT - 9 * 7, y, "< Auto+ >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_FULL);
+    assert(text_at(MENU_WIDE_RIGHT - 8 * 7, y, "< Full >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_OFF);
+    press(PCSX_SERIAL_LEFT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_FULL);
+    press(PCSX_SERIAL_LEFT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_AUTO_PLUS);
+    press(PCSX_SERIAL_B);
+    p4_menu_close();
+
+    /* Saved between frames, once; a failed write waits for the forced save
+       before a restart */
+    setting_fails = true;
+    p4_menu_upkeep();
+    assert(!setting_writes);
+    setting_fails = false;
+    p4_menu_upkeep();
+    assert(!setting_writes);
+    assert(p4_menu_settings_save());
+    assert(setting_writes == 1 && !strcmp(setting_approx, "auto+"));
+    p4_menu_upkeep();
+    assert(setting_writes == 1);
+
+    /* Read back at boot, with a log line; an unknown key gives Off */
+    static const struct
+    {
+        const char *text;
+        enum pcsx_gpu_approx mode;
+    } boot[] = {{"full", PCSX_GPU_APPROX_FULL}, {"auto", PCSX_GPU_APPROX_AUTO},
+            {"auto+", PCSX_GPU_APPROX_AUTO_PLUS}, {"off", PCSX_GPU_APPROX_OFF},
+            {"Full", PCSX_GPU_APPROX_OFF}, {"auto +", PCSX_GPU_APPROX_OFF},
+            {"", PCSX_GPU_APPROX_OFF}};
+    for (unsigned i = 0; i < sizeof(boot) / sizeof(boot[0]); i++)
+    {
+        snprintf(setting_approx, sizeof(setting_approx), "%s", boot[i].text);
+        approx_mode = PCSX_GPU_APPROX_FULL;
+        p4_menu_init();
+        assert(pcsx_control_gpu_approx() == boot[i].mode);
+    }
+    setting_writes = 0;
+    p4_menu_upkeep();
+    assert(!setting_writes);
+    setting_approx[0] = '\0';
+    p4_menu_init();
+}
+#endif
+
 /* Interlace: the board's modes in turn from its default, saved by key;
    a saved mode the board does not show gives the default. */
 static void test_interlace(void)
@@ -1052,7 +1151,7 @@ static void test_interlace(void)
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
     go_to(ITEM_INTERLACE);
-    assert(menu.items[menu.rows - 1 - AUTO_ROWS] == ITEM_INTERLACE);
+    assert(menu.items[menu.rows - 1 - AUTO_ROWS - APPROX_ROWS] == ITEM_INTERLACE);
     int y = MENU_LIST_Y + menu.cursor * 16;
     assert(text_at(MENU_TEXT_X, y, "Interlace", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 11 * 7, y, "< Discard >", P4_UI_COLOR_TEXT));
@@ -1399,6 +1498,9 @@ int main(void)
     test_mute();
     test_stalls();
     test_interlace();
+#if CONFIG_PCSX_GPU_APPROX
+    test_approx();
+#endif
     test_game_list();
     test_select_start();
     test_capture_and_memory();

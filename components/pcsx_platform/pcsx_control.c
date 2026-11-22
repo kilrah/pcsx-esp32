@@ -8,8 +8,12 @@
 #include <inttypes.h>
 
 #include "esp_log.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#if CONFIG_PCSX_GPU_APPROX
+#include "esp_attr.h"
+#endif
 
 #define RUN_REQUESTED (1u << 0)
 #define STOPPED (1u << 1)
@@ -182,6 +186,36 @@ int pcsx_control_rule_pin(enum pcsx_control_rule rule)
 {
     return rule < PCSX_RULES ? __atomic_load_n(&rule_pins[rule], __ATOMIC_RELAXED) : -1;
 }
+
+#if CONFIG_PCSX_GPU_APPROX
+/* The largest texel step (1/1024 texel per pixel) at which pixel pairs
+   share a texel: 0 off, all ones everywhere. Read per half triangle,
+   command and span by the unai 4 bpp rows and vector passes
+   (unai_poly_rows.S, unai_poly_esp_pie_ap.S, unai_poly.c). */
+int pcsx_gpu_approx;
+/* Nonzero in Full and Auto+: the vector passes also light pixel pairs
+   once. Read per command and per C span (unai_poly.c); PSRAM. */
+EXT_RAM_BSS_ATTR int pcsx_gpu_approx_light;
+/* the menu's and console's choice; PSRAM, as it is read rarely */
+static EXT_RAM_BSS_ATTR int approx_mode;
+
+void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode)
+{
+    int step = mode == PCSX_GPU_APPROX_FULL ? -1 :
+            mode == PCSX_GPU_APPROX_AUTO_PLUS ? CONFIG_PCSX_GPU_APPROX_STEP_PLUS :
+            mode == PCSX_GPU_APPROX_AUTO ? CONFIG_PCSX_GPU_APPROX_STEP : 0;
+
+    __atomic_store_n(&approx_mode, mode, __ATOMIC_RELAXED);
+    __atomic_store_n(&pcsx_gpu_approx_light,
+            mode == PCSX_GPU_APPROX_FULL || mode == PCSX_GPU_APPROX_AUTO_PLUS, __ATOMIC_RELAXED);
+    __atomic_store_n(&pcsx_gpu_approx, step, __ATOMIC_RELAXED);
+}
+
+enum pcsx_gpu_approx pcsx_control_gpu_approx(void)
+{
+    return (enum pcsx_gpu_approx)__atomic_load_n(&approx_mode, __ATOMIC_RELAXED);
+}
+#endif
 
 /* The ticket goes into the request word, so the frontend task reads both
    at once. */

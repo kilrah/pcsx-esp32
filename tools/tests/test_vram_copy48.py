@@ -118,7 +118,12 @@ class VramCopy48Test(unittest.TestCase):
         board build (not ESP-EMU) defines."""
         cmake = (REPO / "components/pcsx/CMakeLists.txt").read_text()
         block = cmake[cmake.index('if(NOT "$ENV{PCSX_BOARD}" STREQUAL "espemu")'):]
-        block = block[:block.index("endif()")]
+        depth = 0
+        for match in re.finditer(r"^\s*(if|endif)\(", block, re.M):
+            depth += 1 if match.group(1) == "if" else -1
+            if depth == 0:
+                block = block[:match.start()]
+                break
         self.assertIn("PCSX_VRAM_COPY48", block)
         self.assertIn("vram/vram_copy48_esp_pie.S", block)
         self.assertEqual(len(re.findall(r"PCSX_VRAM_COPY48", cmake)), 1)
