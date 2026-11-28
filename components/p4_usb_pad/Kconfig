@@ -1,0 +1,47 @@
+menu "PCSX USB gamepad"
+    depends on PCSX_P4C5
+
+config PCSX_P4_USB_PAD
+    bool "Read buttons from a USB gamepad"
+    default y
+    help
+        Gamepad on the USB-A port: XInput (Xbox 360 class), Xbox One,
+        Switch Pro Controller, DualShock 4 or DualSense, wired or through
+        a 2.4 GHz dongle. Buttons combine with the other inputs; Home
+        opens the menu.
+
+config PCSX_P4_USB_PAD_DIAGNOSTICS
+    bool "Log USB gamepad health summaries"
+    depends on PCSX_P4_USB_PAD
+    default n
+    help
+        Log report counts, report age, endpoint errors and client task
+        delays every 5 seconds. Quiet devices are not treated as lost.
+
+config PCSX_P4_USB_BT
+    bool "Use USB Bluetooth HCI adapters"
+    depends on PCSX_P4_USB_PAD && !FREERTOS_UNICORE
+    default y
+    select BT_ENABLED
+    select BT_CLASSIC_ENABLED
+    select BT_HID_ENABLED
+    select BT_HID_HOST_ENABLED
+    select BT_SDP_COMMON_ENABLED
+    select BT_ALLOCATION_FROM_SPIRAM_FIRST
+    select BT_BLE_DYNAMIC_ENV_MEMORY
+    help
+        Bluetooth Classic HID gamepads through a standard USB HCI adapter.
+        The ESP-IDF Bluedroid host starts only while an adapter is attached
+        and releases its tasks and buffers on removal. Pads are paired in
+        Settings > Bluetooth; bonds are kept in NVS.
+
+config PCSX_P4_USB_PAD_HID_DUMP
+    bool "Log raw reports of other HID devices"
+    depends on PCSX_P4_USB_PAD
+    default n
+    help
+        Open other HID devices and log each changed report, to work out a
+        new pad's layout. Their buttons are not used. Sticks can flood the
+        console UART, which serial input also uses.
+
+endmenu

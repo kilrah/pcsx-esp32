@@ -30,6 +30,9 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#if CONFIG_PCSX_P4_USB_PAD
+#include "p4_usb_pad.h"
+#endif
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
 #include "esp_timer.h"
 #include "p4_virtual_pad.h"
@@ -403,13 +406,18 @@ static void serial_command(const struct pcsx_serial_input *input)
 }
 
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
-/* Serial and touch buttons for the menu, once per message or poll. Serial
-   buttons expire alone; a touch press between polls counts once. True if the
-   menu took them. */
+/* Serial, touch and USB pad buttons for the menu, once per message or poll.
+   Serial buttons expire alone; a touch or pad press between polls counts
+   once. True if the menu took them. */
 static bool touch_input(void)
 {
     uint32_t pressed = p4_board_virtual_pressed();
-    uint16_t buttons = (uint16_t)(p4_board_virtual_input() | pressed);
+    uint32_t held = p4_board_virtual_input();
+#if CONFIG_PCSX_P4_USB_PAD
+    pressed |= p4_usb_pad_pressed();
+    held |= p4_usb_pad_read();
+#endif
+    uint16_t buttons = (uint16_t)(held | pressed);
 
     if (esp_timer_get_time() - serial_us <= PCSX_SERIAL_HOLD_US)
         buttons |= serial_held;
@@ -469,6 +477,10 @@ static void console_receive(const uint8_t *data, size_t size)
    polled. */
 static TickType_t touch_wait(void)
 {
+#if CONFIG_PCSX_P4_USB_PAD
+    if (p4_usb_pad_active())
+        return pdMS_TO_TICKS(TOUCH_POLL_MS);
+#endif
     if (p4_menu_active() || p4_board_virtual_pad_enabled())
         return pdMS_TO_TICKS(TOUCH_POLL_MS);
     return pcsx_serial_release_expired() ? pdMS_TO_TICKS(50) : pdMS_TO_TICKS(TOUCH_IDLE_MS);
@@ -492,6 +504,9 @@ static void console_task(void *arg)
         size_t more = 0;
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
         bool touch = p4_board_virtual_pad_available();
+#if CONFIG_PCSX_P4_USB_PAD
+        touch |= p4_usb_pad_active();
+#endif
         if (touch)
             touch_input();
 #endif

@@ -1,0 +1,5 @@
+dependencies:
+  espressif/usb:
+    version: "==1.5.0"
+    rules:
+      - if: "${PCSX_BOARD} == osptek_p4c5"

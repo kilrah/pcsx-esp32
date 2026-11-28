@@ -29,6 +29,20 @@
   - About 1.2 MiB of PSRAM for the pictures and up to about 0.3 MiB for the
     parts at the frame size; the menu layers (2.4 MiB) are allocated at the
     first menu shown with the pad.
+- USB-A port (high-speed OTG): USB gamepads and USB Bluetooth adapters
+  (`components/p4_usb_pad/`, on by default on this board).
+  - Wired pads: XInput (Xbox 360 class), Xbox One, Switch Pro Controller,
+    DualShock 4, DualSense, or their 2.4 GHz dongles.
+  - Bluetooth (`CONFIG_PCSX_P4_USB_BT`): Classic HID pads through a standard
+    USB HCI adapter, with the ESP-IDF Bluedroid host. Bluedroid runs only
+    while an adapter is attached. Bonds are kept in NVS.
+  - Buttons combine with serial and touch input outside the menu; buttons
+    held when the menu closes reach the game after release. Home opens and
+    closes the menu.
+  - Settings > Bluetooth: Search, Controller, Pair / Connect, Disconnect /
+    Cancel, Auto Reconnect, Forget Controller, Forget All (second A
+    confirms within 5 s; B cancels). Leaving the page stops a search.
+  - USB and Bluetooth tasks run on CPU1.
 - `p4c5_init.h`: the panel maker's initialization table (MIT, revision 601868ee;
   see `LICENSE.osptek-display`).
 

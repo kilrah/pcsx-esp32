@@ -123,14 +123,31 @@ class VirtualPadTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_console(self):
+        self.console(False)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_console_usb_pad(self):
+        """The same with a fake USB pad and p4_board.c's USB pad buttons."""
+        self.console(True)
+
+    def console(self, usb):
+        headers = dict(HEADERS)
+        extra = []
+        if usb:
+            board = (REPO / "components/p4_shared/p4_board.c").read_text()
+            start = board.index("static atomic_uint usb_pad_cancelled;")
+            end = board.index("\n}\n", board.index("static int usb_pad_buttons", start)) + 3
+            headers["board_usb_pad.inc"] = board[start:end]
+            headers["sdkconfig.h"] += "#define CONFIG_PCSX_P4_USB_PAD 1\n"
+            extra = ["-I" + str(REPO / "components/p4_usb_pad/include")]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name, text in HEADERS.items():
+            for name, text in headers.items():
                 (root / name).parent.mkdir(exist_ok=True)
                 (root / name).write_text("#pragma once\n" + text)
             binary = root / "virtual_pad_console_test"
             build = subprocess.run([
-                shutil.which("cc"), *FLAGS, "-I" + str(root),
+                shutil.which("cc"), *FLAGS, "-I" + str(root), *extra,
                 "-I" + str(REPO / "boards/osptek_p4c5"),
                 "-I" + str(REPO / "components/p4_shared"),
                 "-I" + str(REPO / "components/p4_shared/include"),
@@ -181,7 +198,7 @@ class VirtualPadTest(unittest.TestCase):
             self.assertIn("    int buttons = pcsx_serial_buttons();\n\n"
                           "    if (!p4_menu_touch_blocked())\n"
                           "        buttons |= p4_board_virtual_input() & 0xffff;\n"
-                          "    return buttons;\n", source)
+                          "    return buttons | usb_pad_buttons();\n", source)
 
 
 if __name__ == "__main__":

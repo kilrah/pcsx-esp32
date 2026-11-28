@@ -384,12 +384,56 @@ static void run(unsigned ms)
             touch_poll();
         if (now_us / 1000 % 20 == 0)
         {
-            if (p4_board_virtual_pad_available())
+            bool touch = p4_board_virtual_pad_available();
+#if CONFIG_PCSX_P4_USB_PAD
+            touch |= p4_usb_pad_active();
+#endif
+            if (touch)
                 touch_input();
             p4_menu_tick();
         }
     }
 }
+
+#if CONFIG_PCSX_P4_USB_PAD
+/* A fake USB pad: held buttons and presses since the console's last read */
+static uint32_t usb_held, usb_presses;
+static bool usb_open;
+
+uint32_t p4_usb_pad_read(void)
+{
+    return usb_held;
+}
+
+uint32_t p4_usb_pad_pressed(void)
+{
+    uint32_t pressed = usb_presses;
+
+    usb_presses = 0;
+    return pressed;
+}
+
+bool p4_usb_pad_active(void)
+{
+    return usb_open;
+}
+
+static void usb_pad(uint32_t buttons)
+{
+    usb_presses |= buttons & ~usb_held;
+    usb_held = buttons;
+}
+
+/* usb_pad_buttons() and p4_board_usb_pad_cancel() of p4_board.c */
+#include <stdatomic.h>
+#include "board_usb_pad.inc"
+#else
+/* Without a USB pad */
+static int usb_pad_buttons(void)
+{
+    return 0;
+}
+#endif
 
 /* The game's buttons, as pcsx_board_input() reads them */
 static int game_input(void)
@@ -398,7 +442,7 @@ static int game_input(void)
 
     if (!p4_menu_touch_blocked())
         buttons |= p4_board_virtual_input() & 0xffff;
-    return buttons;
+    return buttons | usb_pad_buttons();
 }
 
 static void serial(uint16_t buttons, uint16_t command)
@@ -733,6 +777,76 @@ static void check_pad_bytes(void)
     art_limit = SIZE_MAX;
 }
 
+#if CONFIG_PCSX_P4_USB_PAD
+/* The USB pad in the menu and the game: a Home tap between two polls, a
+   quiet long hold that keeps repeating, buttons held at close kept from
+   the game until released, and the pad with touch and serial buttons. */
+static void check_usb_pad(void)
+{
+    char name[40];
+
+    usb_open = true;
+    assert(!p4_menu_active());
+    usb_pad(P4_USB_PAD_HOME);
+    usb_pad(0);
+    run(40);
+    assert(p4_menu_active() && !strcmp(item(), "Resume"));
+    /* Held 2 s without other input: the menu keeps repeating. */
+    usb_pad(PCSX_SERIAL_DOWN);
+    run(600);
+    strcpy(name, item());
+    bool moved = false;
+    for (unsigned t = 0; t < 1400; t += 100)
+    {
+        run(100);
+        moved |= strcmp(item(), name) != 0;
+    }
+    assert(moved);
+    usb_pad(0);
+    run(40);
+    strcpy(name, item());
+    run(600);
+    assert(!strcmp(item(), name));
+    /* Up to Resume, then A closes the menu while held. */
+    while (strcmp(item(), "Resume"))
+    {
+        usb_pad(PCSX_SERIAL_UP);
+        run(40);
+        usb_pad(0);
+        run(40);
+    }
+    assert(game_input() == 0);
+    usb_pad(PCSX_SERIAL_A);
+    run(40);
+    assert(!p4_menu_active() && running);
+    assert(game_input() == 0);
+    run(400);
+    assert(game_input() == 0);
+    usb_pad(PCSX_SERIAL_A | PCSX_SERIAL_X);
+    assert(game_input() == PCSX_SERIAL_X);
+    usb_pad(PCSX_SERIAL_X);
+    assert(game_input() == PCSX_SERIAL_X);
+    usb_pad(PCSX_SERIAL_A | PCSX_SERIAL_X);
+    assert(game_input() == (PCSX_SERIAL_A | PCSX_SERIAL_X));
+    /* With serial buttons and Home bit outside the game's bits */
+    serial(PCSX_SERIAL_DOWN, 0);
+    assert(game_input() == (PCSX_SERIAL_A | PCSX_SERIAL_X | PCSX_SERIAL_DOWN));
+    usb_pad(PCSX_SERIAL_A | P4_USB_PAD_HOME);
+    assert(game_input() == (PCSX_SERIAL_A | PCSX_SERIAL_DOWN));
+    run(40);
+    assert(p4_menu_active());
+    usb_pad(0);
+    serial(0, 0);
+    run(40);
+    usb_pad(P4_USB_PAD_HOME);
+    run(40);
+    usb_pad(0);
+    run(40);
+    assert(!p4_menu_active());
+    usb_open = false;
+}
+
+#endif
 int main(void)
 {
     p4_ui_set_size(400, 240);
@@ -748,6 +862,9 @@ int main(void)
     check_resume();
     check_settings();
     check_pad_bytes();
+#if CONFIG_PCSX_P4_USB_PAD
+    check_usb_pad();
+#endif
     touch_exit();
     p4c5_touch_shutdown();
     assert(!p4_board_virtual_pad_available() && bus_users == 0);

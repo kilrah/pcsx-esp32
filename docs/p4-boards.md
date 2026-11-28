@@ -440,6 +440,9 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     `resume` and `measure` close the menu first. The status bars stay.
   - `status` adds `Menu open, page=NAME item=NAME slot=N` while it is open.
     Screenshots and `screencrc` show the menu.
+- USB gamepads and Bluetooth (`CONFIG_PCSX_P4_USB_PAD`,
+  `CONFIG_PCSX_P4_USB_BT`, P4C5 only): see the
+  [P4C5 board notes](../boards/osptek_p4c5/README.md).
 - Save states on SD:
   - `/sdcard/roms/Game/Game.cue` uses
     `/sdcard/states/ps1/Game/Game.state` for slot 0, `.state1` to `.state9`

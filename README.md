@@ -18,7 +18,7 @@
   - Status overlay: CPU use, FPS, speed and memory, with code cache use
     when the dynamic recompiler is on.
   - Wi-Fi and File Transfer from a web browser (P4 Nano, P4C5).
-  - Touch Virtual Pad (P4C5).
+  - Touch Virtual Pad, USB and Bluetooth gamepads (P4C5).
 
 ## Layout
 
@@ -32,6 +32,7 @@
 - `components/pcsx_platform/`: board interface and profiling.
 - `components/p4_shared/`: code shared by the P4 boards.
 - `components/p4_wifi/`: Wi-Fi through an ESP-Hosted co-processor.
+- `components/p4_usb_pad/`: USB gamepads and Bluetooth adapters (P4C5).
 - `boards/`: `espemu`, `p4_nano`, `wt9234`, `osptek_p4c5`.
 - `tools/`: host tools, run scripts and tests (`tools/tests/`).
 - `docs/`: [P4 boards](docs/p4-boards.md),
@@ -100,6 +101,8 @@ tools/run-espemu.sh
 | `P4_AUDIO_STRETCH` | Sound when the game cannot keep up | - | wsola | wsola | wsola |
 | `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 | 4 | -1 |
 | `P4_WIFI` | Wi-Fi in the menu | - | on | - | on |
+| `P4_USB_PAD` | USB gamepads | - | - | - | on |
+| `P4_USB_BT` | USB Bluetooth adapters | - | - | - | on |
 | `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 | 80 | - |
 | `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on | on | off |
 | `GPU_THREAD` | Render GPU commands on CPU1 | off | off | off | off |
@@ -112,7 +115,7 @@ tools/run-espemu.sh
   - Save states: `/sdcard/states/ps1/Game Name/`.
   - Memory card 1: `/sdcard/saves/ps1/Game Name/Game Name.mcd`.
   - Settings: `/sdcard/settings.txt`.
-- Menu: Select and Start together, Menu on the Virtual Pad, or
+- Menu: Select and Start together, Menu on the Virtual Pad, Home on a gamepad, or
   `python3 tools/p4-input.py PORT cmd home`.
   - Main page: Resume, Slot, Save State, Load State, Reset Game, Game List,
     File Transfer, Settings.

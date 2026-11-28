@@ -250,6 +250,20 @@ class MenuTest(unittest.TestCase):
             self.assertIn("layers", result.stdout)
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_menu_bluetooth(self):
+        """The Bluetooth page on a fake p4_bt."""
+        headers = {**HEADERS, "sdkconfig.h": HEADERS["sdkconfig.h"]
+                   + "#define CONFIG_PCSX_P4_USB_BT 1\n",
+                   "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            binary = self.build(Path(directory), headers, "menu_bt_test.c",
+                                ["-Wno-unused-function",
+                                 "-I" + str(REPO / "components/p4_usb_pad/include")])
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS bluetooth", result.stdout)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_menu_with_control(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = self.build(Path(directory), CONTROL_HEADERS, "menu_control_test.c",

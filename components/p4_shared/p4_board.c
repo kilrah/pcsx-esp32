@@ -48,6 +48,9 @@
 #include "freertos/task.h"
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
 #include "sdkconfig.h"
+#if CONFIG_PCSX_P4_USB_PAD
+#include "p4_usb_pad.h"
+#endif
 #include "sdmmc_cmd.h"
 #include "soc/sdmmc_struct.h"
 
@@ -745,6 +748,12 @@ esp_err_t pcsx_board_init(void)
     unsigned scale = pcsx_panel_ui_scale(&panel);
     p4_ui_set_size(panel.width / scale, panel.height / scale);
     p4_menu_init();
+#if CONFIG_PCSX_P4_USB_PAD
+    /* Tasks on CPU1; Bluetooth starts when an adapter is attached. */
+    result = p4_usb_pad_init();
+    if (result != ESP_OK)
+        ESP_LOGW(TAG, "USB gamepad unavailable: %s", esp_err_to_name(result));
+#endif
 #if CONFIG_ESP_CONSOLE_UART || CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     p4_console_start();
 #endif
@@ -860,7 +869,33 @@ void pcsx_board_gpu_wait(uint32_t wait_us, void *gpu_task, bool reset)
     p4_lcd_gpu_wait(wait_us, gpu_task, reset);
 }
 
-/* Buttons from binary console messages and, outside the menu, the touch pad. */
+#if CONFIG_PCSX_P4_USB_PAD
+/* USB pad buttons held when the menu closed; the game gets each once it is
+   released. Menu close and the frontend task use it. */
+static atomic_uint usb_pad_cancelled;
+
+void p4_board_usb_pad_cancel(void)
+{
+    atomic_store(&usb_pad_cancelled, p4_usb_pad_read() & 0xffff);
+}
+
+static int usb_pad_buttons(void)
+{
+    uint32_t usb = p4_usb_pad_read() & 0xffff;
+
+    if (p4_menu_touch_blocked())
+        return 0;
+    return usb & ~(atomic_fetch_and(&usb_pad_cancelled, usb) & usb);
+}
+#else
+static inline int usb_pad_buttons(void)
+{
+    return 0;
+}
+#endif
+
+/* Buttons from binary console messages and, outside the menu, the touch
+   and USB pads. */
 int pcsx_board_input(void)
 {
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
@@ -868,7 +903,7 @@ int pcsx_board_input(void)
 
     if (!p4_menu_touch_blocked())
         buttons |= p4_board_virtual_input() & 0xffff;
-    return buttons;
+    return buttons | usb_pad_buttons();
 #else
     return pcsx_serial_buttons();
 #endif

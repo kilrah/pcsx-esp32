@@ -45,6 +45,7 @@ idf_component_register(
         fatfs
         heap
         log
+        p4_usb_pad
         p4_wifi
         sdmmc
 )

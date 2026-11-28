@@ -29,4 +29,17 @@ endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
+if(PCSX_BOARD STREQUAL "osptek_p4c5")
+    # The USB component is on this board only; one lock file per dependency set.
+    idf_build_set_property(DEPENDENCIES_LOCK "${CMAKE_CURRENT_LIST_DIR}/dependencies.osptek_p4c5.lock")
+endif()
 project(pcsx_esp32)
+
+if(CONFIG_PCSX_P4_USB_BT)
+    # ESP-IDF 6.1 Bluedroid trips GCC string truncation checks.
+    idf_component_get_property(pcsx_bt_lib bt COMPONENT_LIB)
+    target_compile_options(${pcsx_bt_lib} PRIVATE -Wno-error=stringop-truncation)
+    # Skip the optional packet type and duplicate link policy setup after
+    # each link comes up; one adapter refused the packet type change.
+    target_compile_definitions(${pcsx_bt_lib} PRIVATE BTM_BYPASS_EXTRA_ACL_SETUP=1)
+endif()

@@ -1,0 +1,30 @@
+# Copyright (C) 2026 Midworld Kim
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Pad and Bluetooth state in PSRAM: internal RAM is tight during File Transfer.
+[mapping:p4_usb_pad_bss]
+archive: libp4_usb_pad.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        * (pcsx_extram_bss)
+
+[mapping:p4_usb_pad_bt_bss]
+archive: libbt.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        * (pcsx_extram_bss)
+
+# USB DMA fill code runs from PSRAM, as the rest of the app. Flash writes keep
+# the cache on, so these functions stay reachable.
+[sections:p4_usb_pad_iram]
+entries:
+    .iram1+
+
+[scheme:p4_usb_pad_text]
+entries:
+    p4_usb_pad_iram -> flash_text
+
+[mapping:p4_usb_pad_hcd]
+archive: libespressif__usb.a
+entries:
+    hcd_dwc (p4_usb_pad_text)

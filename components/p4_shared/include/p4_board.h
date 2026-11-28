@@ -137,6 +137,9 @@ void p4_board_set_virtual_pad_opacity(unsigned percent);
 uint32_t p4_board_virtual_input(void);
 /* Bits pressed since the last call, for the console task only. */
 uint32_t p4_board_virtual_pressed(void);
+/* With CONFIG_PCSX_P4_USB_PAD, in p4_board.c: USB pad buttons held now
+   reach the game only after their release. */
+void p4_board_usb_pad_cancel(void);
 /* Releases all contacts; they count again once all are lifted. */
 void p4_board_virtual_pad_cancel(void);
 

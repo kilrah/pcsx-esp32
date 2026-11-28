@@ -48,6 +48,10 @@ static enum pcsx_interlace interlace_default(void)
 #include "p4_wifi_ui.h"
 #endif
 
+#if CONFIG_PCSX_P4_USB_BT
+#include "esp_attr.h"
+#include "p4_bt.h"
+#endif
 #if CONFIG_PCSX_STATE_AUTO
 #define STATE_AUTO 1
 #else
@@ -115,6 +119,9 @@ enum page
     PAGE_SETTINGS,
     PAGE_GAMES,
     PAGE_WIFI,
+#if CONFIG_PCSX_P4_USB_BT
+    PAGE_BT,
+#endif
 };
 
 enum item
@@ -147,6 +154,18 @@ enum item
     ITEM_WIFI_PASSWORD,
     ITEM_WIFI_CONNECT,
     ITEM_WIFI_FORGET,
+#if CONFIG_PCSX_P4_USB_BT
+    ITEM_BT,
+    ITEM_BT_STATUS,
+    ITEM_BT_SEARCH,
+    ITEM_BT_DEVICE,
+    ITEM_BT_ADDRESS,
+    ITEM_BT_CONNECT,
+    ITEM_BT_DISCONNECT,
+    ITEM_BT_AUTO,
+    ITEM_BT_FORGET,
+    ITEM_BT_FORGET_ALL,
+#endif
     ITEMS
 };
 
@@ -158,7 +177,11 @@ enum pending
 };
 
 static const char *TAG = "p4_nano";
-static const char *const page_names[] = {"Main", "Settings", "Game List", "Settings > Wi-Fi"};
+static const char *const page_names[] = {"Main", "Settings", "Game List", "Settings > Wi-Fi",
+#if CONFIG_PCSX_P4_USB_BT
+    "Settings > Bluetooth",
+#endif
+};
 static const char *const item_names[ITEMS] = {
     "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "File Transfer",
     "Settings", "Frameskip", "Threshold", "Volume", "Mute", "CPU Stalls", "Interlace",
@@ -170,6 +193,10 @@ static const char *const item_names[ITEMS] = {
     "Virtual Pad", "Pad Opacity",
 #endif
     "Wi-Fi", "Network", "Password", "Connect", "Forget",
+#if CONFIG_PCSX_P4_USB_BT
+    "Bluetooth", "Status", "Search", "Controller", "Address", "Pair / Connect",
+    "Disconnect / Cancel", "Auto Reconnect", "Forget Controller", "Forget All",
+#endif
 };
 static const enum page item_pages[ITEMS] = {
     [ITEM_FRAMESKIP] = PAGE_SETTINGS,
@@ -192,6 +219,18 @@ static const enum page item_pages[ITEMS] = {
     [ITEM_WIFI_PASSWORD] = PAGE_WIFI,
     [ITEM_WIFI_CONNECT] = PAGE_WIFI,
     [ITEM_WIFI_FORGET] = PAGE_WIFI,
+#if CONFIG_PCSX_P4_USB_BT
+    [ITEM_BT] = PAGE_SETTINGS,
+    [ITEM_BT_STATUS] = PAGE_BT,
+    [ITEM_BT_SEARCH] = PAGE_BT,
+    [ITEM_BT_DEVICE] = PAGE_BT,
+    [ITEM_BT_ADDRESS] = PAGE_BT,
+    [ITEM_BT_CONNECT] = PAGE_BT,
+    [ITEM_BT_DISCONNECT] = PAGE_BT,
+    [ITEM_BT_AUTO] = PAGE_BT,
+    [ITEM_BT_FORGET] = PAGE_BT,
+    [ITEM_BT_FORGET_ALL] = PAGE_BT,
+#endif
 };
 /* The frameskip, changed by the console task and read by the frontend task:
    0 off, PCSX_BOARD_FRAMESKIP_AUTO, or frames skipped after each drawn one */
@@ -341,6 +380,14 @@ static bool screen_running(void)
 static void wifi_connect(void);
 static void wifi_close(void);
 #endif
+#if CONFIG_PCSX_P4_USB_BT
+/* Bluetooth page, console task only: the last info read, the chosen pad,
+   and the item that waits for a second A (-1: none) until confirm_us. */
+static EXT_RAM_BSS_ATTR struct p4_bt_info bt;
+static unsigned bt_selected;
+static int bt_confirm = -1;
+static int64_t bt_poll_us, bt_confirm_us;
+#endif
 
 static bool speaker(void)
 {
@@ -421,6 +468,18 @@ static int current_game(void)
     return -1;
 }
 
+#if CONFIG_PCSX_P4_USB_BT
+static const char *bt_state_name(enum p4_bt_state state)
+{
+    static const char *const names[] = {
+        "Disabled", "No adapter", "Starting", "Ready", "Searching",
+        "Connecting", "Connected", "Disconnecting", "Error",
+    };
+
+    return state <= P4_BT_ERROR ? names[state] : "Error";
+}
+
+#endif
 static bool item_value(enum item item, char *value, size_t size)
 {
     int frames = atomic_load(&frameskip_frames), db;
@@ -462,6 +521,33 @@ static bool item_value(enum item item, char *value, size_t size)
 #endif
     else if (item == ITEM_GAME_LIST || item == ITEM_SETTINGS || item == ITEM_WIFI)
         snprintf(value, size, ">");
+#if CONFIG_PCSX_P4_USB_BT
+    else if (item == ITEM_BT)
+        snprintf(value, size, ">");
+    else if (item == ITEM_BT_STATUS)
+        snprintf(value, size, "%s", bt_state_name(bt.state));
+    else if (item == ITEM_BT_SEARCH)
+        snprintf(value, size, bt.state == P4_BT_SEARCHING ? "< Stop >" : "< Start >");
+    else if (item == ITEM_BT_DEVICE && !bt.count)
+        snprintf(value, size, "(none)");
+    else if (item == ITEM_BT_DEVICE)
+    {
+        const struct p4_bt_device *device = &bt.devices[bt_selected];
+
+        snprintf(value, size, "< %u/%u %.10s%s >", bt_selected + 1, bt.count,
+                device->pad == P4_BT_PAD_DS5 ? "Sense" : device->pad == P4_BT_PAD_DS4 ? "DS4"
+                : device->name[0] ? device->name : "Pad", device->paired ? "*" : "");
+    }
+    else if (item == ITEM_BT_ADDRESS && bt.count)
+    {
+        const uint8_t *a = bt.devices[bt_selected].address;
+
+        snprintf(value, size, "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3], a[4],
+                a[5]);
+    }
+    else if (item == ITEM_BT_AUTO)
+        snprintf(value, size, bt.auto_connect ? "< On >" : "< Off >");
+#endif
 #if CONFIG_PCSX_P4_WIFI
     else if (item == ITEM_WIFI_NETWORK)
         snprintf(value, size, "%s", wifi.ssid[0] ? wifi.ssid : "(none)");
@@ -585,8 +671,11 @@ static void layers_end(void)
 static void compose(uint16_t *pixels)
 {
     const bool games = menu.page == PAGE_GAMES;
-    const int right = menu.page == PAGE_SETTINGS || menu.page == PAGE_WIFI ? MENU_WIDE_RIGHT
-            : MENU_LIST_RIGHT;
+    const int right = menu.page == PAGE_SETTINGS || menu.page == PAGE_WIFI
+#if CONFIG_PCSX_P4_USB_BT
+            || menu.page == PAGE_BT
+#endif
+            ? MENU_WIDE_RIGHT : MENU_LIST_RIGHT;
     const int y0 = list_y(), rows = MENU_ROWS(y0);
     char text[48];
     int y = MENU_TITLE_Y;
@@ -726,6 +815,156 @@ static void reset_marquee(void)
     p4_ui_marquee_reset(&menu.marquee, esp_timer_get_time());
 }
 
+#if CONFIG_PCSX_P4_USB_BT
+static const char *bt_error_text(enum p4_bt_error error)
+{
+    switch (error)
+    {
+    case P4_BT_INIT_FAILED: return "Bluetooth initialization failed";
+    case P4_BT_INIT_TIMEOUT: return "Bluetooth initialization timed out";
+    case P4_BT_NO_CLASSIC: return "Adapter needs Bluetooth Classic";
+    case P4_BT_CONNECT_FAILED: return "Connection failed. Try pairing again";
+    case P4_BT_CONNECT_TIMEOUT: return "Connection timed out. Try again";
+    case P4_BT_STORAGE_FAILED: return "Could not save Bluetooth settings";
+    case P4_BT_LAYOUT_FAILED: return "Could not read controller layout";
+    case P4_BT_UNSUPPORTED: return "Not a supported controller";
+    default: return "";
+    }
+}
+
+/* Starts on the connected pad. */
+static void bt_open(void)
+{
+    p4_bt_get_info(&bt);
+    bt_selected = 0;
+    bt_confirm = -1;
+    bt_poll_us = 0;
+    for (unsigned i = 0; i < bt.count; i++)
+        if (!memcmp(bt.devices[i].address, bt.active, 6))
+            bt_selected = i;
+    snprintf(menu.message, sizeof(menu.message), "%s", bt.error ? bt_error_text(bt.error)
+            : bt.state == P4_BT_ABSENT ? "Connect a USB Bluetooth adapter" : "");
+}
+
+/* Leaving the page stops a search, also one still queued; connections
+   finish in the background. */
+static void bt_close(void)
+{
+    p4_bt_stop_search();
+    bt_confirm = -1;
+}
+
+/* Every 200 ms on the page: shows changes and ends an unanswered confirm. */
+static void bt_poll(int64_t now)
+{
+    struct p4_bt_info info;
+
+    if (menu.page != PAGE_BT || now < bt_poll_us)
+        return;
+    bt_poll_us = now + 200000;
+    p4_bt_get_info(&info);
+    bool expired = bt_confirm >= 0 && now >= bt_confirm_us;
+    if (!expired && !memcmp(&info, &bt, sizeof(info)))
+        return;
+    if (bt_selected >= info.count)
+        bt_selected = 0;
+    if (expired || info.state == P4_BT_ABSENT || info.state == P4_BT_STARTING)
+        bt_confirm = -1;
+    if (bt_confirm < 0 && (expired || info.completed != bt.completed || info.state != bt.state
+            || info.error != bt.error))
+    {
+        const char *text = "";
+
+        if (info.error)
+            text = bt_error_text(info.error);
+        else if (info.state == P4_BT_ABSENT)
+            text = "Connect a USB Bluetooth adapter";
+        else if (info.state == P4_BT_SEARCHING)
+            text = "Share/Create + PS, then select a pad";
+        else if (info.state == P4_BT_CONNECTING)
+            text = "Connecting...";
+        else if (info.state == P4_BT_CONNECTED)
+            text = "Controller connected";
+        else if (bt.state == P4_BT_SEARCHING && info.state == P4_BT_IDLE)
+        {
+            bool found = false;
+
+            for (unsigned i = 0; i < info.count; i++)
+                found |= info.devices[i].found;
+            text = found ? "Select a pad, then Pair / Connect" : "No controllers found";
+        }
+        else if (info.completed != bt.completed)
+            text = "Done";
+        snprintf(menu.message, sizeof(menu.message), "%s", text);
+    }
+    bt = info;
+    redraw();
+}
+
+/* Forget items wait 5 s for a second A; B cancels. */
+static void bt_action(enum item item)
+{
+    const uint8_t *address = bt.count ? bt.devices[bt_selected].address : NULL;
+    enum p4_bt_action action;
+
+    if (bt.state < P4_BT_IDLE || bt.state > P4_BT_CONNECTED)
+    {
+        show(bt.error ? bt_error_text(bt.error) : "Bluetooth adapter is not ready");
+        return;
+    }
+    bool busy = bt.state == P4_BT_CONNECTED || bt.state == P4_BT_CONNECTING;
+    switch (item)
+    {
+    case ITEM_BT_SEARCH:
+        if (busy)
+        {
+            show("Disconnect before searching");
+            return;
+        }
+        action = bt.state == P4_BT_SEARCHING ? P4_BT_STOP_SEARCH : P4_BT_SEARCH;
+        break;
+    case ITEM_BT_CONNECT:
+        if (!address)
+        {
+            show("Search for a controller first");
+            return;
+        }
+        if (busy)
+        {
+            show("Disconnect the current controller first");
+            return;
+        }
+        action = P4_BT_CONNECT;
+        break;
+    case ITEM_BT_DISCONNECT:
+        action = P4_BT_DISCONNECT;
+        break;
+    case ITEM_BT_AUTO:
+        action = bt.auto_connect ? P4_BT_AUTO_OFF : P4_BT_AUTO_ON;
+        break;
+    case ITEM_BT_FORGET:
+    case ITEM_BT_FORGET_ALL:
+        if (item == ITEM_BT_FORGET && !address)
+            return;
+        /* A second A after the deadline asks again. */
+        if (bt_confirm != (int)item || esp_timer_get_time() >= bt_confirm_us)
+        {
+            bt_confirm = item;
+            bt_confirm_us = esp_timer_get_time() + 5000000;
+            show(item == ITEM_BT_FORGET ? "A: Forget this pad?  B: Cancel"
+                    : "A: Forget all pads?  B: Cancel");
+            return;
+        }
+        bt_confirm = -1;
+        action = item == ITEM_BT_FORGET ? P4_BT_FORGET : P4_BT_FORGET_ALL;
+        break;
+    default:
+        return;
+    }
+    show(p4_bt_request(action, address) ? "Working..." : "Bluetooth is busy. Try again");
+}
+
+#endif
 static void open_page(enum page page)
 {
     menu.stack[menu.depth].page = menu.page;
@@ -736,6 +975,10 @@ static void open_page(enum page page)
     menu.cursor = menu.top = 0;
     menu.message[0] = '\0';
     build_rows();
+#if CONFIG_PCSX_P4_USB_BT
+    if (page == PAGE_BT)
+        bt_open();
+#endif
     if (page == PAGE_GAMES && menu.game_current >= 0)
     {
         /* The cursor starts on this boot's game. */
@@ -772,6 +1015,10 @@ static bool close_page(void)
     if (menu.page == PAGE_WIFI)
         wifi_close();
 #endif
+#if CONFIG_PCSX_P4_USB_BT
+    if (menu.page == PAGE_BT)
+        bt_close();
+#endif
     menu.depth--;
     menu.page = menu.stack[menu.depth].page;
     menu.cursor = menu.stack[menu.depth].cursor;
@@ -788,6 +1035,10 @@ static void close_menu(bool restore)
 #if CONFIG_PCSX_P4_WIFI
     wifi_close();
 #endif
+#if CONFIG_PCSX_P4_USB_BT
+    if (menu.page == PAGE_BT)
+        bt_close();
+#endif
     menu.open = false;
     menu.pending = PENDING_NONE;
     p4_lcd_menu_close(menu.saved);
@@ -796,6 +1047,9 @@ static void close_menu(bool restore)
     /* Contacts held now do not reach the resumed game. */
     p4_board_virtual_pad_cancel();
     atomic_store(&touch_blocked, false);
+#endif
+#if CONFIG_PCSX_P4_USB_PAD
+    p4_board_usb_pad_cancel();
 #endif
     if (restore)
         pcsx_control_set_running(menu.was_running);
@@ -897,6 +1151,11 @@ static void direction(uint16_t buttons)
 
     if (!menu.rows)
         return;
+#if CONFIG_PCSX_P4_USB_BT
+    bt_confirm = -1;
+    if (menu.page == PAGE_BT)
+        menu.message[0] = '\0';
+#endif
     if (buttons & (PCSX_SERIAL_UP | PCSX_SERIAL_DOWN))
         move_cursor((menu.cursor + (buttons & PCSX_SERIAL_UP ? menu.rows - 1 : 1)) % menu.rows);
     else if (menu.page == PAGE_GAMES)
@@ -927,6 +1186,12 @@ static void direction(uint16_t buttons)
         atomic_store(&state_auto_save, !atomic_load(&state_auto_save));
     else if (menu.items[menu.cursor] == ITEM_AUTO_LOAD)
         atomic_store(&state_auto_load, !atomic_load(&state_auto_load));
+#if CONFIG_PCSX_P4_USB_BT
+    else if (menu.items[menu.cursor] == ITEM_BT_DEVICE && bt.count)
+        bt_selected = (bt_selected + (right ? 1 : bt.count - 1)) % bt.count;
+    else if (menu.items[menu.cursor] == ITEM_BT_AUTO)
+        p4_bt_request(bt.auto_connect ? P4_BT_AUTO_OFF : P4_BT_AUTO_ON, NULL);
+#endif
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     else if (menu.items[menu.cursor] == ITEM_VIRTUAL_PAD)
         p4_board_set_virtual_pad(!p4_board_virtual_pad_enabled());
@@ -1308,6 +1573,19 @@ static void activate(void)
         toggle_mute();
         redraw();
         break;
+#if CONFIG_PCSX_P4_USB_BT
+    case ITEM_BT:
+        open_page(PAGE_BT);
+        break;
+    case ITEM_BT_SEARCH:
+    case ITEM_BT_CONNECT:
+    case ITEM_BT_DISCONNECT:
+    case ITEM_BT_AUTO:
+    case ITEM_BT_FORGET:
+    case ITEM_BT_FORGET_ALL:
+        bt_action(menu.items[menu.cursor]);
+        break;
+#endif
 #if CONFIG_PCSX_P4_WIFI
     case ITEM_WIFI:
         open_page(PAGE_WIFI);
@@ -1554,6 +1832,14 @@ bool p4_menu_input(uint16_t buttons)
 #endif
     if (pressed & PCSX_SERIAL_B)
     {
+#if CONFIG_PCSX_P4_USB_BT
+        if (bt_confirm >= 0)
+        {
+            bt_confirm = -1;
+            show("Canceled");
+            return true;
+        }
+#endif
         if (!close_page())
             close_menu(true);
         return true;
@@ -1620,6 +1906,9 @@ void p4_menu_tick(void)
         return;
     }
     wifi_poll();
+#endif
+#if CONFIG_PCSX_P4_USB_BT
+    bt_poll(now);
 #endif
     poll_state();
     if (!menu.open)
