@@ -163,29 +163,6 @@ config PCSX_RV32REC_CODE_KB
         dropped in turn when it is full. The link table holds 3.5 links
         per KiB (at least 16,384; 28 bytes each, in PSRAM).
 
-config PCSX_RV32REC_RVC
-    bool "Compressed instructions in RV32 recompiler blocks"
-    default y
-    depends on PCSX_RV32REC
-    help
-        Emits the 16-bit forms (C, Zcb) where they exist. Off: 32-bit forms only.
-
-config PCSX_RV32REC_SPLIT
-    bool "Alternate paths of RV32 recompiler blocks in the block tail"
-    default y
-    depends on PCSX_RV32REC
-    help
-        Alternate paths (LUT paths of loads, slow-path and overflow jumps, due
-        exits) go to the block tail. Off: they stay inline.
-
-config PCSX_RV32REC_T1
-    bool "Guarded loads in translated code"
-    default y
-    depends on PCSX_RV32REC
-    help
-        Loads that reuse a base register checked once in the block take
-        one host load.
-
 config PCSX_RV32REC_STATS
     bool "RV32 recompiler statistics"
     default n

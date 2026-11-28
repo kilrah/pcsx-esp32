@@ -123,15 +123,6 @@ if(CONFIG_PCSX_RV32REC)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC
         RV32REC_CODE_KB=${CONFIG_PCSX_RV32REC_CODE_KB} GTE_CTC2_HOOK=rv32rec_gte_ctc2
         PCSX_CPU0_STACK_REGS)
-    if(NOT CONFIG_PCSX_RV32REC_RVC)
-        target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_NO_RVC)
-    endif()
-    if(NOT CONFIG_PCSX_RV32REC_SPLIT)
-        target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_NO_SPLIT)
-    endif()
-    if(CONFIG_PCSX_RV32REC_T1)
-        target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_T1_ON=1)
-    endif()
     if(CONFIG_PCSX_RV32REC_STATS)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RV32REC_STATS)
         # Counters still run; frame range measurements print nothing until the end.

@@ -29,12 +29,32 @@ archive: libpcsx.a
 entries:
     libretro:option_defs_us (pcsx_rodata)
 
-# Block translator workspace.
+# Align translator text to 64 KiB. Keep its workspace in PSRAM when enabled.
+[scheme:pcsx_translator]
+entries:
+    bss -> extern_ram
+    common -> extern_ram
+    text -> flash_text
+
 [mapping:pcsx_translate_bss]
 archive: libpcsx.a
 entries:
-    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
-        rv32rec_gen (pcsx_extram_bss)
+    if PCSX_RV32REC = y && ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        rv32rec_gen (pcsx_translator);
+            text->flash_text ALIGN(65536)
+    elif PCSX_RV32REC = y:
+        rv32rec_gen (default);
+            text->flash_text ALIGN(65536)
+
+# Align GTE handlers to 64 KiB. Keep freeze close enough to call do_samples.
+[mapping:pcsx_jit_flash_phase]
+archive: libpcsx.a
+entries:
+    if PCSX_RV32REC = y:
+        rv32rec_gte (default);
+            text->flash_text ALIGN(65536)
+        freeze (default);
+            text->flash_text ALIGN(4)
 
 # T1 failure tables: written on failures, read at translation.
 [mapping:pcsx_t1_tables]

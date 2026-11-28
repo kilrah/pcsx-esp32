@@ -34,6 +34,9 @@ enum rv32_call {
 	RV32_CALL_MVMVA,	/* mvmva[] */
 	RV32_CALL_RTPT,		/* rtpt[] */
 	RV32_CALL_DPCS,		/* dpcs[] */
+	RV32_CALL_GPF,		/* gpf[] */
+	RV32_CALL_DCPL,		/* dcpl[] */
+	RV32_CALL_JLOOK,	/* jlook */
 	RV32_CALL_COUNT
 };
 
@@ -50,7 +53,7 @@ enum {
 	RV32_ST_HILO = 1 << 1,
 	RV32_ST_CP0 = 1 << 2,
 	RV32_ST_CP2 = 1 << 3,
-	RV32_ST_CPU = 1 << 4,	/* pc, code, branching, load slots */
+	RV32_ST_CPU = 1 << 4,	/* pc, code, branching, load slots, BIOS check */
 	RV32_ST_CYCLE = 1 << 5,	/* cycle, subCycle */
 	RV32_ST_EVENT = 1 << 6,	/* next_interupt, event state */
 	RV32_ST_BUSY = 1 << 7,	/* gteBusyCycle, muldivBusyCycle */
@@ -71,6 +74,7 @@ enum {
 	/* At a hit, returns to ra with a0 = the load value, or 0 after a
 	   store; otherwise to ra + 4 */
 	RV32_RES_HIT,
+	RV32_RES_TARGET,	/* t1 (x15): a code address, or 0 */
 };
 
 /* The instruction count passed in count */
@@ -103,6 +107,8 @@ enum {
 #define RV32_P1		7
 #define RV32_SPAD_TAG	(0x1f800000 >> 10)
 #define RV32_X(n)	(1u << (n))
+/* s3 can change when a stall adds ticks. */
+#define RV32_X_S3	RV32_X(19)
 /* ra, t0-t6, a0-a7: the C calling convention */
 #define RV32_CLOBBER_C	0xf003fce2u
 
@@ -174,18 +180,18 @@ static const struct rv32_contract rv32_contract[RV32_CALL_COUNT] = {
 	[RV32_CALL_STALL] = {
 		RV32_CC_T, RV32_CF_SETS_BUDGET, RV32_RES_NONE, RV32_N_PENDING, 14,
 		RV32_ST_BUSY | RV32_ST_CYCLE | RV32_ST_EVENT, RV32_ST_BUSY | RV32_ST_CYCLE,
-		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(8) | RV32_X(20) },
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(8) | RV32_X_S3 | RV32_X(20) },
 	/* t0 (x14) = n, x28 = the command's cycles; a stall adds its cycles to the
 	   cycle count; then sets gteBusyCycle to the cycle plus x28 */
 	[RV32_CALL_STALL_CMD] = {
 		RV32_CC_T, RV32_CF_SETS_BUDGET, RV32_RES_NONE, RV32_N_PENDING, 14,
 		RV32_ST_BUSY | RV32_ST_CYCLE | RV32_ST_EVENT, RV32_ST_BUSY | RV32_ST_CYCLE,
-		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(8) | RV32_X(20) },
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(8) | RV32_X_S3 | RV32_X(20) },
 	/* t1 (x15) = the cycles to add */
 	[RV32_CALL_STALL_ADD] = {
 		RV32_CC_T, RV32_CF_SETS_BUDGET, RV32_RES_NONE, RV32_N_NONE, 0,
 		RV32_ST_CYCLE | RV32_ST_EVENT, RV32_ST_CYCLE,
-		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(8) | RV32_X(20) },
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(8) | RV32_X_S3 | RV32_X(20) },
 	/* NCLIP: MAC0 and FLAG; the pool registers stay */
 	[RV32_CALL_NCLIP] = {
 		RV32_CC_U, 0, RV32_RES_NONE, RV32_N_NONE, 0, RV32_ST_CP2, RV32_ST_CP2,
@@ -205,6 +211,23 @@ static const struct rv32_contract rv32_contract[RV32_CALL_COUNT] = {
 		RV32_CC_U, 0, RV32_RES_NONE, RV32_N_NONE, 0, RV32_ST_CP2, RV32_ST_CP2,
 		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(8) | RV32_X(10) | RV32_X(11)
 		| RV32_X(28) | RV32_X(29) },
+	/* GPF: one copy, far call; the pool registers stay */
+	[RV32_CALL_GPF] = {
+		RV32_CC_U, 0, RV32_RES_NONE, RV32_N_NONE, 0, RV32_ST_CP2, RV32_ST_CP2,
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(8) | RV32_X(10) | RV32_X(11)
+		| RV32_X(28) | RV32_X(29) },
+	/* DCPL: one copy, far call; the pool registers stay */
+	[RV32_CALL_DCPL] = {
+		RV32_CC_U, 0, RV32_RES_NONE, RV32_N_NONE, 0, RV32_ST_CP2, RV32_ST_CP2,
+		RV32_X(1) | RV32_X(14) | RV32_X(15) | RV32_X(8) | RV32_X(10) | RV32_X(11)
+		| RV32_X(28) | RV32_X(29) },
+	/* JR and JALR: s2 = the target; returns t1 (x15) = its block's check
+	   entry, or 0 to leave (no block, BIOS words, the HLE vsync check, a
+	   pc that does not match) */
+	[RV32_CALL_JLOOK] = {
+		RV32_CC_U, 0, RV32_RES_TARGET, RV32_N_NONE, 0,
+		RV32_ST_CPU | RV32_ST_CODE, 0,
+		RV32_X(1) | RV32_X(14) | RV32_X(15) },
 	/* RTPT: as RTPS for three vertices; uses the pool registers too */
 	[RV32_CALL_RTPT] = {
 		RV32_CC_U, 0, RV32_RES_NONE, RV32_N_NONE, 0, RV32_ST_CP2, RV32_ST_CP2,

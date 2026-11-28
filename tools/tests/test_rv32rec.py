@@ -31,6 +31,8 @@ def build_core(binary, test_source, defines, extra_sources=(), extra_flags=()):
     ]
     build = subprocess.run([
         shutil.which("cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+        # Known upstream warnings, as in components/pcsx/CMakeLists.txt
+        "-Wno-error=empty-body", "-Wno-error=implicit-fallthrough",
         "-Wno-unused-parameter", "-Wno-sign-compare",
         "-Wno-unknown-pragmas", "-Wno-unknown-warning-option",
         "-fsanitize=address,undefined", "-g",
@@ -145,6 +147,8 @@ class Rv32GteTest(unittest.TestCase):
             binary = Path(directory) / "rv32rec_gte_test"
             build = subprocess.run([
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                # Known upstream warnings, as in components/pcsx/CMakeLists.txt
+                "-Wno-error=empty-body", "-Wno-error=implicit-fallthrough",
                 "-Wno-unused-parameter", "-Wno-sign-compare",
                 "-fsanitize=address,undefined", "-g", "-O1", "-DRV32REC_STATS",
                 "-isystem", str(CORE / "libpcsxcore"), "-isystem", str(CORE / "include"),
@@ -276,6 +280,10 @@ class Rv32JitTest(unittest.TestCase):
                                 text=True, timeout=240)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def run_image_modes(self, case):
+        self.run_case(case)
+        self.run_case(case, dict(ENV, RV32REC_TEST_IMG="0"))
+
     def test_clear_byte_offsets_and_ram_mirrors(self):
         self.run_case("clear")
 
@@ -284,6 +292,21 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_loop_fast_forward_matches_interpreter(self):
         self.run_case("ff")
+
+    def test_near_direct_branches(self):
+        for lazy in ("0", "1"):
+            with self.subTest(lazy=lazy):
+                self.run_case("near", dict(ENV, RV32REC_TEST_LAZY=lazy))
+        # The long branch forms: the opposite branch over the jump is not recorded
+        for case in ("near", "fix_exit"):
+            with self.subTest(case=case, far="1"):
+                self.run_case(case, dict(ENV, RV32REC_TEST_FAR="1"))
+        # Relaxed to the long form (opposite branch over a jump) in a near tail
+        self.run_case("near_long")
+
+    def test_tick_counterexamples(self):
+        self.run_case("tick")
+        self.run_case("tick", dict(ENV, RV32REC_TEST_TICK="1"))
 
     def test_resident_syscall_matches_bios_path(self):
         self.run_case("resident")
@@ -337,7 +360,7 @@ class Rv32JitTest(unittest.TestCase):
         self.run_case("cache_isolation")
 
     def test_ram_base_fold(self):
-        self.run_case("ram_fold")
+        self.run_image_modes("ram_fold")
 
     def test_register_cache_matches_interpreter(self):
         self.run_case("regcache")
@@ -364,7 +387,7 @@ class Rv32JitTest(unittest.TestCase):
         self.run_case("const_loads")
 
     def test_stores_by_region(self):
-        self.run_case("stores")
+        self.run_image_modes("stores")
 
     def test_store_page_tags(self):
         self.run_case("store_tags")
@@ -412,6 +435,19 @@ class Rv32JitTest(unittest.TestCase):
         for rtps in ("1", "0"):
             with self.subTest(rtps=rtps):
                 self.run_case("gte_rtps", dict(GTE_ENV, RV32REC_TEST_RTPS=rtps))
+
+    def test_gpf_routine_matches_interpreter(self):
+        for gpf in ("0", "1"):
+            for nf in ("0", "1"):
+                with self.subTest(gpf=gpf, nf=nf):
+                    self.run_case("gte_gpf", dict(GTE_ENV, RV32REC_TEST_GPF=gpf, RV32REC_TEST_NF=nf))
+
+    def test_dcpl_routine_matches_interpreter(self):
+        for dcpl in ("0", "1"):
+            for rtps in ("0", "1"):
+                with self.subTest(dcpl=dcpl, rtps=rtps):
+                    self.run_case("gte_dcpl", dict(GTE_ENV, RV32REC_TEST_DCPL=dcpl,
+                                                   RV32REC_TEST_RTPS=rtps))
 
     def test_rtpt_routine_matches_interpreter(self):
         for rtps in ("1", "0"):
@@ -475,7 +511,8 @@ class Rv32JitTest(unittest.TestCase):
             for lazy in ("0", "1"):
                 with self.subTest(ways=ways, lazy=lazy):
                     env = dict(ENV, RV32REC_TEST_JRC=ways, RV32REC_TEST_LAZY=lazy)
-                    for case in ("jrc", "jrc2", "jrc3", "jr_hle", "jr_store_hook"):
+                    for case in ("jrc", "jrc2", "jrc3", "jr_hle", "jr_hle_after_setup",
+                                 "jr_store_hook", "jlook"):
                         self.run_case(case, env)
                     self.run_case("jrc3", dict(env, RV32REC_TEST_JRC_ANY="0"))
 
@@ -532,7 +569,7 @@ class Rv32JitTest(unittest.TestCase):
         self.run_case("rvc", GTE_ENV)
 
     def test_lwc2_swc2_match_interpreter(self):
-        self.run_case("gte_mem")
+        self.run_image_modes("gte_mem")
 
     def test_lwc2_swc2_base_fold(self):
         self.run_case("cop2_fold")
@@ -801,6 +838,7 @@ class Rv32JitTest(unittest.TestCase):
 
     def test_conditional_fix_exit(self):
         self.run_case("fix_exit")
+        self.run_case("fix_exit", dict(ENV, RV32REC_TEST_NEAR="0"))
 
     def test_fused_branch_conditions_and_dues(self):
         self.run_case("fused_branch")
@@ -845,7 +883,8 @@ class Rv32JitTest(unittest.TestCase):
                      "t1_stores", "t1_smc", "t1_smc_span", "t1_smc_wide", "t1_pair_neighbor",
                      "t1_spad_end", "mem_align", "pairs",
                      "t1_nowrite", "t1_store_slots", "t1_slot_cover", "t1_f3", "t1_f3_align",
-                     "t1_f3_pending", "t1_f3_link", "t1_f3_join", "t1_f3_cut", "t1_f3_gte", "t1_spad_first",
+                     "t1_f3_pending", "t1_f3_link", "t1_f3_join", "t1_f3_cut", "t1_f3_gte", "t1_spad_first", "sp_peek",
+                     "step_ready",
                      "t1_cop2", "t1_f2",
                      "t1_cop2_smc", "t1_cop2_iso"):
             for lazy in ("1", "0"):
@@ -854,6 +893,38 @@ class Rv32JitTest(unittest.TestCase):
                         self.run_case(case, dict(ENV, RV32REC_TEST_LAZY=lazy,
                                                  RV32REC_TEST_T1=t1))
 
+
+    def test_ram_images(self):
+        for case in ("ram_images", "ram_img_image_boundary", "ram_img_page_code_alias",
+                     "ram_img_nowrite_alias", "ram_img_prediction_miss", "ram_img_alignment_and_cop2", "ram_img_busy",
+                     "ram_img_alu"):
+            for far in ("0", "1"):
+                for lazy in ("0", "1"):
+                    for t1 in ("1", "2"):
+                        with self.subTest(case=case, far=far, lazy=lazy, t1=t1):
+                            env = dict(ENV, RV32REC_TEST_LAZY=lazy, RV32REC_TEST_T1=t1,
+                                       RV32REC_TEST_IMG="1")
+                            if far == "1":
+                                env["RV32REC_TEST_FAR"] = "1"
+                            self.run_case(case, env)
+
+    def test_astore_code_page_stores(self):
+        for case in ("astore_words", "astore_spill", "astore_nowrite", "astore_stop",
+                     "astore_dirty", "astore_t1"):
+            for lazy in ("0", "1"):
+                for t1 in ("", "1"):
+                    with self.subTest(case=case, lazy=lazy, t1=t1):
+                        env = dict(ENV, RV32REC_TEST_LAZY=lazy)
+                        if t1:
+                            env["RV32REC_TEST_T1"] = t1
+                        self.run_case(case, env)
+
+    def test_stores_with_code_word_checks_off(self):
+        for case in ("stores", "clear", "self_store", "smc_dormant", "t1_stores", "t1_smc",
+                     "t1_smc_span", "t1_smc_wide", "t1_nowrite", "t1_cop2_smc",
+                     "ram_img_page_code_alias", "ram_img_nowrite_alias"):
+            with self.subTest(case=case):
+                self.run_case(case, dict(ENV, RV32REC_TEST_STORE_BITS="0", RV32REC_TEST_T1="1"))
 
     def test_t1_stores_long_tail_forms(self):
         for case in ("t1_stores", "t1_smc", "t1_smc_span", "t1_smc_wide", "t1_pair_neighbor",
@@ -952,6 +1023,12 @@ class Rv32JitSmallSlowTest(unittest.TestCase):
                      "busy_exits_no_path"):
             with self.subTest(case=case):
                 self.run_case(case, GTE_ENV)
+
+
+class Rv32JitSmallSlowTickEdgeTest(Rv32JitSmallSlowTest):
+    """The same with rec_tick at a page offset of 0x7fc: st lies past the
+    12-bit reach of the address of the first field"""
+    defines = ("RV32REC_SLOW_MAX=48", "RV32REC_TEST_TICK_ADDR=0x580307fc")
 
 
 if __name__ == "__main__":

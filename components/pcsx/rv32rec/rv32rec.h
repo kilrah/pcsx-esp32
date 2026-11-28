@@ -10,16 +10,28 @@
 
 struct psxRegisters;
 
-/* Calls the block body with sp = regs - RV32REC_SLOTS, s1 = the shared
-   exit, s3 = 0 and s4 = budget. Generated code counts pending instructions
-   in s3 and treats an event as due when s3 >= s4. From a count of tg (tm)
-   on, the GTE (multiply/divide) busy cycle is not ahead of the cycle.
-   Returns reason << 1 | branch in the low word and s3 in the high word;
-   the caller adds s3 instructions to the cycle count. With branch set, pc
-   is the result of a guest branch; the caller then runs the branch test if
-   an event is due. */
+/* Enters the block with sp = regs - RV32REC_SLOTS, s1 = shared exit,
+   s3 = count and s4 = budget. s3 >= s4 marks an event due.
+   At tg (tm), the GTE (multiply/divide) busy cycle has passed.
+   Returns reason << 1 | branch in the low word
+   and s3 in the high word. The caller adds the count to the clock and
+   checks for due events after a guest branch. */
 typedef uint64_t (*rv32rec_enter)(struct psxRegisters *regs, void *body,
-	int32_t budget, uint32_t tg, uint32_t tm);
+	int32_t budget, uint32_t tg, uint32_t tm, uint32_t s3);
+
+/* With on set, s3 starts at subCycle >> q and counts ticks (st per
+   instruction, subCycleStep = st << q). The guest cycle is
+   cycle + (s3 >> sh), with sh = 16 - q. The low q bits of subCycle stay
+   in psxRegs. Stalls add cycles << sh to s3. Budget and busy thresholds
+   are in ticks. A stall can reach the budget cap before the next event.
+   Other steps count instructions with st = 1. */
+struct rv32rec_tick {
+	uint8_t on, q, sh;
+#ifdef RV32REC_T1_TEST
+	uint8_t add;
+#endif
+	uint32_t st;
+};
 
 /* From RV32REC_X_EXEC on, the caller runs the instruction at pc; the code
    has not run it. */
@@ -93,11 +105,17 @@ struct rv32rec_env {
 	   nonzero to exit after SWC2 */
 	uintptr_t cop2_mem[2];
 	/* u8[512], RV32REC_PAGE_* bits per 4 KiB RAM page. Stores to a page
-	   with a bit set take the helper. */
+	   with a bit set take the helper; with code_bits, the shared store
+	   routines write words no block reads on a page with only the code
+	   bit. */
 	uintptr_t page_code;
 	/* u8[512]: page_code[p] | page_code[p + 1] (page 511: its own byte),
 	   so one read covers an access range over at most two pages */
 	uintptr_t page_pair;
+	/* u32[RAM_WORDS / 32]: RAM words read by translated code; with it,
+	   the shared store routines write words that no block reads on code
+	   pages, or 0 */
+	uintptr_t code_bits;
 	uintptr_t ram;		/* guest RAM; fixed while code exists */
 	uintptr_t budget;	/* int32_t */
 	/* The slots below psxRegs (RV32REC_SLOTS bytes): word 0 is the
@@ -117,6 +135,10 @@ struct rv32rec_env {
 	/* Guest GPRs as a block is entered, read at translation to place
 	   scratchpad accesses (a hint only), or 0 */
 	uintptr_t gpr;
+	/* Guest RAM (2 MiB) and the scratchpad (1 KiB) as the translator
+	   reads them: the values of loads in the block, carried with gpr
+	   (a hint only), or 0 */
+	uintptr_t peek_ram, peek_spad;
 	/* rcnts[]: constant timer count and mode reads, or 0 (the helper) */
 	uintptr_t rcnts;
 	/* The resident SYSCALL routine, or 0: see rv32rec_resident() */
@@ -146,6 +168,9 @@ struct rv32rec_env {
 	   (at ra), a0 = RET(BRANCH, 1) ([0]) or RET(CUT, 0) ([1]), then the
 	   exit sequence */
 	uintptr_t exit_tail[2];
+	/* The block lookup of JR and JALR (RV32_CALL_JLOOK), or 0: sites
+	   call it instead of carrying the lookup */
+	uintptr_t jlook;
 	/* Stores a pending GTE busy cycle (t1 = n | lat << 8) and sets the
 	   frame flag; busy_set - 8 first returns when the flag is set */
 	uintptr_t busy_set;
@@ -153,6 +178,10 @@ struct rv32rec_env {
 	   t1 = the block pc: writes them to t1_fail, sets pc and leaves with
 	   RV32REC_X_GUARD; 0 for none */
 	uintptr_t guard_fail;
+	/* A predicted RAM image's guard miss: t0 = v + lo, t1 =
+	   0x200000 - span; back to ra + 4 with t2 = ram - the start of the
+	   RAM image holding the span, else to ra. Uses t1. */
+	uintptr_t img_find;
 	/* NCLIP (RV32_CALL_NCLIP); used when gte_nclip is set */
 	uintptr_t nclip;
 	uint8_t gte_nclip;
@@ -165,6 +194,20 @@ struct rv32rec_env {
 	   not in the region copies; built with the RTPS routine. The pool
 	   registers stay. */
 	uintptr_t dpcs[2];
+	/* GPF with sf = 1 by lm (RV32_CALL_GPF): one
+	   copy after DPCS. With the three MACs in [0, 4095] (no limit, FLAG
+	   0) it writes the result; otherwise, before writing anything, the
+	   handler with the pool saved. */
+	uintptr_t gpf[2];
+#ifdef RV32REC_T1_TEST
+	uint8_t gte_gpf;
+#endif
+	/* DCPL with sf = 1 by lm (RV32_CALL_DCPL). The routine checks the
+	   far colour range before writing the result. */
+	uintptr_t dcpl[2];
+#ifdef RV32REC_T1_TEST
+	uint8_t gte_dcpl;
+#endif
 	/* MVMVA with mx 0-2 and cv other than 2 (RV32_CALL_MVMVA), by
 	   sf << 3 | lm << 2 | (cv == 3) << 1 | (v == 3); built with the RTPS
 	   routine. The site passes x28 = the matrix, x29 = the vector (V or
@@ -194,6 +237,16 @@ struct rv32rec_env {
 	   adds a cycle */
 	uint8_t step1;
 	uint32_t step;		/* subCycleStep when the code was built */
+	/* struct rv32rec_tick as the code was built (blocks) */
+	uint8_t tick, tick_q;
+#ifdef RV32REC_T1_TEST
+	uint8_t tick_add, tick_adds;
+#endif
+	uint32_t tick_st;
+	/* The live struct rv32rec_tick, read by the shared routines, the
+	   entry stub and the resident routine; 0: s3 always counts
+	   instructions, and they do not read it */
+	uintptr_t tick_live;
 	/* At translation: the handler of a GTE command, as generated code
 	   passes it to gte or calls it */
 	uint32_t (*gte_handler)(uint32_t code);
@@ -216,12 +269,19 @@ struct rv32rec_env {
 	   struct rv32rec_t1_no[RV32REC_T1_NO] */
 	uint8_t t1;
 	uintptr_t t1_fail, t1_no;
+	/* Accesses through a base whose value at translation (gpr) is in a
+	   RAM image other than the first 2 MiB of KSEG0 test that image
+	   first */
+	uint8_t img;
 	/* JR ra code cache ways (0: none); uint32_t written with a site's
 	   descriptor at its training exit */
 	uint8_t jrc_ways;
 	/* The ways for every JR and JALR, not only JR ra */
 	uint8_t jrc_any;
 	uintptr_t jrc_site;
+#ifdef RV32REC_T1_TEST
+	uint8_t near;
+#endif
 };
 
 /* A failed T1 guard: block pc and access pc, or RV32REC_T1_ALL for every
@@ -329,6 +389,8 @@ extern unsigned rv32rec_t1_watch_covered;
 extern unsigned rv32rec_t1_pre, rv32rec_t1_join_kept, rv32rec_t1_join_lost;
 /* Accesses and guards that test the scratchpad first */
 extern unsigned rv32rec_spad_first;
+/* Sites that test a predicted RAM image: T1 guards, loads, stores */
+extern unsigned rv32rec_img_guards, rv32rec_img_loads, rv32rec_img_stores;
 /* 4b-join: pool registers kept over a forward label */
 extern unsigned rv32rec_join_kept;
 /* Code room of a translation, at most this when set */
@@ -339,6 +401,14 @@ extern size_t rv32rec_room_cap;
    budget capped at 0x7fff cycles, (s3 + n) * step + subCycle stays below
    2^31 + 259 * step < 2^32. */
 #define RV32REC_STEP32	(1u << 22)
+
+/* Ticks (struct rv32rec_tick) are used for a subCycleStep up to
+   RV32REC_STEP32 with q >= RV32REC_TICK_QMIN and st <= RV32REC_TICK_STMAX:
+   s4 <= 0x7fff << 8 keeps s3 far inside the signed range, s3 << q stays
+   below 2^32 as (s3 + n) * step does, and st times a block's instruction
+   count fits 16 bits (busy_set). Other steps count instructions. */
+#define RV32REC_TICK_QMIN	8
+#define RV32REC_TICK_STMAX	255
 
 /* The HLE BIOS exception vector at 0x80, its handler up to the HLE op, and
    the HLE op of the standard SYSCALL callback, as the resident routine
@@ -374,6 +444,9 @@ struct rv32rec_exit {
 	uint32_t target;	/* guest pc */
 	uint8_t check;		/* enter the target at its event check */
 	uint16_t prepare;	/* bytes before slot of the pending-load gate */
+	/* Bytes from a 4-byte body branch that jumps straight to the slot,
+	   or 0. Linking may point the branch at the target block. */
+	uint16_t branch;
 };
 
 #define RV32REC_MAX_EXITS	(RV32REC_BLOCK_INSNS + 1)
@@ -387,7 +460,7 @@ struct rv32rec_exit {
 struct rv32rec_cb {
 	int32_t budget;		/* the event budget; 0 makes every boundary exit */
 	int32_t left;		/* units that may still start */
-	int32_t last;		/* s3 at the last boundary passed; 0 at entry */
+	int32_t last;		/* s3 at the last boundary passed; s3 at entry */
 };
 
 /* Writes the shared entry and exit at out, which is 4-byte aligned. The
@@ -404,9 +477,10 @@ extern size_t rv32rec_resume_body, rv32rec_resume_save;
 /* Writes the resident routine for SYSCALL a0 = 1 or 2 (EnterCritical,
    ExitCritical) at out, which is 4-byte aligned, with at most room bytes.
    It is called from translated code with a1 = the SYSCALL pc and s3 the
-   instructions not yet added. When the guest state matches the HLE BIOS
+   pending count. When the guest state matches the HLE BIOS
    standard path with no event, IRQ or alias on the way, it applies the
-   final state of that path, sets s3 = s4 = 0 and returns 1 in a0;
+   final state of that path, sets s3 = s4 = 0 (ticks: s3 = subCycle >> q)
+   and returns 1 in a0;
    otherwise it returns 0 and changes no guest state. Returns the size,
    or 0 when room is too small. */
 size_t rv32rec_resident(void *out, size_t room, const struct rv32rec_env *env,
@@ -509,6 +583,11 @@ void rv32rec_link_rvc(void *slot, uint32_t slot_addr, uint32_t target_addr);
 
 /* Returns a link slot to the shared exit. */
 void rv32rec_unlink(void *slot);
+
+/* Points the 4-byte conditional branch at br (seen at br_addr) to
+   target_addr; 0, changing nothing, when out of its +-4 KiB reach.
+   Writes w instead of br when w is not NULL. */
+int rv32rec_branch_to(void *br, uint32_t br_addr, uint32_t target_addr, uint32_t *w);
 
 void rv32rec_step_gate(void *gate, unsigned prepare, int open);
 

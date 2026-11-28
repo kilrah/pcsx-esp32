@@ -116,6 +116,7 @@ struct link {
 	u8 check;		/* enters the target at its event check */
 	u8 linked;
 	u16 prepare;
+	u16 branch;		/* bytes from the body branch to the slot, or 0 */
 };
 #define NO_OUT		0xffffu
 _Static_assert(LINKS < 0xfffe && LINKS < NO_OUT, "link index fits u16 below LINK_DETACHED");
@@ -275,11 +276,17 @@ static struct {
 		u32 jrc_trains, jrc_fills;	/* JR and JALR code cache */
 		u32 exits, reason[RV32REC_X_COUNT], vectors;
 		u32 bare;	/* entries that execute no instruction before a request */
-		/* Entries with pending loads: step blocks, the interpreter */
-		u32 steps, step_int;
+		/* Step blocks, their interpreter fallback, and entries with a
+		   landing load applied for a normal block. */
+		u32 steps, step_int, ready_entries;
 		/* JIT callback loop completions (code/interpreter) and request
 		   instructions; entry gates are not counted. */
 		u32 cb_code, cb_int, cb_req, cb_cont;
+#ifdef RV32REC_T1_TEST
+		/* Loop fast-forward calls after a stall left a part of an
+		   instruction in s3 */
+		u32 ff_frac;
+#endif
 		/* Slow paths built, their bytes, built to a scratch slot, left to
 		   the dispatcher */
 		u32 builds, build_bytes, build_fallbacks, build_retries;
@@ -413,6 +420,39 @@ static void publish_slot_range(u8 *slot, unsigned prepare)
 	STAT(publish_us, rv32rec_now_us() - t);
 }
 
+/* The body branch of l (l->branch) to to: the target, or the slot when
+   the target is out of its reach. The slot is written and published
+   first, so both ways lead to the same place. */
+static void link_branch(const struct link *l, u8 *to, u32 *w)
+{
+	u8 *br = l->slot - l->branch;
+
+	/* The branch went to the slot when built: that is in reach. */
+	if (!rv32rec_branch_to(br, code_addr(br), code_addr(to), w)
+	    && !rv32rec_branch_to(br, code_addr(br), code_addr(l->slot), w))
+		abort();
+}
+
+static void link_branch_set(struct link *l, u8 *to)
+{
+	u8 *br = l->slot - l->branch;
+	u32 w;
+
+	link_branch(l, to, &w);
+	if (w == ((u32)((u16 *)br)[0] | (u32)((u16 *)br)[1] << 16))
+		return;
+	{
+#ifdef RV32REC_STATS
+		s64 t = rv32rec_now_us();
+#endif
+		link_branch(l, to, NULL);
+		if (!publish(br, 4))
+			rec.failed = 1;
+		STAT(publishes, 1);
+		STAT(publish_us, rv32rec_now_us() - t);
+	}
+}
+
 static void link_set(struct link *l, u8 *body)
 {
 	u8 *dest = l->check ? body - (RV32REC_BODY - RV32REC_CHECK) : body;
@@ -422,6 +462,8 @@ static void link_set(struct link *l, u8 *body)
 	if (l->prepare)
 		rv32rec_step_gate(l->slot - l->prepare, l->prepare, 1);
 	publish_slot_range(l->slot, l->prepare);
+	if (l->branch)
+		link_branch_set(l, dest);
 	l->linked = 1;
 #ifdef RV32REC_STATS
 	rec.link_sets++;
@@ -438,11 +480,15 @@ static int link_leads(const struct link *l, u8 *body)
 
 	(rec.env.rvc ? rv32rec_link_rvc : rv32rec_link)(w, code_addr(l->slot),
 		code_addr(dest));
+	/* link_set() writes the body branch (l->branch) with the slot */
 	return !memcmp(w, l->slot, sizeof(w));
 }
 
 static void link_clear(struct link *l)
 {
+	/* The body branch goes back to the slot before the slot unlinks */
+	if (l->branch)
+		link_branch_set(l, l->slot);
 	if (l->prepare)
 		rv32rec_step_gate(l->slot - l->prepare, l->prepare, 0);
 	rv32rec_unlink(l->slot);
@@ -566,7 +612,7 @@ static void unlink_block(u32 pc)
 }
 
 static void add_link_prepare(u8 *slot, u32 owner, u32 target, int check,
-	unsigned prepare)
+	unsigned prepare, unsigned branch)
 {
 	struct span *o = &rec.spans[owner];
 	struct link *l;
@@ -606,6 +652,7 @@ static void add_link_prepare(u8 *slot, u32 owner, u32 target, int check,
 	l->check = check;
 	l->linked = 0;
 	l->prepare = prepare;
+	l->branch = branch;
 	link_attach(i);
 	l->out_next = o->out;
 	o->out = i;
@@ -616,7 +663,7 @@ static void add_link_prepare(u8 *slot, u32 owner, u32 target, int check,
 
 static void add_link(u8 *slot, u32 owner, u32 target, int check)
 {
-	add_link_prepare(slot, owner, target, check, 0);
+	add_link_prepare(slot, owner, target, check, 0, 0);
 }
 
 static u8 *region_start(u32 r)
@@ -961,7 +1008,7 @@ struct saved {
 	u16 covered, count;	/* from the block's word */
 	u16 ff_n;		/* ff words from ff_lo */
 	u8 t1;			/* env.t1 at the build */
-	u8 pad;
+	u8 img;			/* env.img at the build */
 	u32 ff_lo;		/* RAM word */
 	u32 t1_sig;		/* t1_sig() of the pc at the build */
 	u32 words[];		/* first words, then ff words */
@@ -1037,7 +1084,7 @@ static void saved_keep(u32 id, u32 word, u32 covered, u32 count, u32 ff_lo, u32 
 	v->covered = covered;
 	v->count = count;
 	v->t1 = rec.env.t1;
-	v->pad = 0;
+	v->img = rec.env.img;
 	v->t1_sig = t1_sig(o->pc);
 	v->ff_lo = ff_lo;
 	v->ff_n = ff_n;
@@ -1353,15 +1400,30 @@ static void regions_reset(void)
 	cursor_sync();
 }
 
-#ifndef RV32REC_T1_ON
-#define RV32REC_T1_ON	0
-#endif
 /* T1 guarded loads: on; failures since boot, the words of rebuilt
    blocks and the failures whose access page is clean while the next page
    has a tag (the pair tag fails a guard that may not reach that page);
    the failing block's pc and access pc (written by generated code); the
    failed guards (struct rv32rec_t1_no) */
-int rv32rec_t1_on = RV32REC_T1_ON;
+#ifdef RV32REC_T1_TEST
+int rv32rec_t1_on;	/* host tests choose it (RV32REC_TEST_T1) */
+#else
+int rv32rec_t1_on = 1;
+#endif
+#ifdef RV32REC_T1_TEST
+static int rv32rec_img_on = 1;
+static int rv32rec_store_bits_on = 1;
+static int rv32rec_near_on = 1;
+#else
+#define rv32rec_img_on		1
+#define rv32rec_store_bits_on	1
+#endif
+#ifdef RV32REC_T1_TEST
+static int rv32rec_tick_on = 2;
+#endif
+static struct rv32rec_tick rec_tick = { .st = 1 };
+#define tick_on()	(rec_tick.on)
+#define tick_inline	inline __attribute__((always_inline))
 unsigned rv32rec_t1_fails, rv32rec_t1_rewords, rv32rec_t1_pair_fails;
 static u32 rec_t1_fail[2];
 static struct rv32rec_t1_no rec_t1_no[RV32REC_T1_NO];
@@ -1670,6 +1732,10 @@ static s32 budget_of(const psxRegisters *regs)
 		return 0;
 	if (d > RV32REC_BUDGET_CYCLES)
 		d = RV32REC_BUDGET_CYCLES;
+	/* Ticks: s3 >= d << sh exactly when (s3 << q) + the low q bits of
+	   subCycle reach d << 16, as they never carry */
+	if (tick_on())
+		return d << rec_tick.sh;
 	/* The smallest n with subCycle + n * step >= d << 16 */
 	return (((u32)d << 16) - regs->subCycle + step - 1) / step;
 }
@@ -2086,15 +2152,58 @@ static int is_ram(u32 addr)
 	return (addr & 0x1fffffff) < 0x800000;
 }
 
-/* Generated code calls these with the n instructions it has not added
-   yet, so I/O sees the cycle of the access. */
+/* The pending part of s3 (or of s3 plus pending instructions) from
+   generated code, in s3's unit: with ticks, s3 started at subCycle >> q,
+   which stays while the code runs (helpers remove what they add). */
+static tick_inline s32 s3_rel(const psxRegisters *regs, u32 s3)
+{
+	return tick_on() ? (s32)(s3 - (regs->subCycle >> rec_tick.q)) : (s32)s3;
+}
+
+/* Adds that part of s3 to the cycle count, as add_insns() does, and
+   returns it for add_units(). Ticks: the cycle count takes s3 >> sh and
+   subCycle the rest; its low q bits stay. */
+static tick_inline s32 units_in(psxRegisters *regs, u32 s3)
+{
+	u32 q, sub, hi;
+
+	if (!tick_on()) {
+		add_insns(regs, (s32)s3);
+		return (s32)s3;
+	}
+	q = rec_tick.q;
+	sub = regs->subCycle;
+	hi = sub >> q;
+	regs->cycle += s3 >> rec_tick.sh;
+	regs->subCycle = sub - (hi << q) + ((s3 << q) & 0xffff);
+	return (s32)(s3 - hi);
+}
+
+/* add_insns() for n in s3's unit (units_in()); n may be negative */
+static tick_inline void add_units(psxRegisters *regs, s32 n)
+{
+	u32 q, sub, hi, v;
+
+	if (!tick_on()) {
+		add_insns(regs, n);
+		return;
+	}
+	q = rec_tick.q;
+	sub = regs->subCycle;
+	hi = sub >> q;
+	v = hi + (u32)n;
+	regs->cycle += (u32)((s32)v >> rec_tick.sh);
+	regs->subCycle = sub - (hi << q) + ((v << q) & 0xffff);
+}
+
+/* Helpers apply the pending count so I/O sees the cycle of the access. */
 static void mem_done(psxRegisters *regs, u32 addr, u32 n, u32 cycle, u32 next)
 {
 	u32 moved;
 
 	if (!is_ram(addr))
 		irq_check(regs);
-	add_insns(regs, -(s32)n);
+	add_units(regs, -(s32)n);
 	if (regs->cycle != cycle || regs->next_interupt != next)
 		budget_set(regs);
 	/* Helpers that move the cycle (DMA6) end the block once the moves
@@ -2113,7 +2222,7 @@ static u32 name(psxRegisters *regs, u32 addr, u32 n) \
 { \
 	u32 cycle = regs->cycle, next = regs->next_interupt, v; \
  \
-	add_insns(regs, n); \
+	n = units_in(regs, n); \
 	v = expr; \
 	mem_done(regs, addr, n, cycle, next); \
 	return v; \
@@ -2149,7 +2258,7 @@ static int name(psxRegisters *regs, u32 addr, u32 value, u32 n) \
 { \
 	u32 cycle = regs->cycle, next = regs->next_interupt; \
  \
-	add_insns(regs, n); \
+	n = units_in(regs, n); \
 	if (!store_same(regs, addr, value, size)) \
 		write(regs, addr, value); \
 	mem_done(regs, addr, n, cycle, next); \
@@ -2163,7 +2272,7 @@ static int store_swl(psxRegisters *regs, u32 addr, u32 val, u32 n)
 {
 	u32 cycle = regs->cycle, next = regs->next_interupt;
 
-	add_insns(regs, n);
+	n = units_in(regs, n);
 	switch (addr & 3) {
 	case 0: psxMemWrite8(regs, addr, val >> 24); break;
 	case 1: psxMemWrite16(regs, addr & ~3, val >> 16); break;
@@ -2181,7 +2290,7 @@ static int store_swr(psxRegisters *regs, u32 addr, u32 val, u32 n)
 {
 	u32 cycle = regs->cycle, next = regs->next_interupt;
 
-	add_insns(regs, n);
+	n = units_in(regs, n);
 	switch (addr & 3) {
 	case 0: psxMemWrite32(regs, addr, val); break;
 	case 1:
@@ -2202,11 +2311,11 @@ static u32 name(psxRegisters *regs, u32 value, u32 rd, u32 n) \
 { \
 	u32 cycle = regs->cycle, next = regs->next_interupt, v; \
  \
-	add_insns(regs, n); \
+	n = units_in(regs, n); \
 	if (!Config.DisableStalls) \
 		gteCheckStall(0); \
 	v = expr; \
-	add_insns(regs, -(s32)n); \
+	add_units(regs, -(s32)n); \
 	if (regs->cycle != cycle || regs->next_interupt != next) \
 		budget_set(regs); \
 	return v; \
@@ -2225,7 +2334,7 @@ static int cop2_lwc2(psxRegisters *regs, u32 addr, u32 rt, u32 n)
 	u32 cycle = regs->cycle, next = regs->next_interupt;
 
 	assert(regs == &psxRegs);
-	add_insns(regs, n);
+	n = units_in(regs, n);
 	if (!Config.DisableStalls)
 		gteCheckStall(0);
 	MTC2(&regs->CP2, psxMemRead32(regs, addr), rt);
@@ -2238,7 +2347,7 @@ static int cop2_swc2(psxRegisters *regs, u32 addr, u32 rt, u32 n)
 	u32 cycle = regs->cycle, next = regs->next_interupt;
 
 	assert(regs == &psxRegs);
-	add_insns(regs, n);
+	n = units_in(regs, n);
 	if (!Config.DisableStalls)
 		gteCheckStall(0);
 	psxMemWrite32(regs, addr, MFC2(&regs->CP2, rt));
@@ -2308,9 +2417,9 @@ static void branch_test(psxRegisters *regs)
 	regs->next_interupt = regs->cycle + min;
 }
 
-/* The smallest instruction count from which the cycle is past busy: 0
+/* The smallest count from which the cycle is past busy: 0
    for a busy cycle in the past, all ones (no count) far ahead */
-static u32 busy_counts(const psxRegisters *regs, u32 busy)
+static tick_inline u32 busy_counts(const psxRegisters *regs, u32 busy)
 {
 	u32 ahead = busy - regs->cycle, step = regs->subCycleStep;
 
@@ -2318,10 +2427,19 @@ static u32 busy_counts(const psxRegisters *regs, u32 busy)
 		return 0;
 	if (ahead >= 0x7fff)
 		return ~0u;
+	/* Ticks: the cycle count at s3 is past busy from this s3 on */
+	if (tick_on())
+		return (ahead + 1) << rec_tick.sh;
 	return (((ahead + 1) << 16) - regs->subCycle + step - 1) / step;
 }
 
 uint8_t *rv32rec_low;
+
+/* s3 at an entry: 0, with ticks subCycle >> q (struct rv32rec_tick) */
+static tick_inline u32 tick_s3(const psxRegisters *regs)
+{
+	return tick_on() ? regs->subCycle >> rec_tick.q : 0;
+}
 
 /* Runs generated code from body; returns the exit as rv32rec_enter does.
    A nested entry keeps the outer code's slots and pushes, which share
@@ -2349,7 +2467,7 @@ static u64 enter(psxRegisters *regs, u8 *body, s32 budget)
 		rec_moved = 0;
 	r = (rec_cb.left > 0 ? rec.enter_cb : rec.enter)(regs, body, budget,
 		busy_counts(regs, regs->gteBusyCycle),
-		busy_counts(regs, regs->muldivBusyCycle));
+		busy_counts(regs, regs->muldivBusyCycle), tick_s3(regs));
 	rec_depth--;
 	if (nested)
 		memcpy(low, keep, sizeof(keep));
@@ -2391,11 +2509,21 @@ static u32 *resume_slots(void)
 	return (u32 *)low;
 }
 
-static int run_code(psxRegisters *regs, u8 *body, u32 *cont)
+struct ready_load {
+	u32 pc, value, previous;
+	u8 slot, reg;
+};
+
+static int run_code_ready(psxRegisters *regs, u8 *body, u32 *cont,
+	const struct ready_load *ready)
 {
-	s32 left = rec_cb.left;
+	s32 left = rec_cb.left, done;
 	u64 r;
-	int ret;
+	int ret, restored;
+#ifdef RV32REC_STATS
+	/* The pc at entry: the resume routine has no block header to read */
+	u32 pc0 = regs->pc;
+#endif
 
 	rec_dirty = 0;
 	budget_set(regs);
@@ -2430,14 +2558,23 @@ static int run_code(psxRegisters *regs, u8 *body, u32 *cont)
 		*cont = n;
 		rec_cb.left = 0;
 	}
-	add_insns(regs, r >> 32);
+	done = units_in(regs, r >> 32);
+	/* A guard or a failed slow path can leave before the first
+	   instruction. Its fallback still performs the instruction step. */
+	restored = ready && !done && regs->pc == ready->pc
+		&& (ret >> 1 >= RV32REC_X_EXEC || ret >> 1 == RV32REC_X_DUE);
+	if (restored) {
+		regs->GPR.r[ready->reg] = ready->previous;
+		regs->dloadSel = ready->slot;
+		regs->dloadReg[ready->slot] = ready->reg;
+		regs->dloadVal[ready->slot] = ready->value;
+	}
 	STAT(enters, 1);
 	STAT(reason[ret >> 1], 1);
-	STAT(bare, ret >> 1 >= RV32REC_X_EXEC && !(r >> 32)
-		&& regs->pc == block_pc(body));
+	STAT(bare, ret >> 1 >= RV32REC_X_EXEC && !done && regs->pc == pc0);
 	/* Resume state: after the count is added, before the branch test */
-	if (ret >> 1 == RV32REC_X_DUE && left <= 0 && !rec_depth && !rec_callback
-	    && !rec_dirty && resume_slots()[RV32REC_RESUME_WORDS - 1]) {
+	if (ret >> 1 == RV32REC_X_DUE && !restored && left <= 0 && !rec_depth
+	    && !rec_callback && !rec_dirty && resume_slots()[RV32REC_RESUME_WORDS - 1]) {
 		resume.valid = 1;
 		resume.token = resume_slots()[RV32REC_RESUME_WORDS - 1];
 		resume.pc = regs->pc;
@@ -2458,6 +2595,11 @@ static int run_code(psxRegisters *regs, u8 *body, u32 *cont)
 	    && (regs->pc & 0x1fffff) <= 0xc0)
 		psxBiosJumpTest(regs);
 	return ret;
+}
+
+static int run_code(psxRegisters *regs, u8 *body, u32 *cont)
+{
+	return run_code_ready(regs, body, cont, NULL);
 }
 
 /* Runs what the exit ret leaves to the caller. */
@@ -2624,8 +2766,10 @@ static int step_request(psxRegisters *regs)
 
 static u8 *compile(u32 pc, u32 word);
 
-/* Drops code built for another HLE vsync check or SR.CU2. */
-static void env_check(psxRegisters *regs)
+static void stall_select(void);
+
+/* Drops code built for a different HLE vsync check, SR.CU2 or step. */
+static tick_inline void env_check(psxRegisters *regs)
 {
 	if (regs->biosBranchCheck != rec.env.bios_check) {
 		rec.env.bios_check = regs->biosBranchCheck;
@@ -2637,6 +2781,10 @@ static void env_check(psxRegisters *regs)
 		rec.env.cu2 = regs->CP0.n.SR >> 30 & 1;
 		flush_all();
 	}
+	/* Tick blocks embed the step: a state load may change it without
+	   ApplyConfig() */
+	if (rec.env.tick_live && regs->subCycleStep != rec.env.step)
+		stall_select();
 }
 
 /* Returns the block for pc, built if needed, or NULL when the
@@ -2797,7 +2945,9 @@ static u8 *revive(u32 pc, u32 word)
 	s = &rec.spans[id];
 	v = span_saved(s);
 	/* T1: the failed guards of this block the same as at the build */
-	if (v->t1 != (rv32rec_t1_on && !rec_t1_off) || v->t1_sig != t1_sig(pc)
+	if (v->t1 != (rv32rec_t1_on && !rec_t1_off)
+	    || v->img != (rv32rec_img_on && rec.env.img_find)
+	    || v->t1_sig != t1_sig(pc)
 	    || !saved_same(v, word)) {
 		retire(id, 1);
 		rec.revive_misses++;
@@ -2881,6 +3031,10 @@ static u8 *compile(u32 pc, u32 word)
 			& (BLOCK_ALIGN - 1);
 		out = allocation + pad + SIZE_WORD + BLOCK_FIRST;
 		rec.env.t1 = rv32rec_t1_on && !rec_t1_off;
+		rec.env.img = rv32rec_img_on && rec.env.img_find;
+#ifdef RV32REC_T1_TEST
+		rec.env.near = rv32rec_near_on;
+#endif
 		/* Loop analysis may read the whole page. */
 		rv32rec_ff_page = (u32 *)psxRegs.ptrs.psxM + (word & ~(PAGE_WORDS - 1));
 		rv32rec_ff_page_pc = pc & ~0xfffu;
@@ -2935,7 +3089,8 @@ static u8 *compile(u32 pc, u32 word)
 		retire(span_at(rec.blocks[word] - rec.code_addr), 0);
 	rec.blocks[word] = code_addr(body);
 	for (e = 0; e < nexits && !rec.failed; e++)
-		add_link(out + exits[e].slot, owner, exits[e].target, exits[e].check);
+		add_link_prepare(out + exits[e].slot, owner, exits[e].target, exits[e].check, 0,
+			exits[e].branch);
 	link_to(pc, body);
 	rec.block_count++;
 	rec.guest_words += words;
@@ -2992,14 +3147,17 @@ static void mark_spill_reads(u32 word, u32 count)
 	page_set(page + 1, rec.page_code[page + 1] | RV32REC_PAGE_CODE);
 }
 
-/* Whether a word needs the one after it: a load, whose user follows, or
-   a branch or jump with its delay slot */
+/* Whether a word needs the one after it: a load, whose user follows
+   (also MFC2 and CFC2, whose value lands as a load's does), or a branch or
+   jump with its delay slot */
 static int needs_next(u32 code)
 {
-	u32 op = code >> 26;
+	u32 op = code >> 26, rs = code >> 21 & 31;
 
 	if (op == 0)
 		return (code & 0x3e) == 0x08;
+	if (op == 0x12 && (rs == 0 || rs == 2))
+		return 1;
 	return (op >= 0x01 && op <= 0x07) || (op >= 0x20 && op <= 0x26) || op == 0x32;
 }
 
@@ -3082,7 +3240,7 @@ static u8 *compile_step(u32 pc, u32 word, int *keep)
 	STAT(compiles, 1);
 	for (unsigned e = 0; e < nexits && !rec.failed; e++)
 		add_link_prepare(out + exits[e].slot, owner, exits[e].target,
-			exits[e].check, exits[e].prepare);
+			exits[e].check, exits[e].prepare, 0);
 	STAT(exits, nexits);
 	return out + RV32REC_BODY;
 }
@@ -3142,11 +3300,18 @@ static attr_unused int code_setup(u8 *code, u32 addr, size_t size)
 	rec.code_end = code + size;
 	rec.env.code_host = (uintptr_t)code;
 	rec.env.code_seen = addr;
+	rec.env.tick_live = (uintptr_t)&rec_tick;
+#ifdef RV32REC_T1_TEST
+	if (!rv32rec_tick_on)
+		rec.env.tick_live = 0;
+	rec.env.tick_adds = rec.env.tick_live && rv32rec_tick_on > 1;
+#endif
 	n = rv32rec_stub(code, &rec.env, &rec.cb_entry);
 	rec.code_start = rec.code_ptr = code + ((n + 3) & ~(size_t)3);
 	rec.env.bios_check = psxRegs.biosBranchCheck;
 	rec.env.page_code = (uintptr_t)rec.page_code;
 	rec.env.page_pair = (uintptr_t)rec.page_pair;
+	rec.env.code_bits = rv32rec_store_bits_on ? (uintptr_t)rec.code_bits : 0;
 	page_write();
 	rec.env.blocks = (uintptr_t)rec.blocks;
 	return rv32rec_exec_publish(code, n);
@@ -3173,6 +3338,29 @@ static attr_unused void resident_setup(void)
 	rec.code_start = rec.code_ptr = rec.code_start + ((n + 3) & ~(size_t)3);
 }
 
+/* Sets the step of new code: env.step, step1 and the tick state. */
+static void env_step(u32 step)
+{
+	u32 q = step ? __builtin_ctz(step) : 0;
+
+	if (q > 16)
+		q = 16;
+	rec.env.step1 = step >= 0x10000;
+	rec.env.step = step;
+	rec.env.tick = rec.env.tick_live && step && step <= RV32REC_STEP32
+		&& q >= RV32REC_TICK_QMIN && step >> q <= RV32REC_TICK_STMAX;
+	rec.env.tick_q = rec.env.tick ? q : 0;
+	rec.env.tick_st = rec.env.tick ? step >> q : 1;
+	rec_tick.on = rec.env.tick;
+#ifdef RV32REC_T1_TEST
+	rec.env.tick_add = rec.env.tick && rec.env.tick_adds;
+	rec_tick.add = rec.env.tick_add;
+#endif
+	rec_tick.q = rec.env.tick_q;
+	rec_tick.sh = 16 - rec.env.tick_q;
+	rec_tick.st = rec.env.tick_st;
+}
+
 /* The stall routines for subCycleStep: 32-bit up to RV32REC_STEP32 */
 static void stall_pick(void)
 {
@@ -3180,8 +3368,7 @@ static void stall_pick(void)
 
 	rec.env.stall = rec.env.stall_at[wide];
 	rec.env.stall_cmd = rec.env.stall_cmd_at[wide];
-	rec.env.step1 = psxRegs.subCycleStep >= 0x10000;
-	rec.env.step = psxRegs.subCycleStep;
+	env_step(psxRegs.subCycleStep);
 }
 
 /* Publishes shared routines after the resident code, outside the flushed
@@ -3191,6 +3378,8 @@ static attr_unused int shared_setup(void)
 	size_t n;
 
 	memset(rec.env.io_read, 0, sizeof(rec.env.io_read));
+	/* The img_find routine only with RAM image prediction */
+	rec.env.img = rv32rec_img_on;
 	n = rv32rec_shared(rec.code_start, code_addr(rec.code_start),
 		rec.code_end - rec.code_start, &rec.env);
 
@@ -3363,7 +3552,7 @@ static int self_test_run(const psxRegisters *keep)
 		if (!(t & 3))
 			b.subCycleStep &= ~0xffff;
 		/* The code is built for this step. */
-		rec.env.step = b.subCycleStep;
+		env_step(b.subCycleStep);
 		b.muldivBusyCycle = b.cycle;
 		b.dloadReg[0] = b.dloadReg[1] = 0;
 		b.ptrs.intFetch = test_fetch;
@@ -3390,7 +3579,7 @@ static int self_test_run(const psxRegisters *keep)
 			    || !rv32rec_exec_publish(out, RV32REC_INSN_ROOM * 32))
 				return 0;
 			r = enter(&psxRegs, out + RV32REC_BODY, budget(&psxRegs));
-			add_insns(&psxRegs, r >> 32);
+			units_in(&psxRegs, r >> 32);
 			if ((int)r >> 1 >= RV32REC_X_EXEC)
 				run_request(&psxRegs, (int)r >> 1);
 			else if ((int)r >> 1 == RV32REC_X_OV || (int)r >> 1 == RV32REC_X_OVBD)
@@ -3409,11 +3598,11 @@ static int self_test_run(const psxRegisters *keep)
 				psxRegs.pc, b.pc, psxRegs.cycle, b.cycle, psxRegs.subCycle, b.subCycle);
 			for (i = 0; i < 32; i++)
 				SysPrintf("  %08x\n", code[i]);
-			rec.env.step = keep->subCycleStep;
+			env_step(keep->subCycleStep);
 			return 0;
 		}
 	}
-	rec.env.step = keep->subCycleStep;
+	env_step(keep->subCycleStep);
 	return 1;
 }
 
@@ -3521,16 +3710,19 @@ struct ff {
 	unsigned ng;
 };
 
+/* subCycle plus the ticks left after counting whole instructions. */
+static u32 ff_subc;
+
 /* The cycle after x instructions from the cycle count in regs */
 static u32 ff_cycle(const psxRegisters *regs, u64 x)
 {
-	return regs->cycle + (u32)((regs->subCycle + x * regs->subCycleStep) >> 16);
+	return regs->cycle + (u32)((ff_subc + x * regs->subCycleStep) >> 16);
 }
 
 /* The fewest instructions after which the cycle reaches c */
 static u64 ff_insns(const psxRegisters *regs, u32 c)
 {
-	u64 need = ((u64)(c - regs->cycle) << 16) - regs->subCycle;
+	u64 need = ((u64)(c - regs->cycle) << 16) - ff_subc;
 
 	return (need + regs->subCycleStep - 1) / regs->subCycleStep;
 }
@@ -3692,16 +3884,29 @@ static u32 ff_run(psxRegisters *regs, u32 pass, u32 s3, u32 s4)
 	u8 *cp = NULL;
 	u64 kdue, jexit = ~0ull, j;
 	int pending, cont;
+	/* Passes count instructions. Keep ticks left over from stalls in
+	   ff_subc. */
+	u32 st = rec_tick.st, s3t = s3;
 
-	if ((s32)(s4 - s3) <= (s32)d->n || rec_callback || regs->stop)
+	if ((s32)(s4 - s3) <= (s32)(d->n * st) || rec_callback || regs->stop)
 		return s3;
-	kdue = (s4 - s3 - 1) / d->n;
+	kdue = (s4 - s3 - 1) / (d->n * st);
+	ff_subc = regs->subCycle;
+	if (tick_on()) {
+		s3 = s3_rel(regs, s3);
+#ifdef RV32REC_T1_TEST
+		assert(rec_tick.add || !(s3 % st));
+		STAT(ff_frac, s3 % st != 0);
+#endif
+		ff_subc += (s3 % st) << rec_tick.q;
+		s3 /= st;
+	}
 	/* No event may be forced, as irq_check() would. */
 	pending = !!(psxHu32_(regs, 0x1070) & psxHu32_(regs, 0x1074));
 	if ((pending && (regs->CP0.n.SR & 0x401) == 0x401)
 	    || pending != !!(regs->CP0.n.Cause & 0x400)
 	    || regs->biosBranchCheck != rec.env.bios_check)
-		return s3;
+		return s3t;
 	memset(f.m, 0, sizeof(f.m[0]) * d->n);
 	f.ng = 0;
 	f.regs = regs;
@@ -3717,7 +3922,7 @@ static u32 ff_run(psxRegisters *regs, u32 pass, u32 s3, u32 s4)
 		/* The store's fast path: mapped, aligned, no page_code bit */
 		if ((a & 3) || !ram_word(a, &w) || rec.page_code[w / PAGE_WORDS]
 		    || !psxm_(&cp, regs, a, 1) || !psxm_(&rp, regs, a, 0) || rp != cp)
-			return ff_off(d, s3);
+			return ff_off(d, s3t);
 		f.cp = cp;
 		c0 = SWAP32(*(u32 *)cp);
 		for (unsigned i = 0; i < d->n; i++) {
@@ -3751,7 +3956,7 @@ static u32 ff_run(psxRegisters *regs, u32 pass, u32 s3, u32 s4)
 			ff_gpus(&f, j, gv);
 		cont = ff_pass(&f, j, t, &cw, gv, j == 1);
 		if (cont < 0)
-			return ff_off(d, s3);
+			return ff_off(d, s3t);
 		if (!cont) {
 			jexit = j;
 			break;
@@ -3779,18 +3984,18 @@ static u32 ff_run(psxRegisters *regs, u32 pass, u32 s3, u32 s4)
 	}
 	k = (u32)(jexit - 1 < kdue ? jexit - 1 : kdue);
 	if (!k)
-		return s3;
+		return s3t;
 	/* The state after pass k */
 	cw = c0 + (k - 1) * step;
 	if (d->counter == RV32REC_FF_REG)
 		r[d->reg] = cw;
 	ff_gpus(&f, k, gv);
 	if (ff_pass(&f, k, r, &cw, gv, 0) != 1)
-		return s3;
+		return s3t;
 	memcpy(&regs->GPR.r[1], &r[1], sizeof(r) - 4);
 	if (d->counter == RV32REC_FF_WORD)
 		*(u32 *)cp = SWAP32(cw);
-	return s3 + k * d->n;
+	return s3t + k * d->n * st;
 }
 
 /* slow_build_fn: builds the slow path of the stub entered at ret - 4
@@ -3957,9 +4162,7 @@ static void env_setup(void)
 	rec.env.gte_rtps = 1;
 	rec.env.gte_divtab = (uintptr_t)gte_divider_tab;
 	rec.env.gte_cycles = gte_cycletab;
-#ifndef RV32REC_NO_RVC
 	rec.env.rvc = 1;
-#endif
 	rec.env.store_partial[0] = (uintptr_t)store_swl;
 	rec.env.store_partial[1] = (uintptr_t)store_swr;
 	rec.env.cop2_mem[0] = (uintptr_t)cop2_lwc2;
@@ -3986,6 +4189,8 @@ static void env_setup(void)
 	rec.env.ram = (uintptr_t)psxRegs.ptrs.psxM;
 	rec.env.hw = (uintptr_t)psxRegs.ptrs.psxH;
 	rec.env.gpr = (uintptr_t)psxRegs.GPR.r;
+	rec.env.peek_ram = (uintptr_t)psxRegs.ptrs.psxM;
+	rec.env.peek_spad = (uintptr_t)psxRegs.ptrs.psxH;
 	rec.env.rcnts = (uintptr_t)rcnts;
 	rec.env.precise = Config.PreciseExceptions;
 	rec.env.hle = !!Config.HLE;
@@ -4110,6 +4315,33 @@ static int resume_ok(const psxRegisters *regs)
 	return 1;
 }
 
+/* Applies a landing load before entering a normal body. A step or a
+   request applies its own load step. */
+static u8 *ready_body(psxRegisters *regs, struct ready_load *ready)
+{
+	int sel = regs->dloadSel;
+	u8 *body;
+
+	if (!regs->dloadReg[sel] || regs->dloadReg[sel ^ 1]
+	    || regs->pc == rec.env.bios_check || regs->pc == 0x80000080
+	    || (rec_callback && regs->pc == 0x80001000))
+		return NULL;
+	body = block_at(regs);
+	if (!body || rec.failed || block_first(body))
+		return NULL;
+	ready->slot = sel;
+	ready->reg = regs->dloadReg[sel];
+	ready->pc = regs->pc;
+	ready->value = regs->dloadVal[sel];
+	ready->previous = regs->GPR.r[ready->reg];
+	regs->GPR.r[ready->reg] = ready->value;
+	regs->dloadReg[sel] = 0;
+	regs->dloadVal[sel] = 0;
+	regs->dloadSel = sel ^ 1;
+	STAT(ready_entries, 1);
+	return body;
+}
+
 static void rec_execute(psxRegisters *regs)
 {
 	u8 *code;
@@ -4138,11 +4370,17 @@ static void rec_execute(psxRegisters *regs)
 		}
 		/* Blocks start without a pending load; step blocks take it. */
 		if (regs->dloadReg[0] | regs->dloadReg[1]) {
-			int ret = run_step(regs);
+			struct ready_load ready;
 
-			resume.valid = 0;
-			if (ret >= 0)
-				run_exit(regs, ret);
+			code = ready_body(regs, &ready);
+			if (code) {
+				run_exit(regs, run_code_ready(regs, code, NULL, &ready));
+			} else {
+				ret = run_step(regs);
+				resume.valid = 0;
+				if (ret >= 0)
+					run_exit(regs, ret);
+			}
 			continue;
 		}
 		if (resume.valid && resume_cheap(regs)) {
@@ -4219,8 +4457,12 @@ static u32 run_units(psxRegisters *regs, u32 max)
 	regs->branchSeen = 0;
 	rec_callback++;
 	for (;;) {
+		struct ready_load ready;
+		const struct ready_load *landing = NULL;
+
 		env_check(regs);
-		if (regs->dloadReg[0] | regs->dloadReg[1]) {
+		code = NULL;
+		if ((regs->dloadReg[0] | regs->dloadReg[1]) && !(code = ready_body(regs, &ready))) {
 			ret = run_step(regs);
 			/* One instruction ran without a step block. */
 			if (ret < 0) {
@@ -4231,7 +4473,10 @@ static u32 run_units(psxRegisters *regs, u32 max)
 				continue;
 			}
 		} else {
-			code = block_at(regs);
+			if (code)
+				landing = &ready;
+			else
+				code = block_at(regs);
 			/* Publication can fail while code is built or linked. */
 			if (rec.failed)
 				code = NULL;
@@ -4250,8 +4495,8 @@ static u32 run_units(psxRegisters *regs, u32 max)
 				u32 cont = 0;
 
 				rec_cb.left = rec.enter_cb ? max - units : 0;
-				rec_cb.last = 0;
-				ret = run_code(regs, code, &cont);
+				rec_cb.last = tick_s3(regs);
+				ret = run_code_ready(regs, code, &cont, landing);
 				units += cont;
 				STAT(cb_cont, cont);
 			}
@@ -4377,9 +4622,18 @@ static void stall_select(void)
 {
 	uintptr_t stall = rec.env.stall;
 	u32 step = rec.env.step;
+	u8 tick = rec.env.tick;
+#ifdef RV32REC_T1_TEST
+	u8 add = rec.env.tick_add;
+#endif
 
 	stall_pick();
-	if (rec.env.stall != stall || rec.env.step != step)
+	if (rec.env.stall != stall || rec.env.step != step
+	    || rec.env.tick != tick
+#ifdef RV32REC_T1_TEST
+	    || rec.env.tick_add != add
+#endif
+	    )
 		flush_all();
 }
 
