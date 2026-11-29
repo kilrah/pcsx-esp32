@@ -315,6 +315,46 @@ static inline void poly_set_texture(u32 tpage)
   }
 }
 
+#ifdef PCSX_GPU_APPROX
+extern "C" int pcsx_gpu_approx_flat;
+
+// GPU Approx Flat: true when the nv vertex colors of the Gouraud polygon in
+// the packet (every step words from word 0) differ by at most
+// pcsx_gpu_approx_flat - 1 in every channel; the color of word 0 is then
+// their floor mean, which the flat path draws. The command and its
+// dispatch stay as they are (quad to sprite test, timing).
+static noinline bool approx_flat(u32 limit, int step, int nv)
+{
+  le32_t *w = gpu_unai.PacketBuffer.U4;
+  u32 lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0}, sum[3] = {0, 0, 0};
+
+  for (int k = 0; k < nv; k++) {
+    u32 c = le32_to_u32(w[k * step]);
+    for (int ch = 0; ch < 3; ch++) {
+      u32 v = c >> (8 * ch) & 0xff;
+      lo[ch] = v < lo[ch] ? v : lo[ch];
+      hi[ch] = v > hi[ch] ? v : hi[ch];
+      sum[ch] += v;
+    }
+  }
+  for (int ch = 0; ch < 3; ch++)
+    if (hi[ch] - lo[ch] >= limit)
+      return false;
+  w[0] = u32_to_le32((le32_to_u32(w[0]) & 0xff000000) | (sum[0] / nv) | (sum[1] / nv) << 8 |
+      (sum[2] / nv) << 16);
+  return true;
+}
+// the limit tested inline: no call outside the Flat modes
+static inline __attribute__((always_inline)) bool approx_flat_on(int step, int nv)
+{
+  u32 limit = __atomic_load_n(&pcsx_gpu_approx_flat, __ATOMIC_RELAXED);
+  return __builtin_expect(limit != 0, 0) && approx_flat(limit, step, nv);
+}
+#define APPROX_FLAT(step, nv) approx_flat_on(step, nv)
+#else
+#define APPROX_FLAT(step, nv) false
+#endif
+
 // IL: the commands in their bob and weave forms, which set ilace.last
 template <bool IL>
 static inline __attribute__((always_inline)) int do_cmd_list(u32 *list_, int list_len, uint32_t *ex_regs,
@@ -459,6 +499,8 @@ static inline __attribute__((always_inline)) int do_cmd_list(u32 *list_, int lis
           if ((xor_ & HTOLE32(0xf8f8f8)) == 0)
             gouraud = 0;
         }
+        if (gouraud && APPROX_FLAT(2, 3))
+          gouraud = 0;
         PP driver = gpuPolySpanDrivers[
           dithering |
           Blending_Mode |
@@ -488,6 +530,10 @@ static inline __attribute__((always_inline)) int do_cmd_list(u32 *list_, int lis
             gouraud = 0;
             if (!dithering && !need_lighting(rgb0))
               lighting = 0;
+          } else if (APPROX_FLAT(3, 3)) {
+            gouraud = 0;
+            if (!dithering && !need_lighting(le32_raw(gpu_unai.PacketBuffer.U4[0])))
+              lighting = 0;
           }
         }
         PP driver = gpuPolySpanDrivers[
@@ -516,6 +562,8 @@ static inline __attribute__((always_inline)) int do_cmd_list(u32 *list_, int lis
           if ((xor_ & HTOLE32(0xf8f8f8)) == 0)
             gouraud = 0;
         }
+        if (gouraud && APPROX_FLAT(2, 4))
+          gouraud = 0;
         PP driver = gpuPolySpanDrivers[
           dithering |
           Blending_Mode |
@@ -558,6 +606,10 @@ static inline __attribute__((always_inline)) int do_cmd_list(u32 *list_, int lis
           if ((xor_ & HTOLE32(0xf8f8f8)) == 0) {
             gouraud = 0;
             if (!dithering && !need_lighting(rgb0))
+              lighting = 0;
+          } else if (APPROX_FLAT(3, 4)) {
+            gouraud = 0;
+            if (!dithering && !need_lighting(le32_raw(gpu_unai.PacketBuffer.U4[0])))
               lighting = 0;
           }
         }
