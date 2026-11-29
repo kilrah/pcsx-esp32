@@ -122,11 +122,23 @@ void pcsx_profile_skip_log(void) {}
 #include "pcsx_vout.c"
 
 /* The real request path, with the queue replaced by a direct call. */
+#ifdef PCSX_PENDING_FLIP
+void gpu_async_flip(struct psx_gpu *gpu,
+        const struct pl_vout_async *ops, const struct pl_vout_frame *frame)
+{
+    assert(ops == pl_rearmed_cbs.pl_vout_async);
+    int pending = ops->flip(frame);
+    assert(!pending);
+}
+
+void gpu_async_sync_flips(struct psx_gpu *gpu) {}
+#else
 void gpu_async_flip(struct psx_gpu *gpu,
         void (*flip)(const struct pl_vout_frame *frame), const struct pl_vout_frame *frame)
 {
     flip(frame);
 }
+#endif
 
 static void set_mode(int w, int h, int raw_w, int raw_h, int bpp) {}
 
@@ -162,6 +174,15 @@ static void show(int index, int w, int h, int src_y)
 
 static int dims_changed;
 
+static void request_flip(const struct pl_vout_frame *frame)
+{
+#ifdef PCSX_PENDING_FLIP
+    gpu_async_flip(&gpu, pl_rearmed_cbs.pl_vout_async, frame);
+#else
+    gpu_async_flip(&gpu, pl_rearmed_cbs.pl_vout_flip_async, frame);
+#endif
+}
+
 static void flip_frame(int index, const void *source, int offset, int bgr24,
         int x, int y, int w, int h, int out_w, int out_h)
 {
@@ -171,7 +192,7 @@ static void flip_frame(int index, const void *source, int offset, int bgr24,
         .frame = frame_count,
     };
     next_index = index;
-    pl_rearmed_cbs.pl_vout_flip_async(&frame);
+    request_flip(&frame);
 }
 
 /* A 480-line (interlaced) frame of a mode_w-wide mode: crop start VRAM
@@ -193,7 +214,7 @@ static void flip_ilace(int index, const struct ilace_case *c)
         .ilace_mode = c->mode, .field = c->field,
     };
     next_index = index;
-    pl_rearmed_cbs.pl_vout_flip_async(&frame);
+    request_flip(&frame);
 }
 
 /* VRAM row y (wrapping at 512) from byte x on, wrapping at the right edge */
@@ -416,7 +437,7 @@ int main(void)
     pl_rearmed_cbs.gpu_frame_count = &frame_count;
     pl_rearmed_cbs.pl_vout_set_mode = set_mode;
     pcsx_vout_init();
-    assert(pcsx_vout_async() && pl_rearmed_cbs.pl_vout_flip_async);
+    assert(pcsx_vout_async());
     vout_set_config(&pl_rearmed_cbs);
     gpu.vram = vram;
     gpu.async = (struct psx_gpu_async *)&gpu;

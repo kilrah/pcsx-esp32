@@ -489,6 +489,16 @@ static void flip(const struct pl_vout_frame *frame)
     __atomic_fetch_add(&retired, 1, __ATOMIC_RELEASE);
 }
 
+#ifdef PCSX_PENDING_FLIP
+static int flip_complete(const struct pl_vout_frame *frame)
+{
+    flip(frame);
+    return 0;
+}
+
+static const struct pl_vout_async flip_ops = {flip_complete, NULL, NULL};
+#endif
+
 #endif
 
 void pcsx_vout_init(void)
@@ -496,7 +506,11 @@ void pcsx_vout_init(void)
 #if CONFIG_PCSX_GPU_THREAD_VOUT && CONFIG_PCSX_VIDEO_RGB565 && CONFIG_PCSX_VIDEO_OUTPUT
     /* Crosshairs are not drawn; the frontend keeps them disabled. */
     enabled = pcsx_board_frame_output();
+#ifdef PCSX_PENDING_FLIP
+    pl_rearmed_cbs.pl_vout_async = enabled ? &flip_ops : NULL;
+#else
     pl_rearmed_cbs.pl_vout_flip_async = enabled ? flip : NULL;
+#endif
 #endif
 }
 

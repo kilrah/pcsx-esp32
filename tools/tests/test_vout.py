@@ -32,6 +32,9 @@ class VoutTest(unittest.TestCase):
                 (root / name).parent.mkdir(exist_ok=True)
                 (root / name).write_text("#pragma once\n" + text)
             binary = root / "test"
+            header = REPO / "components/pcsx/core/frontend/plugin_lib.h"
+            if "struct pl_vout_async {" in header.read_text():
+                defines = (*defines, "-DPCSX_PENDING_FLIP")
             build = subprocess.run([
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-parameter", "-fsanitize=address,undefined", "-g",

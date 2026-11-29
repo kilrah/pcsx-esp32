@@ -51,9 +51,11 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_private/gdma.h"
+#include "esp_timer.h"
 #include "esp_private/gdma_link.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "hal/bitscrambler_ll.h"
 #include "hal/bitscrambler_peri_select.h"
 #include "hal/gdma_channel.h"
@@ -97,6 +99,26 @@ static struct
 } dma;
 /* 0 not set up, 1 on, -1 off */
 static int state;
+/* The run started by start() and not finished yet: its output rows, lists
+   and deadline (one from the start). ended is set by the end of the RX
+   transfer of an armed run (bad: an error EOF); start() clears it and arms
+   the run before the channels start, finish() and dma_stop() disarm it.
+   The GDMA does not tell which run an end belongs to, and a stop does not
+   clear an end interrupt already raised: after a run that had to be
+   stopped (timeout, error EOF, start failure), no run starts again
+   (state -1), so a late end can only find no armed run. */
+static struct
+{
+    bool running;
+    uint8_t *dst;
+    size_t out_bytes;
+    int w, h;
+    struct list_slot *tx, *rx;
+    TickType_t deadline;
+    int64_t start_us;
+} job;
+static volatile bool ended, ended_bad, armed;
+static volatile int64_t ended_us;
 static EXT_RAM_BSS_ATTR gdma_buffer_mount_config_t tx_rows[ROWS], rx_rows[ROWS];
 static EXT_RAM_BSS_ATTR struct convert_buffer buffers[ROWS];
 
@@ -104,6 +126,12 @@ static bool rx_done(gdma_channel_handle_t chan, gdma_event_data_t *event, void *
 {
     BaseType_t woken = pdFALSE;
 
+    /* the first end of an armed run counts, once */
+    if (!__atomic_load_n(&armed, __ATOMIC_ACQUIRE) || __atomic_load_n(&ended, __ATOMIC_RELAXED))
+        return false;
+    ended_us = esp_timer_get_time();
+    ended_bad = event && event->flags.abnormal_eof;
+    __atomic_store_n(&ended, true, __ATOMIC_RELEASE);
     xSemaphoreGiveFromISR(dma.done, &woken);
     return woken == pdTRUE;
 }
@@ -295,6 +323,7 @@ static esp_err_t dma_stop(void)
             abort();
         }
     esp_err_t result = bitscrambler_reset(dma.tx);
+    __atomic_store_n(&armed, false, __ATOMIC_RELEASE);
     xSemaphoreTake(dma.done, 0);
     return result;
 }
@@ -320,7 +349,18 @@ static void mount_configs(gdma_buffer_mount_config_t *configs, int n, bool eof)
     }
 }
 
-static bool run(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset,
+/* A run stopped before its end: its end interrupt may still come, during
+   any later run, so none starts (see job). */
+static void stopped(void)
+{
+    if (state > 0)
+        ESP_LOGW(TAG, "BitScrambler convert off: a run was stopped before its end");
+    state = -1;
+}
+
+/* The convert up to the start of the transfer; false leaves the rows to
+   the CPU (the channels are stopped then). */
+static bool start(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset,
         unsigned stride, int w, int h)
 {
     size_t row_bytes = (size_t)w * 2, out_bytes = (h - 1) * pitch + row_bytes;
@@ -353,10 +393,16 @@ static bool run(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset
         result = gdma_link_mount_buffers(tx->list, 0, tx_rows, h, NULL);
     if (result == ESP_OK && rx_mount)
         result = gdma_link_mount_buffers(rx->list, 0, rx_rows, rx_n, NULL);
+    /* An end of an earlier run (given after its finish) is not this run's */
+    __atomic_store_n(&ended, false, __ATOMIC_RELAXED);
+    ended_bad = false;
+    xSemaphoreTake(dma.done, 0);
+    __atomic_store_n(&armed, true, __ATOMIC_RELEASE);
     /* Once a start call ran, a failure stops the channels before the
        caller's CPU convert writes the rows. */
     bool started = result == ESP_OK;
     esp_err_t stop = ESP_OK;
+    job.start_us = esp_timer_get_time();
     if (result == ESP_OK)
         result = gdma_start(dma.rx_chan, gdma_link_get_head_addr(rx->list));
     if (result == ESP_OK)
@@ -364,12 +410,60 @@ static bool run(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset
     if (result == ESP_OK)
         result = bitscrambler_start(dma.tx);
     if (started && result != ESP_OK)
-        stop = dma_stop();
-    if (result == ESP_OK && xSemaphoreTake(dma.done, WAIT_TICKS) != pdTRUE)
     {
         stop = dma_stop();
+        stopped();
+    }
+    __atomic_store_n(&armed, result == ESP_OK, __ATOMIC_RELEASE);
+    /* BitScrambler in an unknown state: no more DMA conversions */
+    if (stop != ESP_OK)
+    {
+        state = -1;
+        ESP_LOGW(TAG, "BitScrambler convert off: reset failed (%s)", esp_err_to_name(stop));
+    }
+    if (result != ESP_OK)
+    {
+        /* Mounted again next time */
+        tx->age = rx->age = 0;
+        ESP_LOGW(TAG, "BitScrambler convert of %dx%d: %s", w, h, esp_err_to_name(result));
+        return false;
+    }
+    job = (typeof(job)){true, dst, out_bytes, w, h, tx, rx,
+            xTaskGetTickCount() + WAIT_TICKS, job.start_us};
+    return true;
+}
+
+/* The end of the run of start(): waits until its deadline at most; false
+   leaves the rows to the CPU. */
+static bool finish(uint32_t *dma_us)
+{
+    esp_err_t result = ESP_OK, stop = ESP_OK;
+    TickType_t now = xTaskGetTickCount();
+    TickType_t left = (int32_t)(job.deadline - now) > 0 ? job.deadline - now : 0;
+
+    if (dma_us)
+        *dma_us = 0;
+    if (!job.running)
+        return false;
+    job.running = false;
+    /* ended (seen by pcsx_board_convert_done()) comes with the semaphore */
+    if (!__atomic_load_n(&ended, __ATOMIC_ACQUIRE) && xSemaphoreTake(dma.done, left) != pdTRUE)
+    {
+        stop = dma_stop();
+        stopped();
         result = ESP_ERR_TIMEOUT;
     }
+    else if (ended_bad)
+    {
+        /* an error EOF: the rows are not known to be written, and the
+           channels were stopped while the transfer may still run */
+        stop = dma_stop();
+        stopped();
+        result = ESP_FAIL;
+    }
+    else if (dma_us)
+        *dma_us = ended_us - job.start_us;
+    __atomic_store_n(&armed, false, __ATOMIC_RELEASE);
     /* BitScrambler in an unknown state: no more DMA conversions */
     if (stop != ESP_OK)
     {
@@ -378,14 +472,20 @@ static bool run(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset
     }
     /* Lines autoload loaded while the DMA wrote them */
     if (result == ESP_OK)
-        result = drop_lines(dst, out_bytes);
+        result = drop_lines(job.dst, job.out_bytes);
     if (result != ESP_OK)
     {
         /* Mounted again next time */
-        tx->age = rx->age = 0;
-        ESP_LOGW(TAG, "BitScrambler convert of %dx%d: %s", w, h, esp_err_to_name(result));
+        job.tx->age = job.rx->age = 0;
+        ESP_LOGW(TAG, "BitScrambler convert of %dx%d: %s", job.w, job.h, esp_err_to_name(result));
     }
     return result == ESP_OK;
+}
+
+static bool run(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset,
+        unsigned stride, int w, int h)
+{
+    return start(dst, pitch, vram, offset, stride, w, h) && finish(NULL);
 }
 
 /* Rows into rows with borders, against the CPU convert; the borders keep
@@ -414,8 +514,8 @@ static bool self_check(void)
     return passed;
 }
 
-bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
-        unsigned offset, unsigned stride, int w, int h)
+/* Sets up and checks the DMA on first use; false: off */
+static bool ready(void)
 {
     if (state == 0)
     {
@@ -430,9 +530,38 @@ bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
             ESP_LOGW(TAG, "BitScrambler convert off: %s",
                     result != ESP_OK ? esp_err_to_name(result) : "check failed");
     }
-    if (state < 0 || w <= 0 || (w & 1) || h <= 0 || h > ROWS)
+    return state > 0;
+}
+
+static bool fits(int w, int h)
+{
+    return w > 0 && !(w & 1) && h > 0 && h <= ROWS;
+}
+
+bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    if (job.running || !ready() || !fits(w, h))
         return false;
     return run(dst, pitch, vram, offset % VRAM_BYTES, stride, w, h);
+}
+
+bool pcsx_board_convert_start(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    if (job.running || !ready() || !fits(w, h))
+        return false;
+    return start(dst, pitch, vram, offset % VRAM_BYTES, stride, w, h);
+}
+
+bool pcsx_board_convert_done(void)
+{
+    return __atomic_load_n(&ended, __ATOMIC_ACQUIRE);
+}
+
+bool pcsx_board_convert_finish(uint32_t *dma_us)
+{
+    return finish(dma_us);
 }
 
 #else
@@ -440,6 +569,24 @@ bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
 bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
         unsigned offset, unsigned stride, int w, int h)
 {
+    return false;
+}
+
+bool pcsx_board_convert_start(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    return false;
+}
+
+bool pcsx_board_convert_done(void)
+{
+    return true;
+}
+
+bool pcsx_board_convert_finish(uint32_t *dma_us)
+{
+    if (dma_us)
+        *dma_us = 0;
     return false;
 }
 

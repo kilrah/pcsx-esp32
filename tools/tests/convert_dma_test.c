@@ -32,7 +32,7 @@ static struct mock_list *started[2], *ran[2];
 static int sem;
 static char order[64];
 static unsigned order_n, msync_rejects;
-static bool dma_hangs, rx_busy;
+static bool dma_hangs, dma_bad_eof, rx_busy;
 static unsigned ll_calls;
 static int handles[8];
 
@@ -63,10 +63,21 @@ size_t esp_cache_get_line_size_by_addr(const void *addr)
 }
 
 /* As if autoload covers the output: the drop with autoload paused */
+static bool settle_fails;
 esp_err_t p4_cache_settle(void *addr, size_t size)
 {
+    if (settle_fails)
+        return ESP_ERR_NO_MEM;
     return esp_cache_msync(addr, size, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
 }
+
+/* Ticks and microseconds; the wait of the first xSemaphoreTake() since
+   first_wait was set to -1 */
+static unsigned mock_ticks;
+static int first_wait = -1;
+static int64_t mock_us;
+TickType_t xTaskGetTickCount(void) { return mock_ticks; }
+int64_t esp_timer_get_time(void) { return mock_us += 100; }
 
 esp_err_t bitscrambler_new(const bitscrambler_config_t *config, bitscrambler_handle_t *h)
 {
@@ -109,7 +120,8 @@ esp_err_t bitscrambler_start(bitscrambler_handle_t h)
         }
     assert(rx == r->n - 1 && rx_at == r->rows[rx].length);
     assert(t->rows[t->n - 1].flags.mark_eof);
-    rx_callbacks.on_recv_eof(NULL, NULL, NULL);
+    gdma_event_data_t event = {.flags = {.abnormal_eof = dma_bad_eof, .normal_eof = !dma_bad_eof}};
+    rx_callbacks.on_recv_eof(NULL, &event, NULL);
     return ESP_OK;
 }
 
@@ -204,6 +216,8 @@ BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *woken)
 
 BaseType_t xSemaphoreTake(SemaphoreHandle_t s, unsigned ticks)
 {
+    if (first_wait < 0)
+        first_wait = ticks;
     if (!sem)
         return pdFALSE;
     sem = 0;
@@ -314,16 +328,114 @@ int main(void)
     assert(!pcsx_board_convert_bgr555(dst, PITCH, (const uint8_t *)vram, 0, 2048, W + 1, H));
     assert(!pcsx_board_convert_bgr555(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, ROWS + 1));
 
-    /* A run that does not end is stopped and left to the CPU. */
+    /* An error EOF: the channels are stopped, the rows left to the CPU, and
+       the DMA is off from then on (a late end could come in a later run). */
+    dma_bad_eof = true;
+    assert(!pcsx_board_convert_bgr555(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+    assert(!started[0] && !started[1] && state == -1);
+    dma_bad_eof = false;
+    assert(!pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+    state = 1;
+    /* A run that does not end is stopped and left to the CPU; its end could
+       still come in a later run, so the DMA is off from then on. */
     dma_hangs = true;
     assert(!pcsx_board_convert_bgr555(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
-    assert(!started[0] && !started[1] && state == 1);
+    assert(!started[0] && !started[1] && state == -1);
     dma_hangs = false;
+    assert(!pcsx_board_convert_bgr555(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+    assert(!pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+    /* the rest with the DMA on again */
+    state = 1;
     /* The lists of a run that did not end are mounted again. */
     unsigned before = mounts;
     assert(pcsx_board_convert_bgr555(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
     assert(mounts == before + 2);
     assert(pcsx_board_convert_bgr555(dst, PITCH, (const uint8_t *)vram, offset, stride, W, H));
+
+    /* In two steps: the start, a test without waiting, the finish; the
+       same rows. */
+    {
+        uint32_t us = 1;
+        memset(fb[0], 0x5a, FB);
+        memcpy(ref, fb[0], FB);
+        for (int y = 0; y < 240; y++)
+            bgr555_to_rgb565(ref + y * PITCH, (const uint8_t *)vram + ((area[1] + y * 2048) & 0xfffff),
+                    304);
+        assert(!pcsx_board_convert_finish(&us) && us == 0);
+        assert(pcsx_board_convert_start(fb[0], PITCH, (const uint8_t *)vram, area[1], 2048, 304, 240));
+        assert(pcsx_board_convert_done() && pcsx_board_convert_done());
+        assert(pcsx_board_convert_finish(&us) && us > 0 && !memcmp(fb[0], ref, FB));
+        /* finished once */
+        assert(!pcsx_board_convert_finish(&us) && us == 0);
+    }
+    /* One run at a time; one deadline from the start; the end of a run
+       that timed out finds no armed run: it does not count, and no run
+       starts after it. */
+    {
+        uint32_t us = 1;
+        dma_hangs = true;
+        assert(pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        assert(!pcsx_board_convert_done());
+        assert(!pcsx_board_convert_bgr555(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        assert(!pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        mock_ticks += 15;
+        first_wait = -1;
+        assert(!pcsx_board_convert_finish(&us) && us == 0 && first_wait == 5);
+        assert(!started[0] && !started[1] && state == -1);
+        gdma_event_data_t late = {.flags = {.normal_eof = 1}};
+        rx_callbacks.on_recv_eof(NULL, &late, NULL);
+        assert(!pcsx_board_convert_done() && !sem);
+        assert(!pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        dma_hangs = false;
+        state = 1;
+        /* a deadline already past: no wait */
+        dma_hangs = true;
+        assert(pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        mock_ticks += 30;
+        first_wait = -1;
+        assert(!pcsx_board_convert_finish(&us) && first_wait == 0);
+        dma_hangs = false;
+        state = 1;
+    }
+    /* An error EOF and then a normal one before the finish: the first end
+       counts */
+    {
+        uint32_t us;
+        dma_bad_eof = true;
+        assert(pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        gdma_event_data_t normal = {.flags = {.normal_eof = 1}};
+        rx_callbacks.on_recv_eof(NULL, &normal, NULL);
+        assert(pcsx_board_convert_done());
+        assert(!pcsx_board_convert_finish(&us) && state == -1);
+        dma_bad_eof = false;
+        state = 1;
+    }
+    /* An error EOF in two steps: done, then a finish that stops the channels
+       and leaves the rows to the CPU */
+    {
+        uint32_t us;
+        dma_bad_eof = true;
+        assert(pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        assert(pcsx_board_convert_done());
+        assert(!pcsx_board_convert_finish(&us) && !started[0] && !started[1] && state == -1);
+        /* a late end finds no armed run, and no run starts */
+        gdma_event_data_t late = {.flags = {.normal_eof = 1}};
+        rx_callbacks.on_recv_eof(NULL, &late, NULL);
+        assert(!sem && !pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        dma_bad_eof = false;
+    }
+    /* A drop that fails leaves the rows to the CPU and mounts the lists
+       again (the DMA on again, as after a boot). */
+    state = 1;
+    {
+        uint32_t us;
+        settle_fails = true;
+        assert(pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        assert(!pcsx_board_convert_finish(&us));
+        settle_fails = false;
+        unsigned before = mounts;
+        assert(frame(fb[1], ref, FB, 0, 304, 240) == 2 || mounts > before);
+    }
 
     free(fb[0]);
     free(fb[1]);

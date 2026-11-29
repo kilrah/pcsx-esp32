@@ -244,6 +244,10 @@ void renderer_set_interlace(int enable, int odd)
 void renderer_set_field(int mode, int i480, int d, int reset) {}
 int renderer_get_field(void) { return 0; }
 
+#ifdef PCSX_PENDING_FLIP
+int renderer_ilace_rows(void) { return -1; }
+#endif
+
 int vout_update(struct psx_gpu *g, int x, int y)
 {
     assert(mock_core == 0 && rendered == expected);
@@ -341,6 +345,18 @@ static void record_flip(const struct pl_vout_frame *frame)
     flip_seen[flip_count++] = rendered;
 }
 
+#ifdef PCSX_PENDING_FLIP
+static int record_flip_complete(const struct pl_vout_frame *frame)
+{
+    record_flip(frame);
+    return 0;
+}
+static const struct pl_vout_async record_flip_ops = { record_flip_complete, NULL, NULL };
+#define RECORD_FLIP_CALLBACK (&record_flip_ops)
+#else
+#define RECORD_FLIP_CALLBACK record_flip
+#endif
+
 static void test_flip(void)
 {
     setup();
@@ -349,7 +365,7 @@ static void test_flip(void)
         assert(enqueue());
         assert(enqueue());
         struct pl_vout_frame frame = {vram, 0x1234, 0, 0, 0, 320, 240, 0, 320, 240, 320, 0, i + 10, 0, 0, 0};
-        gpu_async_flip(&gpu, record_flip, &frame);
+        gpu_async_flip(&gpu, RECORD_FLIP_CALLBACK, &frame);
     }
     check_idle();
     for (unsigned i = 0; i < 4; i++)
@@ -360,7 +376,7 @@ static void test_flip(void)
     flip_count = 0;
     unsigned before = expected;
     struct pl_vout_frame frame = {vram, 0x1234, 0, 0, 0, 320, 240, 0, 320, 240, 320, 0, 10, 0, 0, 0};
-    gpu_async_flip(&gpu, record_flip, &frame);
+    gpu_async_flip(&gpu, RECORD_FLIP_CALLBACK, &frame);
     check_idle();
     assert(flip_count == 1 && flip_seen[0] == before);
     gpu_async_stop(&gpu);
@@ -374,10 +390,22 @@ static void hold_flip(const struct pl_vout_frame *frame)
     while (atomic_load(&flip_hold)) {}
 }
 
+#ifdef PCSX_PENDING_FLIP
+static int hold_flip_complete(const struct pl_vout_frame *frame)
+{
+    hold_flip(frame);
+    return 0;
+}
+static const struct pl_vout_async hold_flip_ops = { hold_flip_complete, NULL, NULL };
+#define HOLD_FLIP_CALLBACK (&hold_flip_ops)
+#else
+#define HOLD_FLIP_CALLBACK hold_flip
+#endif
+
 static void *third_flip(void *arg)
 {
     struct pl_vout_frame frame = {0};
-    gpu_async_flip(&gpu, hold_flip, &frame);
+    gpu_async_flip(&gpu, HOLD_FLIP_CALLBACK, &frame);
     atomic_store(&third_done, 1);
     return NULL;
 }
@@ -391,8 +419,8 @@ static void test_flip_limit(void)
 
     setup();
     atomic_store(&flip_hold, 1);
-    gpu_async_flip(&gpu, hold_flip, &frame);
-    gpu_async_flip(&gpu, hold_flip, &frame);
+    gpu_async_flip(&gpu, HOLD_FLIP_CALLBACK, &frame);
+    gpu_async_flip(&gpu, HOLD_FLIP_CALLBACK, &frame);
     while (!atomic_load(&flip_entered)) {}
     assert(!pthread_create(&thread, NULL, third_flip, NULL));
     nanosleep(&pause, NULL);

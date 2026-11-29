@@ -280,10 +280,15 @@ void __wrap_GPUwriteStatus(uint32_t data)
 
 #if CONFIG_PCSX_GPU_THREAD
 /* Flip requests to the GPU thread, timed at entry; the call may wait. */
-void __real_gpu_async_flip(struct psx_gpu *gpu,
-        void (*flip)(const struct pl_vout_frame *frame), const struct pl_vout_frame *frame);
-void __wrap_gpu_async_flip(struct psx_gpu *gpu,
-        void (*flip)(const struct pl_vout_frame *frame), const struct pl_vout_frame *frame)
+#ifdef PCSX_PENDING_FLIP
+typedef const struct pl_vout_async *gpu_flip_cb;
+#else
+typedef void (*gpu_flip_cb)(const struct pl_vout_frame *frame);
+#endif
+void __real_gpu_async_flip(struct psx_gpu *gpu, gpu_flip_cb flip,
+        const struct pl_vout_frame *frame);
+void __wrap_gpu_async_flip(struct psx_gpu *gpu, gpu_flip_cb flip,
+        const struct pl_vout_frame *frame)
 {
     pcsx_frameskip_gpu_request(&fskip_gpu, esp_timer_get_time());
     __real_gpu_async_flip(gpu, flip, frame);

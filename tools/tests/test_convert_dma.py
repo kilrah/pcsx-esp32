@@ -13,7 +13,7 @@ HEADERS = {
     "sdkconfig.h": "#define CONFIG_PCSX_GPU_THREAD_VOUT 1\n",
     "esp_idf_version.h": "#define ESP_IDF_VERSION_MAJOR 6\n#define ESP_IDF_VERSION_MINOR 1\n",
     "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_ERR_NO_MEM 0x101\n"
-        "#define ESP_ERR_INVALID_ARG 0x102\n#define ESP_ERR_TIMEOUT 0x107\n"
+        "#define ESP_ERR_INVALID_ARG 0x102\n#define ESP_ERR_TIMEOUT 0x107\n#define ESP_FAIL -1\n"
         "static inline const char *esp_err_to_name(esp_err_t e) { return e ? \"error\" : \"ok\"; }\n",
     "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",
     "esp_cache.h": "#include <stddef.h>\n#include \"esp_err.h\"\n"
@@ -55,7 +55,8 @@ HEADERS = {
         "gdma_strategy_config_t;\n"
         "typedef struct { uint32_t max_data_burst_size; bool access_ext_mem; } "
         "gdma_transfer_config_t;\n"
-        "typedef struct { int unused; } gdma_event_data_t;\n"
+        "typedef struct { intptr_t rx_eof_desc_addr;\n"
+        "    struct { uint32_t abnormal_eof: 1, normal_eof: 1; } flags; } gdma_event_data_t;\n"
         "typedef bool (*gdma_event_callback_t)(gdma_channel_handle_t, gdma_event_data_t *, void *);\n"
         "typedef struct { gdma_event_callback_t on_recv_eof; } gdma_rx_event_callbacks_t;\n"
         "#define GDMA_MAKE_TRIGGER(peri, id) (peri)\n"
@@ -86,8 +87,10 @@ HEADERS = {
         "esp_err_t gdma_link_mount_buffers(gdma_link_list_handle_t l, int start,\n"
         "    const gdma_buffer_mount_config_t *buffers, size_t n, int *end);\n"
         "intptr_t gdma_link_get_head_addr(gdma_link_list_handle_t l);\n",
-    "freertos/FreeRTOS.h": "typedef int BaseType_t;\n#define pdTRUE 1\n#define pdFALSE 0\n"
-        "#define pdMS_TO_TICKS(ms) (ms)\n",
+    "freertos/FreeRTOS.h": "typedef int BaseType_t;\ntypedef unsigned TickType_t;\n"
+        "#define pdTRUE 1\n#define pdFALSE 0\n#define pdMS_TO_TICKS(ms) (ms)\n",
+    "freertos/task.h": "TickType_t xTaskGetTickCount(void);\n",
+    "esp_timer.h": "#include <stdint.h>\nint64_t esp_timer_get_time(void);\n",
     "freertos/semphr.h": "typedef int *SemaphoreHandle_t;\n"
         "SemaphoreHandle_t xSemaphoreCreateBinary(void);\n"
         "void vSemaphoreDelete(SemaphoreHandle_t s);\n"

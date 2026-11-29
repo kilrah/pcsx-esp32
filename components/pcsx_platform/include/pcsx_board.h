@@ -116,6 +116,17 @@ void pcsx_board_frame_submit(int index, unsigned width, unsigned height, size_t 
    be partly written then. Called from the GPU thread. */
 bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
         unsigned offset, unsigned stride, int w, int h);
+/* The same convert in two steps: start returns true when the transfer runs;
+   until finish no CPU writes the output rows or the VRAM rows it reads.
+   done tells without waiting whether the transfer ended. finish waits for
+   it, 20 ms from the start at most, and returns false when the CPU must
+   convert the rows (they may be partly written); dma_us (if not NULL) gets
+   the time from the start to the end of the transfer, or 0. One run at a
+   time; all three are called from the GPU thread. */
+bool pcsx_board_convert_start(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h);
+bool pcsx_board_convert_done(void);
+bool pcsx_board_convert_finish(uint32_t *dma_us);
 /* Board task on the core of the GPU thread, or NULL; for run time stats. */
 void *pcsx_board_frame_task(void);
 /* Around each emulated frame: begin right before it; then CPU0's wait for the

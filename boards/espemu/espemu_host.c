@@ -399,6 +399,24 @@ bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
     return false;
 }
 
+bool pcsx_board_convert_start(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    return false;
+}
+
+bool pcsx_board_convert_done(void)
+{
+    return true;
+}
+
+bool pcsx_board_convert_finish(uint32_t *dma_us)
+{
+    if (dma_us)
+        *dma_us = 0;
+    return false;
+}
+
 void pcsx_board_drain_output(void)
 {
     fflush(stdout);

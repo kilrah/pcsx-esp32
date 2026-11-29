@@ -25,6 +25,12 @@ endif()
 
 if(CONFIG_PCSX_GPU_THREAD)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE USE_ASYNC_GPU)
+    set(flip_header "${pcsx_component_dir}/core/frontend/plugin_lib.h")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${flip_header}")
+    file(STRINGS "${flip_header}" pending_flip REGEX "^struct pl_vout_async ")
+    if(pending_flip)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_PENDING_FLIP)
+    endif()
     # Times flip requests for Auto frameskip; see pcsx_frontend.c.
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=gpu_async_flip")
 endif()

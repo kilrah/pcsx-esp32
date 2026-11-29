@@ -73,8 +73,19 @@ enum pcsx_profile_output
     PCSX_PROFILE_OUT_VRAM_OFF_WAIT,
     /* 1 or 0 per frame: converted by other hardware or by the CPU */
     PCSX_PROFILE_OUT_CONVERT_HW,
-    PCSX_PROFILE_OUTPUTS
+    /* Bob fields whose convert by other hardware went on while the GPU
+       thread drew (one per field): the time from the start to the finish,
+       the transfer time, the polygons and words drawn meanwhile, and 1 at
+       the entry of the end (enum pl_vout_end: convert done, drawing command,
+       queue command, empty queue, thread exit). */
+    PCSX_PROFILE_OUT_OVERLAP,
+    PCSX_PROFILE_OUT_OVERLAP_DMA,
+    PCSX_PROFILE_OUT_OVERLAP_CMDS,
+    PCSX_PROFILE_OUT_OVERLAP_WORDS,
+    PCSX_PROFILE_OUT_OVERLAP_END,
+    PCSX_PROFILE_OUTPUTS = PCSX_PROFILE_OUT_OVERLAP_END + 5
 };
+#define PCSX_PROFILE_OVERLAP_ENDS 5
 
 /* Emulation state after a frame range, taken outside its time on the
    frontend task: CRC32 of video RAM and main RAM, and the MDEC output

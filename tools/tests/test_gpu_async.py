@@ -9,6 +9,25 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[2]
+FLIP_HEADER = REPO / "components/pcsx/core/frontend/plugin_lib.h"
+FLIP_FLAGS = ["-DPCSX_PENDING_FLIP"] if "struct pl_vout_async {" in FLIP_HEADER.read_text() else []
+
+
+def accepts(*flags):
+    """True when the host cc compiles an empty file with these flags and -Werror."""
+    cc = shutil.which("cc")
+    if not cc:
+        return False
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "probe.c"
+        source.write_text("int probe;\n")
+        return subprocess.run([cc, "-Werror", *flags, "-c", str(source), "-o",
+                               str(Path(directory) / "probe.o")],
+                              capture_output=True).returncode == 0
+
+
+# GCC's -Wtsan; other compilers reject the unknown option.
+TSAN_WARNING = accepts("-fsanitize=thread", "-Wno-error=tsan")
 
 
 @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
@@ -81,8 +100,12 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
         build = subprocess.run([
             shutil.which("cc"), "-std=gnu11", "-O2", "-g", "-pthread",
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+            # Known upstream warnings, as in components/pcsx/CMakeLists.txt
+            "-Wno-error=empty-body", "-Wno-error=implicit-fallthrough",
             "-Wno-unused-variable", "-Wno-sign-compare",
-            "-fsanitize=" + sanitize, "-DUSE_ASYNC_GPU",
+            "-fsanitize=" + sanitize, "-DUSE_ASYNC_GPU", *FLIP_FLAGS,
+            # GCC 16 warns that ThreadSanitizer does not model atomic_thread_fence
+            *(["-Wno-error=tsan"] if sanitize == "thread" and TSAN_WARNING else []),
             "-I" + str(cls.root), "-I" + str(REPO / "main"),
             "-I" + str(REPO / "components/pcsx_platform"),
             "-I" + str(REPO / "components/pcsx_platform/include"),
@@ -101,9 +124,11 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
         build = subprocess.run([
             shutil.which("cc"), "-std=gnu11", "-O2", "-g", "-pthread",
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+            # Known upstream warnings, as in components/pcsx/CMakeLists.txt
+            "-Wno-error=empty-body", "-Wno-error=implicit-fallthrough",
             "-Wno-unused-variable", "-Wno-sign-compare", "-Wno-unused-function",
             "-Wno-missing-field-initializers", "-fsanitize=address,undefined",
-            *(["-DUSE_ASYNC_GPU"] if thread else []),
+            *(["-DUSE_ASYNC_GPU"] if thread else []), *FLIP_FLAGS,
             *(["-I" + str(first)] if first else []),
             "-I" + str(self.root), "-I" + str(REPO / "main"),
             "-I" + str(REPO / "components/pcsx_platform"),

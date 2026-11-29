@@ -641,6 +641,21 @@ static void log_ranges(void)
                     tag, window->count, window->total, change->count,
                     change->count ? change->total / change->count : 0, change->max,
                     off_wait->count ? off_wait->total / off_wait->count : 0, off_wait->max);
+        const struct output_stat *ov = &r->outputs[PCSX_PROFILE_OUT_OVERLAP];
+        if (ov->count)
+        {
+            const struct output_stat *dma = &r->outputs[PCSX_PROFILE_OUT_OVERLAP_DMA];
+            const struct output_stat *cmds = &r->outputs[PCSX_PROFILE_OUT_OVERLAP_CMDS];
+            const struct output_stat *words = &r->outputs[PCSX_PROFILE_OUT_OVERLAP_WORDS];
+            const struct output_stat *end = &r->outputs[PCSX_PROFILE_OUT_OVERLAP_END];
+            ESP_LOGI("pcsx_profile", "%sOVERLAP fields=%"PRIu32" time=%"PRIu32"/%"PRIu32"us dma=%"
+                    PRIu32"/%"PRIu32"us cmds=%"PRIu32"/%"PRIu32" words=%"PRIu32"/%"PRIu32
+                    " end done=%"PRIu32" draw=%"PRIu32" queue=%"PRIu32" empty=%"PRIu32
+                    " exit=%"PRIu32, tag, ov->count, ov->total / ov->count, ov->max,
+                    dma->count ? dma->total / dma->count : 0, dma->max,
+                    cmds->total / ov->count, cmds->max, words->total / ov->count, words->max,
+                    end[0].count, end[1].count, end[2].count, end[3].count, end[4].count);
+        }
         const struct output_stat *hw = &r->outputs[PCSX_PROFILE_OUT_CONVERT_HW];
         if (hw->total)
             ESP_LOGI("pcsx_profile", "%sCONVERT_HW %"PRIu32" of %"PRIu32" frames", tag,
