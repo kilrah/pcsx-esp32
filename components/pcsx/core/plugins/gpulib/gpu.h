@@ -169,6 +169,9 @@ void renderer_set_interlace(int enable, int is_odd);
 // mode, 480i, displayed field; reset also clears the last drawn field
 void renderer_set_field(int mode, int i480, int d, int reset);
 int  renderer_get_field(void);
+// the parity of the VRAM rows polygons draw now (the bob and weave forms
+// with every other row skipped), else -1
+int  renderer_ilace_rows(void);
 
 int gpu_ilace_i480(const struct psx_gpu *gpu);
 int gpu_ilace_mode(const struct psx_gpu *gpu);

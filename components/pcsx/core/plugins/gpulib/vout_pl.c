@@ -118,11 +118,14 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
       gpu->state.downscale_enable, *gpu->state.frame_count,
       gpu_ilace_i480(gpu), gpu_ilace_mode(gpu), 0,
     };
-    gpu_async_flip(gpu, cbs->pl_vout_flip_async, &frame);
+    gpu_async_flip(gpu, cbs->pl_vout_async, &frame);
   }
-  else
+  else {
+    // a queued flip whose convert still runs ends before the synchronous one
+    gpu_async_sync_flips(gpu);
     cbs->pl_vout_flip(vram, offset, !!(gpu->status & PSX_GPU_STATUS_RGB24),
         x, y, w, h, gpu->state.dims_changed);
+  }
   gpu->state.dims_changed = 0;
   return 1;
 }
@@ -130,7 +133,7 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 // the enhancement buffer is not drawn in queue order
 int vout_flip_is_async(struct psx_gpu *gpu)
 {
-  return gpu_async_enabled(gpu) && cbs->pl_vout_flip_async
+  return gpu_async_enabled(gpu) && cbs->pl_vout_async
     && !gpu->state.enhancement_active;
 }
 
@@ -151,10 +154,12 @@ void vout_blank(struct psx_gpu *gpu)
       gpu->state.downscale_enable, *gpu->state.frame_count,
       0, gpu_ilace_mode(gpu), 0,
     };
-    gpu_async_flip(gpu, cbs->pl_vout_flip_async, &frame);
+    gpu_async_flip(gpu, cbs->pl_vout_async, &frame);
   }
-  else
+  else {
+    gpu_async_sync_flips(gpu);
     cbs->pl_vout_flip(NULL, 0, !!(gpu->status & PSX_GPU_STATUS_RGB24), 0, 0, w, h, 0);
+  }
 }
 
 long GPUopen(unsigned long *disp, char *cap, char *cfg)

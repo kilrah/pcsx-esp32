@@ -61,6 +61,29 @@ struct pl_vout_frame {
 	int field;		// VRAM row parity drawn last (ilace frames)
 };
 
+// why a flip whose convert went on past it (pl_vout_async.flip) ended
+enum pl_vout_end {
+	PL_VOUT_END_DONE,	// the convert ended
+	PL_VOUT_END_DRAW,	// a command that may write the rows it reads
+	PL_VOUT_END_QUEUE,	// a copy or other queued work (screen, field, flip...)
+	PL_VOUT_END_EMPTY,	// nothing more queued
+	PL_VOUT_END_EXIT,	// the GPU thread stops
+	PL_VOUT_ENDS
+};
+
+// frames converted on the GPU thread, in order with its drawing.
+// flip returns 0 when the frame is done, or 1 + the parity of the VRAM rows
+// that other hardware still reads for it: the thread may then draw on rows
+// of the other parity, asks done() (no wait) whether the read ended, and
+// calls finish() once before anything else, with why it ended and the
+// commands and words drawn meanwhile. done and finish may be NULL if flip
+// never returns nonzero.
+struct pl_vout_async {
+	int  (*flip)(const struct pl_vout_frame *frame);
+	int  (*done)(void);
+	void (*finish)(enum pl_vout_end end, unsigned cmds, unsigned words);
+};
+
 struct rearmed_cbs {
 	void  (*pl_get_layer_pos)(int *x, int *y, int *w, int *h);
 	int   (*pl_vout_open)(void);
@@ -131,7 +154,7 @@ struct rearmed_cbs {
 	int show_overscan;
 	// if set, threaded rendering converts frames on its thread, in order
 	// with drawing, instead of pl_vout_flip on the emulation thread
-	void  (*pl_vout_flip_async)(const struct pl_vout_frame *frame);
+	const struct pl_vout_async *pl_vout_async;
 	// 480-line mode: enum gpu_ilace_mode (-1: discard with scale_hires, else progressive)
 	int ilace_mode;
 };

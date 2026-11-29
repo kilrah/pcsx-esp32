@@ -158,6 +158,17 @@ int renderer_get_field(void)
   return gpu_unai.ilace.last;
 }
 
+// The IL forms of polygons and of the quads drawn as sprites skip the rows y
+// with (y ^ ilace_phase) & 1 (after clipping, VRAM rows), so they write only
+// rows of parity ilace_phase.
+int renderer_ilace_rows(void)
+{
+  if (IS_OLD_RENDERER() || !gpu_unai.ilace.track || !gpu_unai.ilace.lines ||
+      gpu_unai.inn.ilace_mask != 1)
+    return -1;
+  return gpu_unai.inn.ilace_phase & 1;
+}
+
 void renderer_notify_screen_change(const struct psx_gpu_screen *screen)
 {
   gpu_unai.ilace.src_y = screen->src_y & 1;

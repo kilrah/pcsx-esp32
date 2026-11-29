@@ -543,6 +543,10 @@ static int do_vram_io(struct psx_gpu *gpu, uint32_t *data, int count, int is_rea
   }
   if (o == 0)
     sync_renderer(gpu);
+  // the rest of a row: the queue may hold a flip since the sync, whose
+  // convert may read these rows; it ends before they are written
+  else if (!is_read)
+    gpu_async_sync_flips(gpu);
 
   count *= 2; // operate in 16bpp pixels
   if (gpu->dma.offset) {
@@ -599,11 +603,13 @@ static noinline void start_vram_transfer(struct psx_gpu *gpu, uint32_t pos_word,
   gpu->dma.is_read = is_read;
   gpu->dma_start = gpu->dma;
 
-  // postponed until the actual transfer
-  //sync_renderer(gpu);
+  // writes: the sync is postponed until the data comes (do_vram_io)
 
   if (is_read) {
     const uint16_t *mem = VRAM_MEM_XY(gpu->vram, gpu->dma.x, gpu->dma.y);
+    // the latch below is the VRAM after every command queued before this
+    // one (a GP1(01h) may cancel the transfer before any read syncs)
+    sync_renderer(gpu);
     gpu->status |= PSX_GPU_STATUS_IMG;
     // XXX: wrong for width 1
     gpu->gp0 = LE16TOH(mem[0]) | ((uint32_t)LE16TOH(mem[1]) << 16);

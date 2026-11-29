@@ -154,8 +154,16 @@ struct cmd_break
 struct cmd_flip
 {
   uint32_t cmd;
-  void (*flip)(const struct pl_vout_frame *frame);
+  const struct pl_vout_async *ops;
   struct pl_vout_frame frame;
+};
+
+// a flip whose convert goes on after it (pl_vout_async.flip returned nonzero)
+struct pending_flip
+{
+  const struct pl_vout_async *ops;
+  int parity; // of the VRAM rows the convert reads
+  int mode;   // ilace_mode of the frame
 };
 
 static int noinline do_notify_screen_change(struct psx_gpu *gpu,
@@ -165,7 +173,10 @@ static int do_set_interlace(struct psx_gpu *gpu,
 static int do_set_field(const union cmd_set_field *cmd);
 static int do_dma_write(struct psx_gpu *gpu,
     const union cmd_dma_write *cmd, uint32_t pos);
-static int do_flip(const void *list);
+static int do_flip(const void *list, struct pending_flip *pending);
+static void gpu_async_sync_nocheck(struct psx_gpu *gpu);
+static uint32_t draw_pending(struct psx_gpu_async *agpu, uint32_t pos,
+    const struct pending_flip *f, int *renderer_dirty);
 
 static void run_thread_nolock(struct psx_gpu_async *agpu)
 {
@@ -730,6 +741,32 @@ int gpu_async_try_dma(struct psx_gpu *gpu, const uint32_t *data, int words)
   return 1;
 }
 
+// the thread's progress to pos_used + done, with the lock held
+static void publish(struct psx_gpu_async *agpu, int done, int flipped)
+{
+  WRPOS(agpu->pos_used, agpu->pos_used + done);
+  // also read without the lock (gpu_async_sync_flips())
+  __atomic_store_n(&agpu->flips_done, agpu->flips_done + flipped, __ATOMIC_RELEASE);
+  switch (agpu->wait_mode) {
+    case waitmode_flip:
+      if (!flipped)
+        break;
+      agpu->wait_mode = waitmode_none;
+      scond_signal(agpu->cond_add);
+      break;
+    case waitmode_target:
+      if ((int32_t)(agpu->pos_used - agpu->pos_target) < 0)
+        break;
+      // fallthrough
+    case waitmode_progress:
+      agpu->wait_mode = waitmode_none;
+      scond_signal(agpu->cond_add);
+      break;
+    default:
+      break;
+  }
+}
+
 static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
 {
   struct psx_gpu *gpup = &gpu;
@@ -742,7 +779,8 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
   {
     int len = RDPOS(agpu->pos_added) - agpu->pos_used;
     int pos = agpu->pos_used & AGPU_BUF_MASK;
-    int done, cycles_dummy = 0, cmd = -1, flipped = 0;
+    int done, cycles_dummy = 0, cmd = -1, flipped = 0, n;
+    struct pending_flip pending = { NULL, 0, 0 };
     assert(len >= 0);
     if (len == 0 && !renderer_dirty) {
       switch (agpu->wait_mode) {
@@ -808,8 +846,23 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
           renderer_dirty = 0;
           break;
         case FAKECMD_FLIP:
-          done += do_flip(list);
+          n = do_flip(list, &pending);
           renderer_dirty = 0;
+          if (pending.ops) {
+            // the words before it now; the flip and what is drawn after it
+            // only when its convert has ended
+            if (done) {
+              slock_lock(agpu->lock);
+              publish(agpu, done, 0);
+              slock_unlock(agpu->lock);
+            }
+            uint32_t end = draw_pending(agpu, agpu->pos_used + n, &pending,
+                &renderer_dirty);
+            slock_lock(agpu->lock);
+            publish(agpu, end - agpu->pos_used, 1);
+            continue;
+          }
+          done += n;
           flipped = 1;
           break;
         default:
@@ -822,26 +875,7 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
 
     assert(done > 0);
     slock_lock(agpu->lock);
-    WRPOS(agpu->pos_used, agpu->pos_used + done);
-    agpu->flips_done += flipped;
-    switch (agpu->wait_mode) {
-      case waitmode_flip:
-        if (!flipped)
-          break;
-        agpu->wait_mode = waitmode_none;
-        scond_signal(agpu->cond_add);
-        break;
-      case waitmode_target:
-        if ((int32_t)(agpu->pos_used - agpu->pos_target) < 0)
-          break;
-        // fallthrough
-      case waitmode_progress:
-        agpu->wait_mode = waitmode_none;
-        scond_signal(agpu->cond_add);
-        break;
-      default:
-        break;
-    }
+    publish(agpu, done, flipped);
   }
   slock_unlock(agpu->lock);
   STRHEAD_RETURN();
@@ -967,7 +1001,7 @@ static int do_dma_write(struct psx_gpu *gpu,
 
 // the frame is converted after earlier commands, before later ones
 void gpu_async_flip(struct psx_gpu *gpu,
-    void (*flip)(const struct pl_vout_frame *frame), const struct pl_vout_frame *frame)
+    const struct pl_vout_async *ops, const struct pl_vout_frame *frame)
 {
   struct psx_gpu_async *agpu = gpu->async;
   struct cmd_flip cmd;
@@ -984,24 +1018,125 @@ void gpu_async_flip(struct psx_gpu *gpu,
   slock_unlock(agpu->lock);
   memset(&cmd, 0, sizeof(cmd));
   cmd.cmd = HTOLE32(FAKECMD_FLIP << 24);
-  cmd.flip = flip;
+  cmd.ops = ops;
   cmd.frame = *frame;
   do_add_with_wait(agpu, &cmd, sizeof(cmd) / 4);
   agpu->flips_added++;
   run_thread(agpu);
 }
 
-static int do_flip(const void *list)
+// pending->ops is set if the convert goes on after the flip
+static int do_flip(const void *list, struct pending_flip *pending)
 {
   struct cmd_flip cmd;
+  int ret;
 
   memcpy(&cmd, list, sizeof(cmd));
   renderer_flush_queues();
   // the rows drawn last before this flip in queue order
   if (cmd.frame.ilace)
     cmd.frame.field = renderer_get_field();
-  cmd.flip(&cmd.frame);
+  ret = cmd.ops->flip(&cmd.frame);
+  if (ret) {
+    pending->ops = cmd.ops;
+    pending->parity = (ret - 1) & 1;
+    pending->mode = cmd.frame.ilace_mode;
+  }
   return sizeof(cmd) / 4;
+}
+
+// Commands that run while a convert reads the VRAM rows of one parity:
+// polygons that write only rows of the other parity (the renderer's bob
+// form, checked per command as E1 and the field command change it), the
+// drawing state E1-E6 and no-ops. Not rectangles, lines or fills (a fill
+// may go to other hardware), nor any other command.
+static int pending_allows(uint32_t cmd, int parity)
+{
+  if (cmd >= 0x20 && cmd < 0x40) {
+    int rows = renderer_ilace_rows();
+    return rows >= 0 && rows != parity;
+  }
+  return cmd <= 0x01 || (cmd >= 0xe1 && cmd <= 0xe6);
+}
+
+// The GPU thread past a flip whose convert reads VRAM, without the
+// lock: from pos it runs the commands of pending_allows() one at a time,
+// testing before each that the convert still runs, and stops before any
+// other command (it runs once, after the finish, as now) or when nothing
+// more is queued. The field command of the same mode without a reset also
+// runs (it follows each flip). pos is private: pos_used, idle and
+// flips_done stay as they are until the caller publishes the returned
+// position after the finish, so every wait sees the flip unfinished.
+static uint32_t draw_pending(struct psx_gpu_async *agpu, uint32_t pos,
+    const struct pending_flip *f, int *renderer_dirty)
+{
+  unsigned cmds = 0, words = 0;
+  enum pl_vout_end end;
+  int cycles_dummy = 0, last_cmd;
+
+  for (;;) {
+    uint32_t added, cmd;
+    uint32_t *list;
+    int len;
+
+    if (RDPOS(agpu->exit)) {
+      end = PL_VOUT_END_EXIT;
+      break;
+    }
+    if (f->ops->done()) {
+      end = PL_VOUT_END_DONE;
+      break;
+    }
+    added = RDPOS(agpu->pos_added);
+    if (added == pos) {
+      end = PL_VOUT_END_EMPTY;
+      break;
+    }
+    // commands never cross the end of the queue (zeros pad it)
+    list = agpu->cmd_buffer + (pos & AGPU_BUF_MASK);
+    cmd = LE32TOH(list[0]) >> 24;
+    if (cmd == FAKECMD_SET_FIELD) {
+      const union cmd_set_field *field = (const void *)list;
+      if (field->mode != f->mode || !field->i480 || field->reset) {
+        end = PL_VOUT_END_QUEUE;
+        break;
+      }
+      pos += do_set_field(field);
+      *renderer_dirty = 0;
+      continue;
+    }
+    if (!pending_allows(cmd, f->parity)) {
+      end = cmd >= 0x80 ? PL_VOUT_END_QUEUE : PL_VOUT_END_DRAW;
+      break;
+    }
+    len = 1 + cmd_lengths[cmd];
+    assert((pos & AGPU_BUF_MASK) + len <= AGPU_BUF_LEN);
+    assert((int32_t)(added - pos) >= len);
+    // the renderer takes each of these whole
+    if (renderer_do_cmd_list(list, len, agpu->ex_regs,
+          &cycles_dummy, &cycles_dummy, &last_cmd) != len) {
+      assert(0);
+      end = PL_VOUT_END_DRAW;
+      break;
+    }
+    pos += len;
+    *renderer_dirty = 1;
+    cmds += cmd >= 0x20 && cmd < 0x40;
+    words += len;
+  }
+  f->ops->finish(end, cmds, words);
+  return pos;
+}
+
+// Before the emulator task shows a frame itself or writes VRAM rows past a
+// sync: queued flips end first, with their converts. The queue is drained
+// as it is; a delayed flip stays delayed (no new flip is queued here).
+void gpu_async_sync_flips(struct psx_gpu *gpu)
+{
+  struct psx_gpu_async *agpu = gpu->async;
+
+  if (agpu && agpu->flips_added != __atomic_load_n(&agpu->flips_done, __ATOMIC_ACQUIRE))
+    gpu_async_sync_nocheck(gpu);
 }
 
 static void gpu_async_sync_nocheck(struct psx_gpu *gpu)
