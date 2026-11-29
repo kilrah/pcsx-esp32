@@ -3,7 +3,11 @@
  */
 
 #include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,13 +20,88 @@
 #include "gpu_async.h"
 
 struct rearmed_cbs pl_rearmed_cbs;
+
+/* FreeRTOS on pthreads: a task, its notification and binary semaphores */
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+struct mock_task { pthread_t thread; sem_t notify; void (*fn)(void *); void *arg; };
+static void *mock_task_main(void *arg)
+{
+    struct mock_task *t = arg;
+    t->fn(t->arg);
+    return NULL;
+}
+BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *name, uint32_t stack,
+        void *arg, UBaseType_t prio, TaskHandle_t *out, BaseType_t core)
+{
+#ifdef VOUT_TEST_NO_HELPER
+    return pdFALSE;
+#endif
+    struct mock_task *t = calloc(1, sizeof(*t));
+    assert(t && core == 0);
+    sem_init(&t->notify, 0, 0);
+    t->fn = fn;
+    t->arg = arg;
+    *out = t;
+    assert(!pthread_create(&t->thread, NULL, mock_task_main, t));
+    pthread_detach(t->thread);
+    return pdPASS;
+}
+static _Thread_local struct mock_task *self_task;
+void xTaskNotifyGive(TaskHandle_t t)
+{
+    sem_post(&((struct mock_task *)t)->notify);
+}
+uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t ticks)
+{
+    /* only the helper waits for notifications */
+    extern TaskHandle_t helper_for_test(void);
+    if (!self_task)
+        self_task = helper_for_test();
+    sem_wait(&self_task->notify);
+    while (clear && !sem_trywait(&self_task->notify)) {}
+    return 1;
+}
+SemaphoreHandle_t xSemaphoreCreateBinary(void)
+{
+    sem_t *s = malloc(sizeof(*s));
+    sem_init(s, 0, 0);
+    return s;
+}
+/* gate_start: the helper's start waits until the GPU thread's finish waits
+   for the helper (finish before the helper ran) */
+static bool gate_start, finish_waits;
+static unsigned early_finishes;
+BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t ticks)
+{
+    if (__atomic_load_n(&gate_start, __ATOMIC_ACQUIRE))
+    {
+        early_finishes++;
+        __atomic_store_n(&finish_waits, true, __ATOMIC_RELEASE);
+    }
+    sem_wait(s);
+    return pdTRUE;
+}
+void vSemaphoreDelete(SemaphoreHandle_t s)
+{
+    sem_destroy(s);
+    free(s);
+}
+BaseType_t xSemaphoreGive(SemaphoreHandle_t s)
+{
+    int v;
+    sem_getvalue(s, &v);
+    if (!v)
+        sem_post(s);
+    return pdTRUE;
+}
 static uint32_t frame_count, output_clock, next_index;
 static uint16_t buffers[2][640 * 512];
 static uint16_t vram[1024 * 512 + 1024];
 static struct { int index; unsigned width, height; size_t pitch; uint32_t frame, field; } submitted;
 static uint32_t convert_age;
 static uint32_t wait_us, vram_windows, vram_on, vram_changes, off_waits, off_wait_total;
-static uint32_t prefetch_calls;
+static uint32_t prefetch_calls, helper_jobs;
 int64_t mock_time;
 static bool prefetch_ok = true, prefetch_on;
 
@@ -58,6 +137,73 @@ bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
     for (int y = 0; y < h; y++)
         bgr555_to_rgb565(dst + y * pitch, vram + (offset + y * stride) % PCSX_VRAM_BYTES, w);
     return true;
+}
+
+/* The convert in two steps: the rows at the start (the mock has no
+   transfer), a finish that fails with hw_finish_ok false (the rows partly
+   written then) */
+static bool hw_finish_ok = true, hw_start_ok = true, hw_running;
+static uint32_t hw_starts, hw_finishes;
+static uint8_t *hw_dst;
+
+bool pcsx_board_convert_start(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    assert(!hw_running);
+    while (__atomic_load_n(&gate_start, __ATOMIC_ACQUIRE)
+            && !__atomic_load_n(&finish_waits, __ATOMIC_ACQUIRE))
+        sched_yield();
+    if (!hw_start_ok)
+    {
+        /* partly written, as a start that fails after the channels ran */
+        memset(dst, 0x5a, w);
+        return false;
+    }
+    if (!pcsx_board_convert_bgr555(dst, pitch, vram, offset, stride, w, h))
+        return false;
+    hw_starts++;
+    hw_running = true;
+    hw_dst = dst;
+    return true;
+}
+
+/* The start in two parts: the write-back on the GPU thread, the start on
+   the helper */
+static uint32_t hw_write_backs;
+static bool helper_owns;
+bool pcsx_board_convert_write_back(const uint8_t *vram, unsigned offset, unsigned stride, int w,
+        int h)
+{
+    assert(!hw_running);
+    hw_write_backs++;
+    return hw_ok && !(w & 1);
+}
+
+bool pcsx_board_convert_start_clean(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    bool ok = pcsx_board_convert_start(dst, pitch, vram, offset, stride, w, h);
+    __atomic_store_n(&helper_owns, ok, __ATOMIC_RELEASE);
+    return ok;
+}
+
+bool pcsx_board_convert_done(void)
+{
+    /* never asked while the helper owns the convert */
+    assert(!__atomic_load_n(&helper_owns, __ATOMIC_ACQUIRE));
+    return true;
+}
+
+bool pcsx_board_convert_finish(uint32_t *dma_us)
+{
+    assert(hw_running);
+    hw_running = false;
+    __atomic_store_n(&helper_owns, false, __ATOMIC_RELEASE);
+    hw_finishes++;
+    *dma_us = 900;
+    if (!hw_finish_ok)
+        memset(hw_dst, 0x5a, 8);
+    return hw_finish_ok;
 }
 
 bool pcsx_board_prefetch_vram(bool on)
@@ -104,6 +250,8 @@ void pcsx_profile_output(enum pcsx_profile_output event, uint32_t value)
         off_waits++;
         off_wait_total += value;
     }
+    if (event == PCSX_PROFILE_OUT_FLIP_HELPER)
+        helper_jobs++;
     if (event == PCSX_PROFILE_OUT_CONVERT_HW)
     {
         hw_outputs++;
@@ -121,24 +269,41 @@ void pcsx_profile_skip_log(void) {}
 
 #include "pcsx_vout.c"
 
-/* The real request path, with the queue replaced by a direct call. */
-#ifdef PCSX_PENDING_FLIP
+TaskHandle_t helper_for_test(void) { return helper; }
+/* pending Bob fields go to the helper now (GPU-limited, pinned) */
+static bool pending_helper_expected(void) { return pins[PCSX_RULE_PREFETCH] == 1; }
+
+/* The real request path, with the queue replaced by a direct call; a
+   pending frame ends at once (nothing more queued). */
+static uint32_t pending_flips;
+
+static void async_flip(const struct pl_vout_frame *frame)
+{
+    const struct pl_vout_async *ops = pl_rearmed_cbs.pl_vout_async;
+    int ret = ops->flip(frame);
+
+    if (ret)
+    {
+        /* the helper (another thread) ends it; else the start ended it */
+        if (__atomic_load_n(&gate_start, __ATOMIC_ACQUIRE))
+            assert(!ops->done());
+        else
+            while (!ops->done())
+                sched_yield();
+        pending_flips++;
+        ops->finish(PL_VOUT_END_EMPTY, 0, 0);
+        assert(!__atomic_load_n(&hw_running, __ATOMIC_ACQUIRE));
+    }
+}
+
 void gpu_async_flip(struct psx_gpu *gpu,
         const struct pl_vout_async *ops, const struct pl_vout_frame *frame)
 {
     assert(ops == pl_rearmed_cbs.pl_vout_async);
-    int pending = ops->flip(frame);
-    assert(!pending);
+    async_flip(frame);
 }
 
 void gpu_async_sync_flips(struct psx_gpu *gpu) {}
-#else
-void gpu_async_flip(struct psx_gpu *gpu,
-        void (*flip)(const struct pl_vout_frame *frame), const struct pl_vout_frame *frame)
-{
-    flip(frame);
-}
-#endif
 
 static void set_mode(int w, int h, int raw_w, int raw_h, int bpp) {}
 
@@ -174,15 +339,6 @@ static void show(int index, int w, int h, int src_y)
 
 static int dims_changed;
 
-static void request_flip(const struct pl_vout_frame *frame)
-{
-#ifdef PCSX_PENDING_FLIP
-    gpu_async_flip(&gpu, pl_rearmed_cbs.pl_vout_async, frame);
-#else
-    gpu_async_flip(&gpu, pl_rearmed_cbs.pl_vout_flip_async, frame);
-#endif
-}
-
 static void flip_frame(int index, const void *source, int offset, int bgr24,
         int x, int y, int w, int h, int out_w, int out_h)
 {
@@ -192,7 +348,7 @@ static void flip_frame(int index, const void *source, int offset, int bgr24,
         .frame = frame_count,
     };
     next_index = index;
-    request_flip(&frame);
+    async_flip(&frame);
 }
 
 /* A 480-line (interlaced) frame of a mode_w-wide mode: crop start VRAM
@@ -214,7 +370,7 @@ static void flip_ilace(int index, const struct ilace_case *c)
         .ilace_mode = c->mode, .field = c->field,
     };
     next_index = index;
-    request_flip(&frame);
+    async_flip(&frame);
 }
 
 /* VRAM row y (wrapping at 512) from byte x on, wrapping at the right edge */
@@ -392,6 +548,49 @@ static void check_interlace(void)
             }
         }
     printf("interlace cases %u\n", ilace_cases);
+    /* Bob fields that other hardware converts end after flip() returns
+       (pending); a finish that fails leaves the rows to the CPU, with the
+       same picture. */
+    assert(pending_flips > 0 && hw_starts == pending_flips && hw_finishes == hw_starts);
+    uint32_t pendings = pending_flips;
+    hw_finish_ok = false;
+    for (int d = 0; d < 2; d++)
+        for (int y = 0; y < 2; y++)
+            for (int field = 0; field < 2; field++)
+                for (unsigned si = 0; si < 6; si++)
+                {
+                    static const int starts[] = {0, 1, 300, 301, 510, 511};
+                    struct ilace_case c = {starts[si], 0, y, 301, 640, 480, d, false,
+                        PCSX_INTERLACE_BOB, field, 0, 640, 640};
+                    check_ilace(&c, true);
+                }
+    hw_finish_ok = true;
+    assert(pending_flips > pendings && hw_finishes == hw_starts && !hw_running);
+    /* A start that fails: the CPU converts, no second transfer. 368 wide, so
+       the rows reach the start (no shrink). With the helper the GPU thread's
+       finish comes before the helper ran and waits for it. */
+    uint32_t calls = hw_calls, started = hw_starts;
+    unsigned early = early_finishes;
+    pendings = pending_flips;
+    hw_start_ok = false;
+    for (int field = 0; field < 2; field++)
+    {
+        bool gated = helper && pending_helper_expected();
+        __atomic_store_n(&finish_waits, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gate_start, gated, __ATOMIC_RELEASE);
+        struct ilace_case c = {0, 0, 0, 301, 368, 480, false, false, PCSX_INTERLACE_BOB, field,
+            0, 368, 368};
+        check_ilace(&c, true);
+        __atomic_store_n(&gate_start, false, __ATOMIC_RELEASE);
+    }
+    hw_start_ok = true;
+    bool gated = helper && pending_helper_expected();
+    assert(early_finishes == early + (gated ? 2 : 0));
+    assert(hw_starts == started && (gated ? pending_flips == pendings + 2 : 1));
+    assert(hw_calls == calls);
+
+    printf("pending Bob fields %u, %u with a failed finish\n", pending_flips,
+            pending_flips - pendings);
     /* The full-width shrink of both widths and depths */
     for (int i = 0; i < 4; i++)
         assert(ilace_full[i >> 1][i & 1]);
@@ -437,7 +636,8 @@ int main(void)
     pl_rearmed_cbs.gpu_frame_count = &frame_count;
     pl_rearmed_cbs.pl_vout_set_mode = set_mode;
     pcsx_vout_init();
-    assert(pcsx_vout_async());
+    assert(pcsx_vout_async() && pl_rearmed_cbs.pl_vout_async);
+    printf("flip helper %s\n", helper ? "on" : "off");
     vout_set_config(&pl_rearmed_cbs);
     gpu.vram = vram;
     gpu.async = (struct psx_gpu_async *)&gpu;
@@ -615,7 +815,17 @@ int main(void)
     run_frames(WINDOW + 1, 0, 3000);
     assert(!prefetch_on);
 
+    /* Not GPU-limited: no helper job */
     check_interlace();
+    assert(!helper_jobs);
+    /* GPU-limited (the prefetch flag, pinned): pending Bob fields go to the
+       helper when there is one */
+    pins[PCSX_RULE_PREFETCH] = 1;
+    uint32_t backs = hw_write_backs;
+    check_interlace();
+    assert(helper ? helper_jobs > 0 && hw_write_backs > backs : !helper_jobs);
+    printf("helper jobs %u\n", helper_jobs);
+    pins[PCSX_RULE_PREFETCH] = -1;
     puts("vout OK");
     return 0;
 }

@@ -14,10 +14,20 @@ HEADERS = {
         "#define CONFIG_PCSX_VIDEO_OUTPUT 1\n",
     "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_ERR_INVALID_ARG 0x102\n",
     "esp_cpu.h": "",
-    "esp_log.h": "#define ESP_LOGI(...) ((void)0)\n",
+    "esp_log.h": "#define ESP_LOGI(...) ((void)0)\n#define ESP_LOGW(...) ((void)0)\n",
     "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",
-    "freertos/FreeRTOS.h": "",
-    "freertos/task.h": "",
+    # tasks, notifications and binary semaphores of vout_test.c (pthreads)
+    "freertos/FreeRTOS.h": "#include <stdint.h>\ntypedef int BaseType_t;\ntypedef unsigned UBaseType_t;\n"
+        "typedef uint32_t TickType_t;\n#define pdTRUE 1\n#define pdFALSE 0\n#define pdPASS 1\n"
+        "#define portMAX_DELAY 0xffffffffu\n#define tskIDLE_PRIORITY 0\n",
+    "freertos/task.h": "#include \"freertos/FreeRTOS.h\"\ntypedef void *TaskHandle_t;\n"
+        "BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *name, uint32_t stack,\n"
+        "    void *arg, UBaseType_t prio, TaskHandle_t *out, BaseType_t core);\n"
+        "void xTaskNotifyGive(TaskHandle_t t);\nuint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t ticks);\n",
+    "freertos/semphr.h": "#include \"freertos/FreeRTOS.h\"\ntypedef void *SemaphoreHandle_t;\n"
+        "SemaphoreHandle_t xSemaphoreCreateBinary(void);\n"
+        "BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t ticks);\n"
+        "BaseType_t xSemaphoreGive(SemaphoreHandle_t s);\nvoid vSemaphoreDelete(SemaphoreHandle_t s);\n",
     "esp_timer.h": "#include <stdint.h>\nextern int64_t mock_time;\n"
         "static inline int64_t esp_timer_get_time(void) { return mock_time; }\n",
 }
@@ -32,12 +42,9 @@ class VoutTest(unittest.TestCase):
                 (root / name).parent.mkdir(exist_ok=True)
                 (root / name).write_text("#pragma once\n" + text)
             binary = root / "test"
-            header = REPO / "components/pcsx/core/frontend/plugin_lib.h"
-            if "struct pl_vout_async {" in header.read_text():
-                defines = (*defines, "-DPCSX_PENDING_FLIP")
             build = subprocess.run([
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                "-Wno-unused-parameter", "-fsanitize=address,undefined", "-g",
+                "-Wno-unused-parameter", "-fsanitize=address,undefined", "-g", "-pthread",
                 "-I" + str(root), "-I" + str(REPO / "main"),
                 "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
                 "-I" + str(REPO / "components/p4_shared/include"),
@@ -56,10 +63,21 @@ class VoutTest(unittest.TestCase):
             return result.stdout
 
     def test_conversion_layout(self):
-        # Plain 1024-halfword rows, as vout_test.c lays out VRAM
-        self.build_and_run("vout_test.c", "components/pcsx/core/frontend/cspace.c",
+        # Plain 1024-halfword rows, as vout_test.c lays out VRAM; pending Bob
+        # fields through the CPU0 flip helper (a second thread)
+        out = self.build_and_run("vout_test.c", "components/pcsx/core/frontend/cspace.c",
             "components/pcsx/cspace/cspace_rgb565.c", "main/pcsx_gpu_limit.c",
             defines=("-DCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=1", "-DPCSX_VRAM_STRIDE=1024"))
+        self.assertIn("flip helper on", out)
+
+    def test_conversion_layout_without_helper(self):
+        # The same when the helper task cannot be created: the GPU thread
+        # starts and finishes the convert itself
+        out = self.build_and_run("vout_test.c", "components/pcsx/core/frontend/cspace.c",
+            "components/pcsx/cspace/cspace_rgb565.c", "main/pcsx_gpu_limit.c",
+            defines=("-DCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=1", "-DPCSX_VRAM_STRIDE=1024",
+                     "-DVOUT_TEST_NO_HELPER=1"))
+        self.assertIn("flip helper off", out)
 
     def rows_hash(self, stride):
         defines = ["-DCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=1", "-DPCSX_VRAM_STRIDE=%d" % stride]

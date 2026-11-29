@@ -220,6 +220,12 @@ esptool --chip esp32p4 -p PORT write-flash \
       24-bit frames, the 640 and 512 to 320 picks, odd widths and rows that
       wrap at the right edge of VRAM stay on the CPU, and so does every frame
       when the check against the CPU convert at the first frame fails.
+    - A Bob field converted that way does not stop the GPU thread: while the
+      DMA reads the rows of the field just drawn, the thread goes on with the
+      polygons of the next field (rows of the other parity only), drawing
+      state commands and the next field change. Any other command, an empty
+      queue or the end of the DMA ends the frame first; the emulator's waits
+      and the queue position see the frame as not yet converted until then.
   - CPU1 use includes the renderer, frame conversion, LCD task and other tasks.
 - Status overlay: the PPA shows the game at half brightness in the top and
   bottom 15-row bars. Text has a one-pixel shadow.

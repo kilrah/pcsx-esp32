@@ -24,6 +24,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "plugin_lib.h"
 
@@ -323,14 +324,58 @@ static void ilace_put(uint16_t *out, const struct pl_vout_frame *frame, int k, i
     blit(out, ilace_modes[slot], out_w);
 }
 
+/* A Bob field whose convert by other hardware goes on after flip() returns:
+   the GPU thread draws the other field meanwhile and calls
+   flip_finish(). The buffer stays acquired; the rows are kept for the CPU
+   convert if the transfer fails. Times are those of convert_frame(). */
+static struct
+{
+    bool on;
+    struct pl_vout_frame frame;
+    uint8_t *pixels;
+    size_t pitch;
+    int index, out_w, out_h, r0, rows, k0;
+    unsigned phase;
+    int64_t start, blit;
+    uint32_t convert_us, blit_us, run_us;
+    /* the start, the wait and the submit go to the helper on CPU0 */
+    bool helper;
+    uint8_t *dst;
+    unsigned offset, stride;
+    int w;
+} pending;
+
+/* The flip helper on CPU0, used while the GPU thread limits the frame (the
+   flag of the VRAM prefetch rule): for a pending Bob field the GPU thread
+   writes back the VRAM rows and posts the job; the helper invalidates the
+   output rows, starts the convert, waits for its end, settles the output
+   rows and submits the frame, while the GPU thread draws the other field.
+   The VRAM write-back stays on the GPU thread: it covers one range with
+   the other field's rows, which the GPU thread writes meanwhile.
+   Order: the GPU thread fills pending and posts (job JOB_QUEUED, release);
+   the helper sets JOB_OK or JOB_FAIL (release) after all its work and gives
+   helper_end; the GPU thread reads results only after that (acquire). On
+   JOB_FAIL the GPU thread converts the rows (its line buffers) and submits.
+   Without the helper (one core, task not created) the GPU thread does it
+   all. From the post to the end the helper is the only caller of the board
+   convert. */
+enum { JOB_NONE, JOB_QUEUED, JOB_OK, JOB_FAIL };
+static TaskHandle_t helper;
+static SemaphoreHandle_t helper_end;
+static int job;
+static uint32_t job_dma_us, job_busy_us;
+static int64_t job_posted, job_done;
+
 /* 480-line frames shown with half the lines: one field (Discard: the even
    VRAM rows; Bob: the rows of frame->field) or, for Progressive, each pair
    of display rows averaged. Crop row k (VRAM row y0 + k) is display row
    frame->y + k and goes to output row (frame->y + k) / 2; only the rows of
    ilace_rows() are written. Returns the display parity of the rows shown
-   (one field only), for the board's placement. */
+   (one field only), for the board's placement. With overlap a Bob field
+   for other hardware only starts its convert (pending.on is set then, with
+   the rows for the CPU). */
 static unsigned convert_ilace(uint8_t *dest, size_t pitch, const struct pl_vout_frame *frame,
-        int out_w, int out_h)
+        int out_w, int out_h, bool overlap)
 {
     static EXT_RAM_BSS_ATTR uint16_t first[640], second[640];
     const int row = PCSX_VRAM_ROW * 2;
@@ -366,10 +411,37 @@ static unsigned convert_ilace(uint8_t *dest, size_t pitch, const struct pl_vout_
     int w = frame->w < out_w - x ? frame->w : out_w - x;
     /* 15-bit rows that do not wrap at the right edge and need no shrink:
        other hardware first */
-    bool hw = rows > 0 && pick_blit(frame, out_w) == bgr555_to_rgb565
-            && x_bytes + w * 2 <= 2048
-            && pcsx_board_convert_bgr555(dest + r0 * pitch + x * 2, pitch, frame->vram,
-                    ((y0 + k0) & 511) * row + x_bytes, 2 * row, w, rows);
+    bool fits = rows > 0 && pick_blit(frame, out_w) == bgr555_to_rgb565
+            && x_bytes + w * 2 <= 2048;
+    uint8_t *start = dest + r0 * pitch + x * 2;
+    unsigned offset = ((y0 + k0) & 511) * row + x_bytes;
+    bool hw;
+    /* A start that fails leaves the rows to the CPU, as the one-step convert */
+    if (fits && overlap && frame->ilace_mode == PCSX_INTERLACE_BOB)
+    {
+        pending.helper = helper && vram_prefetch
+                && pcsx_board_convert_write_back(frame->vram, offset, 2 * row, w, rows);
+        if (pending.helper)
+        {
+            pending.dst = start;
+            pending.offset = offset;
+            pending.stride = 2 * row;
+            pending.w = w;
+        }
+        if (pending.helper
+                || pcsx_board_convert_start(start, pitch, frame->vram, offset, 2 * row, w, rows))
+        {
+            pending.on = true;
+            pending.r0 = r0;
+            pending.rows = rows;
+            pending.k0 = k0;
+            return (frame->y + k0) & 1;
+        }
+        hw = false;
+    }
+    else
+        hw = fits && pcsx_board_convert_bgr555(start, pitch, frame->vram, offset, 2 * row, w,
+                rows);
     pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT_HW, hw);
     for (int i = 0; !hw && i < rows; i++)
         ilace_put((uint16_t *)(dest + (r0 + i) * pitch), frame, k0 + 2 * i, out_w, 0);
@@ -398,7 +470,30 @@ static bool discard_even(const struct pl_vout_frame *frame, int out_w, int out_h
     return even->h >= out_h * 3 / 2;
 }
 
-static void convert_frame(const struct pl_vout_frame *frame)
+/* The end of a frame: the log of a size change, the submit and the count */
+static void frame_end(const struct pl_vout_frame *frame, int index, int out_w, int out_h,
+        size_t pitch, unsigned phase)
+{
+    unsigned width = __atomic_load_n(&last_width, __ATOMIC_RELAXED);
+    unsigned height = __atomic_load_n(&last_height, __ATOMIC_RELAXED);
+    if (width != (unsigned)out_w || height != (unsigned)out_h)
+    {
+        if (pcsx_profile_quiet())
+            pcsx_profile_skip_log();
+        else
+            ESP_LOGI("pcsx", "Video: %dx%d RGB565 on the GPU thread", out_w, out_h);
+        __atomic_store_n(&last_width, out_w, __ATOMIC_RELAXED);
+        __atomic_store_n(&last_height, out_h, __ATOMIC_RELAXED);
+    }
+    /* Bob: odd display rows are placed one panel row lower. */
+    pcsx_board_frame_submit(index, out_w, out_h, pitch, frame->frame,
+            frame->ilace_mode == PCSX_INTERLACE_BOB ? phase : 0);
+    __atomic_fetch_add(&converted, 1, __ATOMIC_RELAXED);
+}
+
+/* Returns 0 when the frame is done, else 1 + the parity of the VRAM rows
+   its convert still reads (pending). */
+static int convert_frame(const struct pl_vout_frame *frame)
 {
     int64_t start = esp_timer_get_time();
     int out_w, out_h;
@@ -412,7 +507,7 @@ static void convert_frame(const struct pl_vout_frame *frame)
     pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT_AGE, pcsx_profile_output_age(frame->frame));
     int index = pcsx_board_frame_acquire(out_w, out_h, &pixels, &pitch);
     if (index < 0)
-        return;
+        return 0;
     pcsx_profile_output(PCSX_PROFILE_OUT_WAIT, esp_timer_get_time() - start);
     /* dims_changed is set whenever the game writes the display range, often
        every frame; the layout of each buffer shows real changes. */
@@ -454,50 +549,142 @@ static void convert_frame(const struct pl_vout_frame *frame)
         int64_t blit = esp_timer_get_time();
         /* one convert() call, inlined as before */
         if (halved && !discard)
-            phase = convert_ilace(pixels, pitch, frame, out_w, out_h);
+            phase = convert_ilace(pixels, pitch, frame, out_w, out_h, true);
         else
             convert(pixels, pitch, discard ? &even : frame, out_w, out_h);
-        uint32_t elapsed = esp_timer_get_time() - blit;
+        int64_t now = esp_timer_get_time();
+        uint32_t elapsed = now - blit;
         others = other_time() - others;
+        uint32_t run = elapsed > others ? elapsed - others : 0;
+        if (pending.on)
+        {
+            /* the rest at flip_finish() */
+            pending.frame = *frame;
+            pending.pixels = pixels;
+            pending.pitch = pitch;
+            pending.index = index;
+            pending.out_w = out_w;
+            pending.out_h = out_h;
+            pending.phase = phase;
+            pending.start = start;
+            pending.blit = blit;
+            pending.convert_us = now - start;
+            pending.blit_us = elapsed;
+            pending.run_us = run;
+            if (pending.helper)
+            {
+                job_posted = esp_timer_get_time();
+                __atomic_store_n(&job, JOB_QUEUED, __ATOMIC_RELEASE);
+                xTaskNotifyGive(helper);
+            }
+            return 1 + ((frame->vram_offset / (PCSX_VRAM_ROW * 2) + pending.k0) & 1);
+        }
         pcsx_profile_output(PCSX_PROFILE_OUT_BLIT, elapsed);
-        pcsx_profile_output(PCSX_PROFILE_OUT_BLIT_RUN, elapsed > others ? elapsed - others : 0);
+        pcsx_profile_output(PCSX_PROFILE_OUT_BLIT_RUN, run);
     }
     else if (index < LAYOUTS)
         memset(&drawn[index], 0xff, sizeof(drawn[index]));
 
-    unsigned width = __atomic_load_n(&last_width, __ATOMIC_RELAXED);
-    unsigned height = __atomic_load_n(&last_height, __ATOMIC_RELAXED);
-    if (width != (unsigned)out_w || height != (unsigned)out_h)
-    {
-        if (pcsx_profile_quiet())
-            pcsx_profile_skip_log();
-        else
-            ESP_LOGI("pcsx", "Video: %dx%d RGB565 on the GPU thread", out_w, out_h);
-        __atomic_store_n(&last_width, out_w, __ATOMIC_RELAXED);
-        __atomic_store_n(&last_height, out_h, __ATOMIC_RELAXED);
-    }
-    /* Bob: odd display rows are placed one panel row lower. */
-    pcsx_board_frame_submit(index, out_w, out_h, pitch, frame->frame,
-            frame->ilace_mode == PCSX_INTERLACE_BOB ? phase : 0);
-    __atomic_fetch_add(&converted, 1, __ATOMIC_RELAXED);
+    frame_end(frame, index, out_w, out_h, pitch, phase);
     pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT, esp_timer_get_time() - start);
-}
-
-static void flip(const struct pl_vout_frame *frame)
-{
-    convert_frame(frame);
-    __atomic_fetch_add(&retired, 1, __ATOMIC_RELEASE);
-}
-
-#ifdef PCSX_PENDING_FLIP
-static int flip_complete(const struct pl_vout_frame *frame)
-{
-    flip(frame);
     return 0;
 }
 
-static const struct pl_vout_async flip_ops = {flip_complete, NULL, NULL};
-#endif
+static int flip(const struct pl_vout_frame *frame)
+{
+    int ret = convert_frame(frame);
+
+    if (!ret)
+        __atomic_fetch_add(&retired, 1, __ATOMIC_RELEASE);
+    return ret;
+}
+
+static int flip_done(void)
+{
+    if (pending.helper)
+        return __atomic_load_n(&job, __ATOMIC_ACQUIRE) >= JOB_OK;
+    return pcsx_board_convert_done();
+}
+
+/* The helper's part of a pending field (see helper): its busy time leaves
+   out the wait for the transfer. */
+static void helper_main(void *arg)
+{
+    for (;;)
+    {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (__atomic_load_n(&job, __ATOMIC_ACQUIRE) != JOB_QUEUED)
+            continue;
+        int64_t start = esp_timer_get_time();
+        uint32_t dma_us = 0;
+        bool hw = pcsx_board_convert_start_clean(pending.dst, pending.pitch, pending.frame.vram,
+                pending.offset, pending.stride, pending.w, pending.rows);
+        int64_t started = esp_timer_get_time();
+        if (hw)
+            hw = pcsx_board_convert_finish(&dma_us);
+        int64_t settled = esp_timer_get_time();
+        if (hw)
+            frame_end(&pending.frame, pending.index, pending.out_w, pending.out_h, pending.pitch,
+                    pending.phase);
+        job_dma_us = dma_us;
+        job_done = esp_timer_get_time();
+        job_busy_us = (started - start) + (job_done - settled);
+        __atomic_store_n(&job, hw ? JOB_OK : JOB_FAIL, __ATOMIC_RELEASE);
+        xSemaphoreGive(helper_end);
+    }
+}
+
+/* The end of a pending frame: the transfer, else the CPU convert of its rows,
+   then as convert_frame(). Times exclude the drawing meanwhile. */
+static void flip_finish(enum pl_vout_end end, unsigned cmds, unsigned words)
+{
+    const struct pl_vout_frame *frame = &pending.frame;
+    uint32_t others = other_time(), dma_us;
+    int64_t start = esp_timer_get_time(), called = start;
+    bool hw;
+    if (pending.helper)
+    {
+        xSemaphoreTake(helper_end, portMAX_DELAY);
+        hw = __atomic_load_n(&job, __ATOMIC_ACQUIRE) == JOB_OK;
+        dma_us = job_dma_us;
+        int64_t got = esp_timer_get_time();
+        pcsx_profile_output(PCSX_PROFILE_OUT_FLIP_HELPER, job_busy_us);
+        pcsx_profile_output(PCSX_PROFILE_OUT_FLIP_HELPER_SPAN, job_done - job_posted);
+        pcsx_profile_output(PCSX_PROFILE_OUT_FLIP_HELPER_WAIT, got - called);
+        __atomic_store_n(&job, JOB_NONE, __ATOMIC_RELAXED);
+        /* the wait for the helper is not convert time */
+        start = esp_timer_get_time();
+        others = other_time();
+    }
+    else
+        hw = pcsx_board_convert_finish(&dma_us);
+
+    pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT_HW, hw);
+    for (int i = 0; !hw && i < pending.rows; i++)
+        ilace_put((uint16_t *)(pending.pixels + (pending.r0 + i) * pending.pitch), frame,
+                pending.k0 + 2 * i, pending.out_w, 0);
+    int64_t now = esp_timer_get_time();
+    uint32_t elapsed = now - start;
+    others = other_time() - others;
+    pcsx_profile_output(PCSX_PROFILE_OUT_BLIT, pending.blit_us + elapsed);
+    pcsx_profile_output(PCSX_PROFILE_OUT_BLIT_RUN,
+            pending.run_us + (elapsed > others ? elapsed - others : 0));
+    pcsx_profile_output(PCSX_PROFILE_OUT_OVERLAP, called - pending.blit - pending.blit_us);
+    pcsx_profile_output(PCSX_PROFILE_OUT_OVERLAP_END + end, 1);
+    pcsx_profile_output(PCSX_PROFILE_OUT_OVERLAP_CMDS, cmds);
+    pcsx_profile_output(PCSX_PROFILE_OUT_OVERLAP_WORDS, words);
+    if (hw)
+        pcsx_profile_output(PCSX_PROFILE_OUT_OVERLAP_DMA, dma_us);
+    pending.on = false;
+    /* the helper submitted the frame it converted */
+    if (!pending.helper || !hw)
+        frame_end(frame, pending.index, pending.out_w, pending.out_h, pending.pitch, pending.phase);
+    pcsx_profile_output(PCSX_PROFILE_OUT_CONVERT, pending.convert_us + (esp_timer_get_time() - start));
+    __atomic_fetch_add(&retired, 1, __ATOMIC_RELEASE);
+}
+
+_Static_assert(PL_VOUT_ENDS == PCSX_PROFILE_OVERLAP_ENDS, "one profile output per end");
+static const struct pl_vout_async async_ops = {flip, flip_done, flip_finish};
 
 #endif
 
@@ -506,10 +693,23 @@ void pcsx_vout_init(void)
 #if CONFIG_PCSX_GPU_THREAD_VOUT && CONFIG_PCSX_VIDEO_RGB565 && CONFIG_PCSX_VIDEO_OUTPUT
     /* Crosshairs are not drawn; the frontend keeps them disabled. */
     enabled = pcsx_board_frame_output();
-#ifdef PCSX_PENDING_FLIP
-    pl_rearmed_cbs.pl_vout_async = enabled ? &flip_ops : NULL;
-#else
-    pl_rearmed_cbs.pl_vout_flip_async = enabled ? flip : NULL;
+    pl_rearmed_cbs.pl_vout_async = enabled ? &async_ops : NULL;
+#if !CONFIG_FREERTOS_UNICORE
+    /* Above the LCD workers' CPU0 task (4), with the output task (5); the
+       stack is internal, as the task runs cache maintenance. */
+    if (enabled && !helper)
+    {
+        helper_end = xSemaphoreCreateBinary();
+        if (!helper_end || xTaskCreatePinnedToCore(helper_main, "pcsx_flip", 3072, NULL,
+                tskIDLE_PRIORITY + 5, &helper, 0) != pdPASS)
+        {
+            if (helper_end)
+                vSemaphoreDelete(helper_end);
+            helper_end = NULL;
+            helper = NULL;
+            ESP_LOGW("pcsx", "No flip helper on CPU0: fields convert on the GPU thread");
+        }
+    }
 #endif
 #endif
 }

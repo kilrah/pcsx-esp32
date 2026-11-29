@@ -301,6 +301,8 @@ int main(void)
             memcpy(mem, old, sizeof(old));
             set_field(GPU_ILACE_PROGRESSIVE, src_y, d, 0);
             draw(list, len);
+            if (renderer_ilace_rows() != -1 && bad++ < 10)
+                printf("BAD progressive case %d: rows %d\n", n, renderer_ilace_rows());
             memcpy(prog, mem, sizeof(prog));
             memcpy(mem, old, sizeof(old));
             set_field(mode, src_y, d, 0);
@@ -308,6 +310,11 @@ int main(void)
             draw(list, len);
             HOOK(0, 0, 0);
             check_rows(weave ? "weave" : "bob", n, weave && dfe ? 0 : 1, p);
+            /* the rows the GPU thread lets draw during conversion: the
+               kept parity, none without the filter */
+            if (renderer_ilace_rows() != (weave && dfe ? -1 : p) && bad++ < 10)
+                printf("BAD %s case %d: rows %d, kept parity %d\n", weave ? "weave" : "bob", n,
+                        renderer_ilace_rows(), weave && dfe ? -1 : p);
             crop++;
             weave_all += weave && dfe;
         }

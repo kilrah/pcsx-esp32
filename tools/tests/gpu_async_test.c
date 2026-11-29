@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -185,9 +186,43 @@ static uint32_t drawn[16384];
 static unsigned drawn_len;
 static uint32_t renderer_regs[8];
 
+/* Pending flip tests (test_pending*): what the GPU thread runs, in order.
+   Each entry is a kind in the top byte and a tag. */
+enum { EV_DRAW = 1, EV_COPY, EV_SCREEN, EV_UPLOAD, EV_FIELD, EV_FLIP, EV_FINISH };
+#define EVENTS 65536
+static uint32_t events[EVENTS];
+static atomic_uint nevents;
+static bool log_events;
+/* The pending flip, set by its flip and cleared by its finish (GPU thread) */
+static int pending_on = -1;
+/* renderer field state: rows drawn are of parity r_d in Bob 480i */
+static int r_mode = GPU_ILACE_PROGRESSIVE, r_i480, r_d;
+static unsigned bad_pending;
+
+static void event(unsigned kind, uint32_t tag)
+{
+    unsigned n = atomic_fetch_add(&nevents, 1);
+    assert(n < EVENTS);
+    events[n] = kind << 24 | (tag & 0xffffff);
+}
+
+static void bad(const char *what)
+{
+    if (bad_pending++ < 10)
+        printf("BAD %s\n", what);
+}
+
 void SysPrintf(const char *fmt, ...) {}
 void renderer_flush_queues(void) {}
-void renderer_update_caches(int x, int y, int w, int h, int changed) {}
+void renderer_update_caches(int x, int y, int w, int h, int changed)
+{
+    if (log_events)
+    {
+        if (pending_on >= 0)
+            bad("upload while pending");
+        event(EV_UPLOAD, x);
+    }
+}
 void renderer_sync_ecmds(uint32_t *regs) { memcpy(renderer_regs, regs, sizeof(renderer_regs)); }
 
 int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *regs,
@@ -214,6 +249,18 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *regs,
         {
             renderer_regs[cmd & 7] = regs[cmd & 7] = list[pos++];
         }
+        else if (cmd == 1)
+            pos++;
+        else if (cmd >= 0x20 && cmd < 0x80 && log_events)
+        {
+            int n = 1 + cmd_lengths[cmd];
+            assert(pos + n <= count);
+            if (pending_on >= 0 && (cmd >= 0x40 || renderer_ilace_rows() < 0
+                    || renderer_ilace_rows() == pending_on))
+                bad("drawing over the rows of a pending convert");
+            event(EV_DRAW, list[pos]);
+            pos += n;
+        }
         else if (cmd >= 0x20 && cmd < 0x80)
         {
             int n = 1 + cmd_lengths[cmd];
@@ -230,6 +277,13 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *regs,
 
 void renderer_notify_screen_change(const struct psx_gpu_screen *screen)
 {
+    if (log_events)
+    {
+        if (pending_on >= 0)
+            bad("screen change while pending");
+        event(EV_SCREEN, screen->x);
+        return;
+    }
     assert(screen->hres == 368 && screen->src_x == 32);
     assert(rendered == expected);
     screen_count++;
@@ -241,12 +295,21 @@ void renderer_set_interlace(int enable, int odd)
     interlace_count++;
 }
 
-void renderer_set_field(int mode, int i480, int d, int reset) {}
+void renderer_set_field(int mode, int i480, int d, int reset)
+{
+    if (log_events)
+    {
+        if (pending_on >= 0 && (reset || mode != GPU_ILACE_BOB || !i480))
+            bad("field command with a reset or another mode while pending");
+        event(EV_FIELD, d);
+    }
+    r_mode = mode, r_i480 = i480, r_d = d;
+}
 int renderer_get_field(void) { return 0; }
-
-#ifdef PCSX_PENDING_FLIP
-int renderer_ilace_rows(void) { return -1; }
-#endif
+int renderer_ilace_rows(void)
+{
+    return r_mode == GPU_ILACE_BOB && r_i480 ? r_d & 1 : -1;
+}
 
 int vout_update(struct psx_gpu *g, int x, int y)
 {
@@ -256,7 +319,14 @@ int vout_update(struct psx_gpu *g, int x, int y)
 }
 
 int do_vram_copy_pre(struct psx_gpu *g, const uint32_t *p, int *cycles) { abort(); }
-int do_vram_copy(uint16_t *v, const uint32_t *regs, const uint32_t *p) { abort(); }
+int do_vram_copy(uint16_t *v, const uint32_t *regs, const uint32_t *p)
+{
+    assert(log_events);
+    if (pending_on >= 0)
+        bad("copy while pending");
+    event(EV_COPY, p[0]);
+    return 4;
+}
 void cpy_mask(uint16_t *dst, const uint16_t *src, int len, uint32_t r6) { abort(); }
 
 static void setup(void)
@@ -337,25 +407,15 @@ static void test_screen(void)
 
 static unsigned flip_seen[4], flip_count;
 
-static void record_flip(const struct pl_vout_frame *frame)
+static int record_flip(const struct pl_vout_frame *frame)
 {
     /* Runs on the GPU thread after the drawing queued before it. */
     assert(mock_core == 1 && flip_count < 4);
     assert(frame->frame == flip_count + 10 && frame->vram_offset == 0x1234);
     flip_seen[flip_count++] = rendered;
-}
-
-#ifdef PCSX_PENDING_FLIP
-static int record_flip_complete(const struct pl_vout_frame *frame)
-{
-    record_flip(frame);
     return 0;
 }
-static const struct pl_vout_async record_flip_ops = { record_flip_complete, NULL, NULL };
-#define RECORD_FLIP_CALLBACK (&record_flip_ops)
-#else
-#define RECORD_FLIP_CALLBACK record_flip
-#endif
+static const struct pl_vout_async record_ops = {record_flip, NULL, NULL};
 
 static void test_flip(void)
 {
@@ -365,7 +425,7 @@ static void test_flip(void)
         assert(enqueue());
         assert(enqueue());
         struct pl_vout_frame frame = {vram, 0x1234, 0, 0, 0, 320, 240, 0, 320, 240, 320, 0, i + 10, 0, 0, 0};
-        gpu_async_flip(&gpu, RECORD_FLIP_CALLBACK, &frame);
+        gpu_async_flip(&gpu, &record_ops, &frame);
     }
     check_idle();
     for (unsigned i = 0; i < 4; i++)
@@ -376,7 +436,7 @@ static void test_flip(void)
     flip_count = 0;
     unsigned before = expected;
     struct pl_vout_frame frame = {vram, 0x1234, 0, 0, 0, 320, 240, 0, 320, 240, 320, 0, 10, 0, 0, 0};
-    gpu_async_flip(&gpu, RECORD_FLIP_CALLBACK, &frame);
+    gpu_async_flip(&gpu, &record_ops, &frame);
     check_idle();
     assert(flip_count == 1 && flip_seen[0] == before);
     gpu_async_stop(&gpu);
@@ -384,28 +444,18 @@ static void test_flip(void)
 
 static atomic_int flip_hold, flip_entered, third_done;
 
-static void hold_flip(const struct pl_vout_frame *frame)
+static int hold_flip(const struct pl_vout_frame *frame)
 {
     atomic_fetch_add(&flip_entered, 1);
     while (atomic_load(&flip_hold)) {}
-}
-
-#ifdef PCSX_PENDING_FLIP
-static int hold_flip_complete(const struct pl_vout_frame *frame)
-{
-    hold_flip(frame);
     return 0;
 }
-static const struct pl_vout_async hold_flip_ops = { hold_flip_complete, NULL, NULL };
-#define HOLD_FLIP_CALLBACK (&hold_flip_ops)
-#else
-#define HOLD_FLIP_CALLBACK hold_flip
-#endif
+static const struct pl_vout_async hold_ops = {hold_flip, NULL, NULL};
 
 static void *third_flip(void *arg)
 {
     struct pl_vout_frame frame = {0};
-    gpu_async_flip(&gpu, HOLD_FLIP_CALLBACK, &frame);
+    gpu_async_flip(&gpu, &hold_ops, &frame);
     atomic_store(&third_done, 1);
     return NULL;
 }
@@ -419,8 +469,8 @@ static void test_flip_limit(void)
 
     setup();
     atomic_store(&flip_hold, 1);
-    gpu_async_flip(&gpu, HOLD_FLIP_CALLBACK, &frame);
-    gpu_async_flip(&gpu, HOLD_FLIP_CALLBACK, &frame);
+    gpu_async_flip(&gpu, &hold_ops, &frame);
+    gpu_async_flip(&gpu, &hold_ops, &frame);
     while (!atomic_load(&flip_entered)) {}
     assert(!pthread_create(&thread, NULL, third_flip, NULL));
     nanosleep(&pause, NULL);
@@ -874,8 +924,539 @@ static void test_yield(void)
     slock_free(test_lock);
 }
 
+/* Flips whose convert goes on after the flip (pl_vout_async.flip returns
+   1 + the parity it reads). Frame fields: frame = flip number, x = the
+   return value, y = microseconds until done() (-1: done_flag decides). */
+#define FLIP_WORDS (sizeof(struct cmd_flip) / 4)
+#define FLIPS_MAX 65536
+static uint32_t flip_pos[FLIPS_MAX];
+static unsigned flips_queued, pendings_queued, finishes;
+static atomic_int done_flag, finish_hold, finish_entered;
+/* done() true from its call number done_after on (0: done_flag decides) */
+static atomic_int done_after;
+/* flips_queued when the queue was set up */
+static unsigned flip_base;
+static int64_t done_at;
+static int pending_tag;
+static struct { int end; unsigned cmds, words; } last_finish;
+static uint32_t expect[EVENTS];
+static unsigned nexpect, tags;
+
+static int pend_flip(const struct pl_vout_frame *frame)
+{
+    if (pending_on >= 0)
+        bad("flip while a flip is pending");
+    event(EV_FLIP, frame->frame);
+    if (!frame->x)
+        return 0;
+    pending_on = (frame->x - 1) & 1;
+    pending_tag = frame->frame;
+    done_at = frame->y >= 0 ? esp_timer_get_time() + frame->y : -1;
+    return frame->x;
+}
+
+static int pend_done(void)
+{
+    if (pending_on < 0)
+        bad("done() without a pending flip");
+    if (done_at >= 0)
+        return esp_timer_get_time() >= done_at;
+    if (atomic_load(&done_after) > 0)
+        return atomic_fetch_sub(&done_after, 1) == 1;
+    return atomic_load(&done_flag);
+}
+
+static void pend_finish(enum pl_vout_end end, unsigned cmds, unsigned words)
+{
+    struct psx_gpu_async *agpu = gpu.async;
+
+    assert(mock_core == 1);
+    if (pending_on < 0)
+        bad("finish without a pending flip");
+    /* the flip is not published yet */
+    if ((int32_t)(RDPOS(agpu->pos_used) - __atomic_load_n(&flip_pos[pending_tag],
+            __ATOMIC_ACQUIRE)) > 0)
+        bad("pos_used past a pending flip");
+    if (__atomic_load_n(&agpu->flips_done, __ATOMIC_ACQUIRE) != pending_tag - flip_base)
+        bad("flips_done counts a pending flip");
+    if (RDPOS(agpu->idle))
+        bad("idle while a flip is pending");
+    last_finish.end = end;
+    last_finish.cmds = cmds;
+    last_finish.words = words;
+    finishes++;
+    event(EV_FINISH, end);
+    atomic_store(&finish_entered, 1);
+    while (atomic_load(&finish_hold))
+        sched_yield();
+    pending_on = -1;
+}
+
+static const struct pl_vout_async pend_ops = {pend_flip, pend_done, pend_finish};
+
+static void want(unsigned kind, uint32_t tag)
+{
+    assert(nexpect < EVENTS);
+    expect[nexpect++] = kind << 24 | (tag & 0xffffff);
+}
+
+static void put(const void *words, int n)
+{
+    do_add_with_wait(gpu.async, words, n);
+}
+
+static void q_draw(unsigned cmd)
+{
+    uint32_t c[12] = {cmd << 24 | ++tags};
+    put(c, 1 + cmd_lengths[cmd]);
+    want(EV_DRAW, tags);
+}
+
+static void q_copy(void)
+{
+    uint32_t c[4] = {0x80000000u | ++tags};
+    put(c, 4);
+    want(EV_COPY, 0x80000000u | tags);
+}
+
+static void q_state(void)
+{
+    uint32_t c[3] = {0xe1000000u | (tags & 0x1ff), 0x01000000u, 0};
+    put(c, 3);
+}
+
+static void q_field(int mode, int d, int reset)
+{
+    union cmd_set_field c = {{0}};
+    c.cmd = FAKECMD_SET_FIELD << 24;
+    c.mode = mode;
+    c.i480 = 1;
+    c.d = d;
+    c.reset = reset;
+    put(c.u32s, 5);
+    want(EV_FIELD, d);
+}
+
+static void q_screen(void)
+{
+    union cmd_screen_change c = {{0}};
+    c.cmd = FAKECMD_SCREEN_CHANGE << 24;
+    c.x = ++tags & 0x3ff;
+    put(c.u32s, 4);
+    want(EV_SCREEN, c.x);
+}
+
+static void q_upload(void)
+{
+    uint32_t c[4] = {0};
+    union cmd_dma_write *w = (void *)c;
+    w->cmd = FAKECMD_DMA_WRITE << 24;
+    w->x = ++tags & 0x3ff;
+    w->w = 2;
+    w->h = 1;
+    put(c, 4);
+    want(EV_UPLOAD, w->x);
+}
+
+/* ret: 0 done at once, else 1 + parity read; done_us as frame y. Without
+   kick the flip is queued as gpu_async_flip() does, without waking the
+   thread or waiting for the flip limit. */
+static void q_flip_kick(int ret, int done_us, bool kick)
+{
+    struct psx_gpu_async *agpu = gpu.async;
+    struct pl_vout_frame frame = {0};
+    uint32_t pos = agpu->pos_added;
+
+    assert(flips_queued < FLIPS_MAX);
+    if ((pos & AGPU_BUF_MASK) + FLIP_WORDS > AGPU_BUF_LEN)
+        pos += AGPU_BUF_LEN - (pos & AGPU_BUF_MASK);
+    __atomic_store_n(&flip_pos[flips_queued], pos, __ATOMIC_RELEASE);
+    frame.frame = flips_queued++;
+    frame.x = ret;
+    frame.y = done_us;
+    frame.ilace = 1;
+    frame.ilace_mode = GPU_ILACE_BOB;
+    want(EV_FLIP, frame.frame);
+    pendings_queued += ret != 0;
+    if (kick)
+    {
+        gpu_async_flip(&gpu, &pend_ops, &frame);
+        return;
+    }
+    struct cmd_flip cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd = FAKECMD_FLIP << 24;
+    cmd.ops = &pend_ops;
+    cmd.frame = frame;
+    put(&cmd, FLIP_WORDS);
+    agpu->flips_added++;
+}
+
+static void q_flip(int ret, int done_us)
+{
+    q_flip_kick(ret, done_us, true);
+}
+
+static void pend_reset(void)
+{
+    atomic_store(&nevents, 0);
+    nexpect = 0;
+}
+
+/* The thread ran what was queued, each once and in queue order; one finish
+   per pending flip */
+static void pend_check(const char *name)
+{
+    unsigned n = atomic_load(&nevents), j = 0;
+
+    gpu_async_sync(&gpu);
+    n = atomic_load(&nevents);
+    for (unsigned i = 0; i < n; i++)
+    {
+        if (events[i] >> 24 == EV_FINISH)
+            continue;
+        if (j >= nexpect || events[i] != expect[j])
+        {
+            printf("BAD %s: event %u is %08x, want %08x\n", name, j, events[i],
+                    j < nexpect ? expect[j] : 0);
+            bad_pending++;
+            break;
+        }
+        j++;
+    }
+    if (j != nexpect)
+    {
+        printf("BAD %s: %u of %u events\n", name, j, nexpect);
+        bad_pending++;
+    }
+    if (finishes != pendings_queued)
+    {
+        printf("BAD %s: %u finishes for %u pending flips\n", name, finishes, pendings_queued);
+        bad_pending++;
+    }
+    if (pending_on >= 0)
+        bad("a flip still pending after the sync");
+}
+
+static void wait_finish_entered(const char *name)
+{
+    int64_t until = esp_timer_get_time() + 2000000;
+    while (!atomic_load(&finish_entered))
+        if (esp_timer_get_time() > until)
+        {
+            printf("BAD %s: no finish\n", name);
+            abort();
+        }
+}
+
+enum after_kind
+{
+    AFTER_OTHER, AFTER_SAME, AFTER_NOFILTER, AFTER_RESET, AFTER_RECT, AFTER_LINE,
+    AFTER_FILL_LIKE, AFTER_COPY, AFTER_SCREEN, AFTER_UPLOAD, AFTER_FLIP, AFTER_EMPTY,
+    AFTER_DONE, AFTER_DONE_LATER,
+};
+
+/* Bob drawing parity 1 (field d 1); a flip whose convert reads parity 0;
+   then the field command of the next field and what 'after' says. The
+   finish is held to look at the state while the flip is pending. */
+static void pend_case(const char *name, enum after_kind after, int want_end, unsigned want_cmds)
+{
+    struct psx_gpu_async *agpu = gpu.async;
+
+    pend_reset();
+    q_field(GPU_ILACE_BOB, 0, 0);
+    q_draw(0x20);
+    gpu_async_sync(&gpu);
+    atomic_store(&finish_hold, 1);
+    atomic_store(&finish_entered, 0);
+    atomic_store(&done_flag, after == AFTER_DONE);
+    atomic_store(&done_after, after == AFTER_DONE_LATER ? 3 : 0);
+    unsigned flip = flips_queued;
+    q_flip_kick(1, -1, false);
+    q_field(GPU_ILACE_BOB, after == AFTER_SAME ? 0 : 1, 0);
+    switch (after)
+    {
+    case AFTER_OTHER:
+        q_draw(0x20); q_state(); q_draw(0x2c); q_draw(0x3c); q_draw(0x60); q_draw(0x24);
+        break;
+    case AFTER_SAME:
+        q_draw(0x24); q_draw(0x60);
+        break;
+    case AFTER_NOFILTER:
+        q_field(GPU_ILACE_PROGRESSIVE, 1, 0); q_draw(0x20);
+        break;
+    case AFTER_RESET:
+        q_draw(0x20); q_field(GPU_ILACE_BOB, 1, 1); q_draw(0x20);
+        break;
+    case AFTER_RECT:
+        q_draw(0x30); q_draw(0x64); q_draw(0x30);
+        break;
+    case AFTER_LINE:
+        q_draw(0x30); q_draw(0x40); q_draw(0x30);
+        break;
+    case AFTER_FILL_LIKE:
+        q_draw(0x30); q_draw(0x78); q_draw(0x30);
+        break;
+    case AFTER_COPY:
+        q_draw(0x30); q_copy(); q_draw(0x30);
+        break;
+    case AFTER_SCREEN:
+        q_draw(0x30); q_screen(); q_draw(0x30);
+        break;
+    case AFTER_UPLOAD:
+        q_draw(0x30); q_upload(); q_draw(0x30);
+        break;
+    case AFTER_FLIP:
+        q_draw(0x30); q_flip_kick(0, -1, false); q_draw(0x30);
+        break;
+    case AFTER_EMPTY:
+        q_draw(0x30); q_draw(0x38);
+        break;
+    case AFTER_DONE:
+        q_draw(0x30);
+        break;
+    case AFTER_DONE_LATER:
+        q_draw(0x30); q_draw(0x30); q_draw(0x30);
+        break;
+    }
+    run_thread(agpu);
+    wait_finish_entered(name);
+    /* the flip stays unpublished while its finish runs */
+    if ((int32_t)(RDPOS(agpu->pos_used) - flip_pos[flip]) > 0 ||
+            agpu->flips_done != flip - flip_base ||
+            RDPOS(agpu->idle))
+        bad("published while pending");
+    if (last_finish.end != want_end || last_finish.cmds != want_cmds)
+    {
+        printf("BAD %s: end %d cmds %u, want %d %u\n", name, last_finish.end,
+                last_finish.cmds, want_end, want_cmds);
+        bad_pending++;
+    }
+    atomic_store(&finish_hold, 0);
+    pend_check(name);
+}
+
+static void *release_later(void *arg)
+{
+    struct timespec pause = {0, 30 * 1000 * 1000};
+    nanosleep(&pause, NULL);
+    atomic_store((atomic_int *)arg, 0);
+    return NULL;
+}
+
+static atomic_int helper_done;
+
+static void *fill_queue(void *arg)
+{
+    /* more than the queue holds while the thread is in a finish */
+    for (unsigned i = 0; i < AGPU_BUF_LEN / 4 + 100; i++)
+        q_draw(0x20);
+    atomic_store(&helper_done, 1);
+    return NULL;
+}
+
+static void *third_pending_flip(void *arg)
+{
+    q_flip(0, -1);
+    atomic_store(&helper_done, 1);
+    return NULL;
+}
+
+/* A wait of CPU0 issued while a flip is pending ends after its finish. */
+static void pend_wait(const char *name, int kind)
+{
+    struct psx_gpu_async *agpu = gpu.async;
+    struct timespec pause = {0, 30 * 1000 * 1000};
+    pthread_t thread;
+
+    pend_reset();
+    q_field(GPU_ILACE_BOB, 0, 0);
+    gpu_async_sync(&gpu);
+    atomic_store(&finish_hold, 1);
+    atomic_store(&finish_entered, 0);
+    atomic_store(&done_flag, 0);
+    unsigned flip = flips_queued;
+    q_flip_kick(1, -1, false);
+    q_field(GPU_ILACE_BOB, 1, 0);
+    q_draw(0x20);
+    q_draw(0x60);
+    run_thread(agpu);
+    wait_finish_entered(name);
+    atomic_store(&helper_done, 0);
+    switch (kind)
+    {
+    case 0: /* full sync */
+        assert(!pthread_create(&thread, NULL, release_later, &finish_hold));
+        gpu_async_sync(&gpu);
+        if (atomic_load(&finish_hold))
+            bad("sync returned while pending");
+        pthread_join(thread, NULL);
+        break;
+    case 1: /* scanout target past the flip */
+        assert(!pthread_create(&thread, NULL, release_later, &finish_hold));
+        do_scanout_wait(&gpu, 1, flip_pos[flip] + FLIP_WORDS);
+        if (atomic_load(&finish_hold))
+            bad("target wait returned while pending");
+        pthread_join(thread, NULL);
+        break;
+    case 2: /* queue full */
+        assert(!pthread_create(&thread, NULL, fill_queue, NULL));
+        nanosleep(&pause, NULL);
+        if (atomic_load(&helper_done))
+            bad("queue full wait returned while pending");
+        atomic_store(&finish_hold, 0);
+        pthread_join(thread, NULL);
+        break;
+    case 3: /* flip limit: the pending flip and one more */
+        q_flip(0, -1);
+        assert(!pthread_create(&thread, NULL, third_pending_flip, NULL));
+        nanosleep(&pause, NULL);
+        if (atomic_load(&helper_done))
+            bad("flip limit wait returned while pending");
+        atomic_store(&finish_hold, 0);
+        pthread_join(thread, NULL);
+        break;
+    case 4: /* stop */
+        assert(!pthread_create(&thread, NULL, release_later, &finish_hold));
+        gpu_async_stop(&gpu);
+        pthread_join(thread, NULL);
+        assert(!gpu.async);
+        break;
+    }
+    if (kind == 4)
+    {
+        if (finishes != pendings_queued)
+            bad("stop without the finish");
+        setup();
+        flip_base = flips_queued;
+        return;
+    }
+    pend_check(name);
+}
+
+static void pend_setup(void)
+{
+    setup();
+    log_events = true;
+    r_mode = GPU_ILACE_PROGRESSIVE;
+}
+
+static void test_pending(void)
+{
+    pend_setup();
+    pend_case("other field", AFTER_OTHER, PL_VOUT_END_DRAW, 3);
+    pend_case("same field", AFTER_SAME, PL_VOUT_END_DRAW, 0);
+    pend_case("filter off", AFTER_NOFILTER, PL_VOUT_END_QUEUE, 0);
+    pend_case("field reset", AFTER_RESET, PL_VOUT_END_QUEUE, 1);
+    pend_case("rectangle", AFTER_RECT, PL_VOUT_END_DRAW, 1);
+    pend_case("line", AFTER_LINE, PL_VOUT_END_DRAW, 1);
+    pend_case("sprite", AFTER_FILL_LIKE, PL_VOUT_END_DRAW, 1);
+    pend_case("copy", AFTER_COPY, PL_VOUT_END_QUEUE, 1);
+    pend_case("screen", AFTER_SCREEN, PL_VOUT_END_QUEUE, 1);
+    pend_case("upload", AFTER_UPLOAD, PL_VOUT_END_QUEUE, 1);
+    pend_case("second flip", AFTER_FLIP, PL_VOUT_END_QUEUE, 1);
+    pend_case("empty", AFTER_EMPTY, PL_VOUT_END_EMPTY, 2);
+    pend_case("done first", AFTER_DONE, PL_VOUT_END_DONE, 0);
+    pend_case("done later", AFTER_DONE_LATER, PL_VOUT_END_DONE, 1);
+    for (int kind = 0; kind < 5; kind++)
+    {
+        static const char *names[] = {"sync", "target", "queue full", "flip limit", "stop"};
+        pend_wait(names[kind], kind);
+        log_events = true;
+    }
+    /* a pending flip right before the end of the queue: padding, the field
+       command and polygons after it */
+    for (int left = 1; left <= 24; left++)
+    {
+        struct psx_gpu_async *agpu = gpu.async;
+        pend_reset();
+        q_field(GPU_ILACE_BOB, 0, 0);
+        while (AGPU_BUF_LEN - (agpu->pos_added & AGPU_BUF_MASK) != FLIP_WORDS + left)
+        {
+            uint32_t nop = 0;
+            put(&nop, 1);
+        }
+        q_flip(1, 50);
+        q_field(GPU_ILACE_BOB, 1, 0);
+        for (int i = 0; i < 8; i++)
+            q_draw(0x2c);
+        run_thread(agpu);
+        pend_check("queue end");
+    }
+    printf("pending %u flips, %u finishes\n", pendings_queued, finishes);
+    if (bad_pending)
+        abort();
+    log_events = false;
+    gpu_async_stop(&gpu);
+}
+
+/* Random command sequences with pending flips that end after random times,
+   random waits of CPU0 */
+static void test_pending_stress(unsigned rounds)
+{
+    unsigned seed = 7;
+
+    pend_setup();
+    for (unsigned i = 0; i < rounds; i++)
+    {
+        if (atomic_load(&nevents) > EVENTS / 2)
+        {
+            pend_check("stress");
+            pend_reset();
+        }
+        seed = seed * 1103515245 + 12345;
+        for (unsigned n = 1 + (seed >> 28); n; n--)
+        {
+            seed = seed * 1103515245 + 12345;
+            unsigned r = (seed >> 16) % 32;
+            if (r < 10)
+                q_draw(0x20 + (seed >> 8) % 32);
+            else if (r < 12)
+                q_draw(0x60 + (seed >> 8) % 32);
+            else if (r < 13)
+                q_draw(0x40);
+            else if (r < 14)
+                q_copy();
+            else if (r < 16)
+                q_state();
+            else if (r < 21)
+                q_field(GPU_ILACE_BOB, (seed >> 4) & 1, 0);
+            else if (r < 22)
+                q_field((seed >> 4) & 1 ? GPU_ILACE_BOB : GPU_ILACE_WEAVE, (seed >> 4) & 1, 1);
+            else if (r < 23)
+                q_screen();
+            else if (r < 24)
+                q_upload();
+            else
+                q_flip((seed >> 6) % 3, (seed >> 9) % 300);
+        }
+        seed = seed * 1103515245 + 12345;
+        switch ((seed >> 16) % 8)
+        {
+        case 0:
+            gpu_async_sync(&gpu);
+            break;
+        case 1:
+            do_scanout_wait(&gpu, 1, gpu.async->pos_added);
+            break;
+        default:
+            run_thread(gpu.async);
+            break;
+        }
+        for (unsigned spin = (seed >> 4) & 1023; spin; spin--)
+            __asm__ volatile("" ::: "memory");
+    }
+    pend_check("stress");
+    printf("stress %u rounds, %u flips, %u pending\n", rounds, flips_queued, pendings_queued);
+    if (bad_pending)
+        abort();
+    log_events = false;
+    gpu_async_stop(&gpu);
+}
+
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
     assert(argc == 2 || argc == 3);
     if (!strcmp(argv[1], "queue")) test_queue();
     else if (!strcmp(argv[1], "screen")) test_screen();
@@ -883,6 +1464,9 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "wakeups")) test_wakeups(argc == 3 ? atoi(argv[2]) : 200000);
     else if (!strcmp(argv[1], "dma_chain")) test_dma_chain();
     else if (!strcmp(argv[1], "flip")) test_flip();
+    else if (!strcmp(argv[1], "pending")) test_pending();
+    else if (!strcmp(argv[1], "pending_stress"))
+        test_pending_stress(argc == 3 ? atoi(argv[2]) : 20000);
     else if (!strcmp(argv[1], "flip_limit")) test_flip_limit();
     else if (!strcmp(argv[1], "failure")) test_failure();
     else if (!strcmp(argv[1], "stop")) test_stop();

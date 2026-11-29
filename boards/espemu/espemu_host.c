@@ -405,6 +405,18 @@ bool pcsx_board_convert_start(uint8_t *dst, size_t pitch, const uint8_t *vram,
     return false;
 }
 
+bool pcsx_board_convert_write_back(const uint8_t *vram, unsigned offset, unsigned stride, int w,
+        int h)
+{
+    return false;
+}
+
+bool pcsx_board_convert_start_clean(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    return false;
+}
+
 bool pcsx_board_convert_done(void)
 {
     return true;

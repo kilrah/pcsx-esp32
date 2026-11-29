@@ -119,14 +119,23 @@ bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
 /* The same convert in two steps: start returns true when the transfer runs;
    until finish no CPU writes the output rows or the VRAM rows it reads.
    done tells without waiting whether the transfer ended. finish waits for
-   it, 20 ms from the start at most, and returns false when the CPU must
+   it, 20 ms from the start at most (2 ticks more when the end is seen and
+   its semaphore give has not come yet), and returns false when the CPU must
    convert the rows (they may be partly written); dma_us (if not NULL) gets
    the time from the start to the end of the transfer, or 0. One run at a
-   time; all three are called from the GPU thread. */
+   time and one caller at a time: the GPU thread, or the flip helper on CPU0
+   from the post of a pending field to its end. */
 bool pcsx_board_convert_start(uint8_t *dst, size_t pitch, const uint8_t *vram,
         unsigned offset, unsigned stride, int w, int h);
 bool pcsx_board_convert_done(void);
 bool pcsx_board_convert_finish(uint32_t *dma_us);
+/* The start in two parts: the write-back of the VRAM rows (false: the
+   convert is off or the rows do not fit), then the start without it, maybe
+   from another task. Between them no CPU writes those VRAM rows. */
+bool pcsx_board_convert_write_back(const uint8_t *vram, unsigned offset, unsigned stride, int w,
+        int h);
+bool pcsx_board_convert_start_clean(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h);
 /* Board task on the core of the GPU thread, or NULL; for run time stats. */
 void *pcsx_board_frame_task(void);
 /* Around each emulated frame: begin right before it; then CPU0's wait for the

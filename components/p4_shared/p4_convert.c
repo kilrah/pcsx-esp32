@@ -358,13 +358,15 @@ static void stopped(void)
     state = -1;
 }
 
-/* The convert up to the start of the transfer; false leaves the rows to
-   the CPU (the channels are stopped then). */
+/* The convert up to the start of the transfer (without the write-back of
+   VRAM if vram_clean); false leaves the rows to the CPU (the channels are
+   stopped then). */
 static bool start(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset,
-        unsigned stride, int w, int h)
+        unsigned stride, int w, int h, bool vram_clean)
 {
     size_t row_bytes = (size_t)w * 2, out_bytes = (h - 1) * pitch + row_bytes;
-    esp_err_t result = write_back_vram(vram, offset, (h - 1) * stride + row_bytes);
+    esp_err_t result = vram_clean ? ESP_OK
+            : write_back_vram(vram, offset, (h - 1) * stride + row_bytes);
 
     if (result == ESP_OK)
         result = write_back(dst, out_bytes, ESP_CACHE_MSYNC_FLAG_INVALIDATE);
@@ -446,8 +448,13 @@ static bool finish(uint32_t *dma_us)
     if (!job.running)
         return false;
     job.running = false;
-    /* ended (seen by pcsx_board_convert_done()) comes with the semaphore */
-    if (!__atomic_load_n(&ended, __ATOMIC_ACQUIRE) && xSemaphoreTake(dma.done, left) != pdTRUE)
+    /* Every started run takes its own give of the semaphore: the interrupt
+       may run on the other core, between its store of ended and its give,
+       and a give left behind would end the next run. ended set: the give is
+       on its way. */
+    if (__atomic_load_n(&ended, __ATOMIC_ACQUIRE) && left < 2)
+        left = 2;
+    if (xSemaphoreTake(dma.done, left) != pdTRUE || !__atomic_load_n(&ended, __ATOMIC_ACQUIRE))
     {
         stop = dma_stop();
         stopped();
@@ -485,7 +492,7 @@ static bool finish(uint32_t *dma_us)
 static bool run(uint8_t *dst, size_t pitch, const uint8_t *vram, unsigned offset,
         unsigned stride, int w, int h)
 {
-    return start(dst, pitch, vram, offset, stride, w, h) && finish(NULL);
+    return start(dst, pitch, vram, offset, stride, w, h, false) && finish(NULL);
 }
 
 /* Rows into rows with borders, against the CPU convert; the borders keep
@@ -551,7 +558,23 @@ bool pcsx_board_convert_start(uint8_t *dst, size_t pitch, const uint8_t *vram,
 {
     if (job.running || !ready() || !fits(w, h))
         return false;
-    return start(dst, pitch, vram, offset % VRAM_BYTES, stride, w, h);
+    return start(dst, pitch, vram, offset % VRAM_BYTES, stride, w, h, false);
+}
+
+bool pcsx_board_convert_write_back(const uint8_t *vram, unsigned offset, unsigned stride, int w,
+        int h)
+{
+    if (job.running || !ready() || !fits(w, h))
+        return false;
+    return write_back_vram(vram, offset % VRAM_BYTES, (h - 1) * stride + (size_t)w * 2) == ESP_OK;
+}
+
+bool pcsx_board_convert_start_clean(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    if (job.running || !ready() || !fits(w, h))
+        return false;
+    return start(dst, pitch, vram, offset % VRAM_BYTES, stride, w, h, true);
 }
 
 bool pcsx_board_convert_done(void)
@@ -573,6 +596,18 @@ bool pcsx_board_convert_bgr555(uint8_t *dst, size_t pitch, const uint8_t *vram,
 }
 
 bool pcsx_board_convert_start(uint8_t *dst, size_t pitch, const uint8_t *vram,
+        unsigned offset, unsigned stride, int w, int h)
+{
+    return false;
+}
+
+bool pcsx_board_convert_write_back(const uint8_t *vram, unsigned offset, unsigned stride, int w,
+        int h)
+{
+    return false;
+}
+
+bool pcsx_board_convert_start_clean(uint8_t *dst, size_t pitch, const uint8_t *vram,
         unsigned offset, unsigned stride, int w, int h)
 {
     return false;

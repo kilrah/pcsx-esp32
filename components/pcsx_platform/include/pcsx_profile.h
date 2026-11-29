@@ -83,7 +83,15 @@ enum pcsx_profile_output
     PCSX_PROFILE_OUT_OVERLAP_CMDS,
     PCSX_PROFILE_OUT_OVERLAP_WORDS,
     PCSX_PROFILE_OUT_OVERLAP_END,
-    PCSX_PROFILE_OUTPUTS = PCSX_PROFILE_OUT_OVERLAP_END + 5
+    /* Flip helper jobs (one per pending field it served): busy is the wall
+       time of its start and submit calls (preemption and the touch
+       overlay's waits included; the settle in the finish and the wait for
+       the transfer not; TASKS pcsx_flip has its run time), post to done,
+       and the time the GPU thread's finish still waited for it */
+    PCSX_PROFILE_OUT_FLIP_HELPER = PCSX_PROFILE_OUT_OVERLAP_END + 5,
+    PCSX_PROFILE_OUT_FLIP_HELPER_SPAN,
+    PCSX_PROFILE_OUT_FLIP_HELPER_WAIT,
+    PCSX_PROFILE_OUTPUTS
 };
 #define PCSX_PROFILE_OVERLAP_ENDS 5
 

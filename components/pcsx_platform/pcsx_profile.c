@@ -648,6 +648,7 @@ static void log_ranges(void)
             const struct output_stat *cmds = &r->outputs[PCSX_PROFILE_OUT_OVERLAP_CMDS];
             const struct output_stat *words = &r->outputs[PCSX_PROFILE_OUT_OVERLAP_WORDS];
             const struct output_stat *end = &r->outputs[PCSX_PROFILE_OUT_OVERLAP_END];
+            const struct output_stat *helper = &r->outputs[PCSX_PROFILE_OUT_FLIP_HELPER];
             ESP_LOGI("pcsx_profile", "%sOVERLAP fields=%"PRIu32" time=%"PRIu32"/%"PRIu32"us dma=%"
                     PRIu32"/%"PRIu32"us cmds=%"PRIu32"/%"PRIu32" words=%"PRIu32"/%"PRIu32
                     " end done=%"PRIu32" draw=%"PRIu32" queue=%"PRIu32" empty=%"PRIu32
@@ -655,6 +656,16 @@ static void log_ranges(void)
                     dma->count ? dma->total / dma->count : 0, dma->max,
                     cmds->total / ov->count, cmds->max, words->total / ov->count, words->max,
                     end[0].count, end[1].count, end[2].count, end[3].count, end[4].count);
+            if (helper->count)
+            {
+                const struct output_stat *span = &r->outputs[PCSX_PROFILE_OUT_FLIP_HELPER_SPAN];
+                const struct output_stat *hw = &r->outputs[PCSX_PROFILE_OUT_FLIP_HELPER_WAIT];
+                ESP_LOGI("pcsx_profile", "%sFLIP_HELPER jobs=%"PRIu32" busy=%"PRIu32"/%"PRIu32
+                        "us span=%"PRIu32"/%"PRIu32"us finish_wait=%"PRIu32"/%"PRIu32"us", tag,
+                        helper->count, helper->total / helper->count, helper->max,
+                        span->total / helper->count, span->max, hw->total / helper->count,
+                        hw->max);
+            }
         }
         const struct output_stat *hw = &r->outputs[PCSX_PROFILE_OUT_CONVERT_HW];
         if (hw->total)

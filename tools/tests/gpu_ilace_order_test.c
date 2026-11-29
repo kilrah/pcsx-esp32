@@ -170,9 +170,10 @@ int renderer_get_field(void)
     return r_last;
 }
 
-#ifdef PCSX_PENDING_FLIP
-int renderer_ilace_rows(void) { return -1; }
-#endif
+int renderer_ilace_rows(void)
+{
+    return -1;
+}
 
 /* tiles 0x60 (3 words): the color is the tag */
 int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *regs,
@@ -215,29 +216,19 @@ void vout_set_config(const struct rearmed_cbs *cbs) {}
 void vout_blank(struct psx_gpu *g) {}
 
 #ifdef USE_ASYNC_GPU
-static void record_flip(const struct pl_vout_frame *frame)
+static int record_flip(const struct pl_vout_frame *frame)
 {
     flip_field = frame->ilace ? frame->field : -1;
-}
-
-#ifdef PCSX_PENDING_FLIP
-static int record_flip_complete(const struct pl_vout_frame *frame)
-{
-    record_flip(frame);
     return 0;
 }
-static const struct pl_vout_async record_flip_ops = { record_flip_complete, NULL, NULL };
-#define RECORD_FLIP_CALLBACK (&record_flip_ops)
-#else
-#define RECORD_FLIP_CALLBACK record_flip
-#endif
+static const struct pl_vout_async record_ops = {record_flip, NULL, NULL};
 
 int vout_update(struct psx_gpu *g, int x, int y)
 {
     struct pl_vout_frame frame = {0};
     frame.ilace = gpu_ilace_i480(g);
     frame.ilace_mode = gpu_ilace_mode(g);
-    gpu_async_flip(g, RECORD_FLIP_CALLBACK, &frame);
+    gpu_async_flip(g, &record_ops, &frame);
     return 1;
 }
 

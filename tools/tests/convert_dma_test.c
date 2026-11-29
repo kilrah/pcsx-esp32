@@ -208,9 +208,15 @@ intptr_t gdma_link_get_head_addr(gdma_link_list_handle_t list) { return (intptr_
 
 SemaphoreHandle_t xSemaphoreCreateBinary(void) { return &sem; }
 void vSemaphoreDelete(SemaphoreHandle_t s) {}
+/* defer_give: the interrupt stores ended and gives later, as an interrupt
+   on the other core may (the give lands at the next wait that blocks) */
+static bool defer_give, give_owed;
 BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *woken)
 {
-    sem = 1;
+    if (defer_give)
+        give_owed = true;
+    else
+        sem = 1;
     return pdTRUE;
 }
 
@@ -218,6 +224,11 @@ BaseType_t xSemaphoreTake(SemaphoreHandle_t s, unsigned ticks)
 {
     if (first_wait < 0)
         first_wait = ticks;
+    if (!sem && ticks && give_owed)
+    {
+        give_owed = false;
+        sem = 1;
+    }
     if (!sem)
         return pdFALSE;
     sem = 0;
@@ -423,6 +434,23 @@ int main(void)
         rx_callbacks.on_recv_eof(NULL, &late, NULL);
         assert(!sem && !pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
         dma_bad_eof = false;
+    }
+    /* The end of run A stored before its give (interrupt on the other
+       core): A's finish takes A's give, so run B, which never ends, is not
+       finished by it. */
+    state = 1;
+    {
+        uint32_t us;
+        defer_give = true;
+        assert(pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        assert(pcsx_board_convert_done() && give_owed && !sem);
+        assert(pcsx_board_convert_finish(&us) && !give_owed);
+        defer_give = false;
+        dma_hangs = true;
+        assert(pcsx_board_convert_start(dst, PITCH, (const uint8_t *)vram, 0, 2048, W, H));
+        assert(!pcsx_board_convert_done() && !sem && !give_owed);
+        assert(!pcsx_board_convert_finish(&us) && state == -1 && !started[0] && !started[1]);
+        dma_hangs = false;
     }
     /* A drop that fails leaves the rows to the CPU and mounts the lists
        again (the DMA on again, as after a boot). */
