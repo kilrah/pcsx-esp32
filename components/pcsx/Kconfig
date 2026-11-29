@@ -117,6 +117,20 @@ config PCSX_GPU_APPROX_STEP_PLUS
         The step of PCSX_GPU_APPROX_STEP for Auto+ (1024: one texel,
         textures drawn 1:1 or larger along x).
 
+config PCSX_GPU_APPROX_FLAT
+    int "Largest vertex color spread of GPU Approx Flat (of 255)"
+    default 16
+    range 0 255
+    depends on PCSX_GPU_APPROX
+    help
+        In the Flat modes (Flat, Auto+ Flat, Full Flat), a Gouraud polygon,
+        untextured or with a lit texture, whose vertex colors (8-bit command
+        colors) differ by at most this much in every channel is drawn by
+        the flat path with the floor mean of the colors. The limit is on the
+        input colors only: the mean can be up to about three quarters of it
+        from a vertex color, and the drawn pixels can differ more after
+        lighting, dither and the flat path's own edges.
+
 config PCSX_RV32REC_CODE_KB
     int "RV32 recompiler code cache size (KiB)"
     default 13312

@@ -196,6 +196,8 @@ int pcsx_gpu_approx;
 /* Nonzero in Full and Auto+: the vector passes also light pixel pairs
    once. Read per command and per C span (unai_poly.c); PSRAM. */
 EXT_RAM_BSS_ATTR int pcsx_gpu_approx_light;
+/* Gouraud vertex color spread limit plus one. Zero disables it. */
+int pcsx_gpu_approx_flat;
 /* the menu's and console's choice; PSRAM, as it is read rarely */
 static EXT_RAM_BSS_ATTR int approx_mode;
 
