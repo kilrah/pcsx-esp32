@@ -221,9 +221,12 @@ esp_err_t p4c5_touch_init(void (*changed)(void))
     s_changed = changed;
     atomic_store(&s_running, true);
     atomic_store(&s_ready, true);
+    /* CPU0 beside the emulator when CPU1 runs the GPU thread */
     if (xTaskCreatePinnedToCore(touch_task, "p4c5_touch", 3072, NULL, 6, NULL,
 #if CONFIG_FREERTOS_UNICORE
             tskNO_AFFINITY
+#elif CONFIG_PCSX_GPU_THREAD
+            0
 #else
             1
 #endif

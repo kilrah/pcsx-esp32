@@ -53,14 +53,13 @@ class VoutTest(unittest.TestCase):
             return result.stdout
 
     def test_conversion_layout(self):
+        # Plain 1024-halfword rows, as vout_test.c lays out VRAM
         self.build_and_run("vout_test.c", "components/pcsx/core/frontend/cspace.c",
             "components/pcsx/cspace/cspace_rgb565.c", "main/pcsx_gpu_limit.c",
-            defines=("-DCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=1",))
+            defines=("-DCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=1", "-DPCSX_VRAM_STRIDE=1024"))
 
     def rows_hash(self, stride):
-        defines = ["-DCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=1"]
-        if stride != 1024:
-            defines += ["-DPCSX_VRAM_STRIDE=%d" % stride, "-DCONFIG_PCSX_VRAM_PAD=1"]
+        defines = ["-DCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=1", "-DPCSX_VRAM_STRIDE=%d" % stride]
         return self.build_and_run("vout_rows_test.c", "components/pcsx/core/frontend/cspace.c",
             "components/pcsx/cspace/cspace_rgb565.c", "main/pcsx_gpu_limit.c",
             defines=defines)

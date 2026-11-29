@@ -58,6 +58,6 @@ if(CONFIG_PCSX_P4_PANIC_RECORDS)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 endif()
 
-if(CONFIG_PCSX_P4_CONVERT_DMA)
+if(CONFIG_PCSX_GPU_THREAD_VOUT)
     target_bitscrambler_add_src("bgr555_rgb565.bsasm")
 endif()

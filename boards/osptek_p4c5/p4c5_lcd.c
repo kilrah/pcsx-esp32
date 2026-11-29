@@ -1718,7 +1718,9 @@ esp_err_t p4_lcd_init(void)
     }
 
     p4_osd_init(LCD_WIDTH, ui_scale());
-#if CONFIG_PCSX_P4C5_LCD_CPU0_WORKER
+#if CONFIG_PCSX_GPU_THREAD
+    /* A second worker on CPU0 presents a scaled frame when the GPU thread
+       draws on CPU1 and CPU0 has recently waited for it. */
     result = p4_lcd_workers_start(serve, true);
 #else
     result = p4_lcd_workers_start(serve, false);

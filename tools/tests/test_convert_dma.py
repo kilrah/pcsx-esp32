@@ -10,7 +10,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 HEADERS = {
-    "sdkconfig.h": "#define CONFIG_PCSX_P4_CONVERT_DMA 1\n",
+    "sdkconfig.h": "#define CONFIG_PCSX_GPU_THREAD_VOUT 1\n",
     "esp_idf_version.h": "#define ESP_IDF_VERSION_MAJOR 6\n#define ESP_IDF_VERSION_MINOR 1\n",
     "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_ERR_NO_MEM 0x101\n"
         "#define ESP_ERR_INVALID_ARG 0x102\n#define ESP_ERR_TIMEOUT 0x107\n"
@@ -29,7 +29,7 @@ HEADERS = {
         "static inline void *heap_caps_malloc(size_t n, unsigned caps) { return malloc(n); }\n"
         "static inline void heap_caps_free(void *p) { free(p); }\n",
     "esp_log.h": "#include <stdio.h>\n"
-        "#define ESP_LOGI(tag, ...) (printf(__VA_ARGS__), putchar('\\n'))\n"
+        "#define ESP_LOGI(tag, ...) ((void)(tag), printf(__VA_ARGS__), putchar('\\n'))\n"
         "#define ESP_LOGW ESP_LOGI\n#define ESP_LOGE ESP_LOGI\n",
     "driver/bitscrambler.h": "#include \"esp_err.h\"\ntypedef int *bitscrambler_handle_t;\n"
         "enum { BITSCRAMBLER_DIR_TX, BITSCRAMBLER_DIR_RX };\n"
@@ -111,7 +111,8 @@ class ConvertDmaTest(unittest.TestCase):
             build = subprocess.run([
                 shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-parameter", "-fsanitize=address,undefined",
-                "-fno-sanitize-recover=all", "-g", "-I" + str(root),
+                # Plain 1024-halfword rows, as convert_dma_test.c lays out VRAM
+                "-fno-sanitize-recover=all", "-g", "-DPCSX_VRAM_STRIDE=1024", "-I" + str(root),
                 "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
                 "-I" + str(REPO / "components/p4_shared/include"),
                 "-I" + str(REPO / "components/pcsx_platform/include"),

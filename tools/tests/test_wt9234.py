@@ -87,7 +87,8 @@ class Wt9234Test(unittest.TestCase):
                       '"wt9234_board.c"', cmake)
         self.assertIn('"-u wt9234_board_keep"', cmake)
         self.assertIn('rsource "../p4_nano/Kconfig"', (board / "Kconfig").read_text())
-        self.assertIn('"sdkconfig.defaults;sdkconfig.p4_nano.defaults;sdkconfig.wt9234.defaults"',
+        self.assertIn('"sdkconfig.defaults;sdkconfig.p4.defaults;sdkconfig.p4_nano.defaults;'
+                      'sdkconfig.wt9234.defaults"',
                       (REPO / "CMakeLists.txt").read_text())
         self.assertIn("CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",
                       (REPO / "sdkconfig.wt9234.defaults").read_text())

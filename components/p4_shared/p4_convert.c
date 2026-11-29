@@ -38,7 +38,7 @@
 #include "esp_idf_version.h"
 #include "sdkconfig.h"
 
-#if CONFIG_PCSX_P4_CONVERT_DMA && ESP_IDF_VERSION_MAJOR == 6 && ESP_IDF_VERSION_MINOR == 1
+#if CONFIG_PCSX_GPU_THREAD_VOUT && ESP_IDF_VERSION_MAJOR == 6 && ESP_IDF_VERSION_MINOR == 1
 
 #include <stdbool.h>
 #include <stdint.h>

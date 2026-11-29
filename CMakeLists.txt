@@ -19,11 +19,12 @@ if(NOT PCSX_BOARD STREQUAL "espemu")
     if(NOT DEFINED SDKCONFIG)
         set(SDKCONFIG "${CMAKE_BINARY_DIR}/sdkconfig")
     endif()
+    # The defaults of all P4 boards, then the board's own.
     if(NOT DEFINED SDKCONFIG_DEFAULTS AND PCSX_BOARD STREQUAL "wt9234")
         # The P4 Nano defaults, then the WT9234-TINY console.
-        set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.p4_nano.defaults;sdkconfig.wt9234.defaults")
+        set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.p4.defaults;sdkconfig.p4_nano.defaults;sdkconfig.wt9234.defaults")
     elseif(NOT DEFINED SDKCONFIG_DEFAULTS)
-        set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.${PCSX_BOARD}.defaults")
+        set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.p4.defaults;sdkconfig.${PCSX_BOARD}.defaults")
     endif()
 endif()
 

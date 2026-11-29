@@ -48,8 +48,9 @@ static struct pcsx_gpu_limit gpu_limit;
 /* limit_reset: set by the frontend task, taken by the GPU thread */
 static bool vram_prefetch, limit_reset;
 
-/* Run time of the idle and board tasks on this core. Their counters are
-   current while this task runs; interrupts are not separated. */
+/* Run time of the idle and board tasks on this core (the speaker task may
+   run on the other one). Their counters are current while this task runs;
+   interrupts are not separated. */
 static uint32_t other_time(void)
 {
 #if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS && CONFIG_FREERTOS_USE_TRACE_FACILITY
@@ -57,7 +58,7 @@ static uint32_t other_time(void)
     uint32_t time = ulTaskGetIdleRunTimeCounterForCore(esp_cpu_get_core_id());
 
     for (unsigned i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++)
-        if (tasks[i])
+        if (tasks[i] && xTaskGetCoreID(tasks[i]) == esp_cpu_get_core_id())
         {
             TaskStatus_t status;
             vTaskGetInfo(tasks[i], &status, pdFALSE, eReady);

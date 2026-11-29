@@ -8,20 +8,23 @@
 #include <stdint.h>
 
 /* With CONFIG_PCSX_MDEC_RUN_SPLIT: the full macroblocks of one MDEC output
-   DMA are decoded by the emulator task and the worker on
-   CONFIG_PCSX_MDEC_SPLIT_CORE at the same time.
+   DMA are decoded by the emulator task and the worker on CPU1 at the same
+   time.
    - The emulator task scans the run-level data for the start of each
      macroblock, checks the conditions, then both take macroblocks from a
      shared index. Each writes only its macroblocks' output.
    - Conditions, checked before any macroblock is written: enough
-     macroblocks, a worker on another core, word-aligned output, the
-     scan within guest RAM and the start table, and no overlap between the
-     output and the run-level data. Else the core decodes them in order.
+     macroblocks (MDEC_SPLIT_MIN), a worker on another core, word-aligned
+     output, the scan within guest RAM and the start table, and no overlap
+     between the output and the run-level data. Else the core decodes them in order.
    - After the fork the call always ends with the join: no fallback, and no
      macroblock is decoded twice.
    - During the split both tasks only read the MDEC state, the tables and
      Config; the emulator task updates the run-level pointer after the
      join. */
+
+/* Fewest full macroblocks in a split DMA */
+#define MDEC_SPLIT_MIN 4
 
 enum mdec_split_reason
 {

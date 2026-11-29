@@ -56,7 +56,7 @@ static enum mdec_split_reason check(const uint16_t *rl, uint8_t *image, int coun
 {
     uintptr_t out, out_end, in, in_end;
 
-    if (count < CONFIG_PCSX_MDEC_SPLIT_MIN)
+    if (count < MDEC_SPLIT_MIN)
         return MDEC_SPLIT_SMALL;
     if (!mdec_run_can_fork())
         return MDEC_SPLIT_CORE;

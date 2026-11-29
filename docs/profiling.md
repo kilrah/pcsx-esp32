@@ -74,10 +74,11 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
       after each frame (mean and minimum ms), shortages, I2S send queue overflows, the mean stretch
       ratio, and stretched blocks with their mean and longest time and the
       time per second (`wsola_ms_s`). Periodic reports print it too.
-    - The speaker task (`pcsx_audio`, CPU1, priority 6) preempts the GPU
-      thread and the LCD task. `BLIT_RUN` subtracts its run time like the
-      LCD task's; other times taken inside the GPU thread include it.
-      Compare such times without the speaker.
+    - The speaker task (`pcsx_audio`, priority 6) runs on CPU0 with the GPU
+      thread, where it preempts the emulator, and on CPU1 without it. On the
+      GPU thread's core, `BLIT_RUN` subtracts its run time like the LCD
+      task's. Other times taken on its core include it; compare such times
+      without the speaker.
     - `OUTPUT`, for frames converted on the GPU thread: conversions with
       mean/max time, frames since the request at conversion, source buffer
       wait, border clears and color conversion inside it, the color

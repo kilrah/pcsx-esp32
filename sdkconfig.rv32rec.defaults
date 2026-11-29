@@ -1,3 +1,4 @@
+# The P4 board defaults already hold these lines; for the ESP-EMU backend.
 # Generated code runs from PSRAM data memory.
 # CONFIG_ESP_SYSTEM_MEMPROT is not set
 CONFIG_PCSX_RV32REC=y

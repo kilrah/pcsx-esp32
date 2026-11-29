@@ -13,7 +13,7 @@
   - D-PHY power: internal LDO channel 3, 2.5 V. Reset GPIO 5, backlight GPIO 20.
 - Audio and SD card pins are the same as on the P4 Nano. The card takes the
   carrier's 3.3 V rail (`CONFIG_PCSX_SD_LDO_CHAN=-1`, no supply switch).
-- ST7123 touch: shared I2C, address 0x55, polled every 8 ms on CPU1 (priority 6).
+- ST7123 touch: shared I2C, address 0x55, polled every 8 ms on CPU0 with the GPU thread, else CPU1 (priority 6).
   - Virtual Pad: Off (default) or On in Settings; double tap the screen while
     Off to show it. Pad Opacity: 25% (default), 50% or 100%.
   - Buttons: D-pad, Triangle/Circle/Cross/Square, L1/L2/R1/R2, Select, Start
@@ -42,7 +42,8 @@
   - Settings > Bluetooth: Search, Controller, Pair / Connect, Disconnect /
     Cancel, Auto Reconnect, Forget Controller, Forget All (second A
     confirms within 5 s; B cancels). Leaving the page stops a search.
-  - USB and Bluetooth tasks run on CPU1.
+  - USB tasks run on CPU0 with the GPU thread (else CPU1), Bluetooth tasks
+    on CPU1.
 - `p4c5_init.h`: the panel maker's initialization table (MIT, revision 601868ee;
   see `LICENSE.osptek-display`).
 

@@ -9,7 +9,7 @@
 #include "pcsx_png.h"
 #include "pcsx_preview.h"
 
-/* Padded rows, as with CONFIG_PCSX_VRAM_PAD, and plain ones */
+/* Padded rows, as in the build, and the core's plain ones */
 static const int row_sizes[] = {2112, 2048};
 static uint8_t vram[2112 * 512], rgb[PCSX_PNG_RGB_BYTES];
 static int row_bytes;

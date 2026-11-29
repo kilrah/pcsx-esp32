@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import zlib
 
-# CONFIG_ESP_CONSOLE_UART_BAUDRATE in sdkconfig.p4_nano.defaults. Older builds
+# CONFIG_ESP_CONSOLE_UART_BAUDRATE in sdkconfig.p4.defaults. Older builds
 # use 115200: pass --baud or --build, or set PCSX_P4_BAUD.
 DEFAULT_BAUD = 2000000
 ENVIRONMENT = "PCSX_P4_BAUD"

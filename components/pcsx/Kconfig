@@ -1,71 +1,44 @@
 menu "PCSX core"
 
 config PCSX_RV32REC
-    bool "RV32 recompiler (in development)"
+    bool "RV32 recompiler"
     default n
     depends on !ESP_SYSTEM_MEMPROT
     help
         Translates guest RAM code to RV32 code in PSRAM and runs the rest
         with the interpreter. Needs ESP_SYSTEM_MEMPROT disabled, because
-        generated code runs from data memory.
+        generated code runs from data memory. Enabled in the P4 board
+        defaults.
 
 config PCSX_GPU_THREAD
-    bool "Render GPU commands on CPU1"
-    default n
+    bool
+    default y if PCSX_P4_BOARD
     depends on !FREERTOS_UNICORE
     help
-        Runs the GPU renderer in a thread pinned to CPU1. The emulator
-        queues drawing commands and waits where it needs their results.
+        On the P4 boards with two cores: runs the GPU renderer in a thread
+        pinned to CPU1. The emulator queues drawing commands and waits where
+        it needs their results.
 
 config PCSX_GPU_THREAD_VOUT
-    bool "Convert frames on the GPU thread"
-    default n
+    bool
+    default y
     depends on PCSX_GPU_THREAD
     help
-        Queues display updates with the drawing commands. The GPU thread
-        converts each frame, so the emulator does not wait for drawing
-        before an update. CPU1 then does the conversion as well.
-
-choice PCSX_MDEC_RUN
-    prompt "Run MDEC output decoding on"
-    default PCSX_MDEC_RUN_CALLER
-    help
-        Where the decoding of an MDEC output DMA (RLE, IDCT and color
-        conversion) runs. The DMA call waits for it in every case, so
-        the guest sees the same results and timing.
-
-config PCSX_MDEC_RUN_CALLER
-    bool "The emulator task"
-
-config PCSX_MDEC_RUN_CPU0
-    bool "A worker task on CPU0"
-
-config PCSX_MDEC_RUN_CPU1
-    bool "A worker task on CPU1"
-    depends on !FREERTOS_UNICORE
+        With the GPU thread: queues display updates with the drawing
+        commands. The GPU thread converts each frame, so the emulator does
+        not wait for drawing before an update.
 
 config PCSX_MDEC_RUN_SPLIT
-    bool "The emulator task, with a worker task"
+    bool
+    default y if PCSX_P4_BOARD
     depends on !FREERTOS_UNICORE
     help
-        The emulator task and a worker decode the full macroblocks of one
-        DMA at the same time. Calls that do not meet the conditions in
-        mdec_split.h, such as a worker on the emulator task's core, are
-        decoded by the emulator task.
-
-endchoice
-
-config PCSX_MDEC_SPLIT_CORE
-    int "Core of the split worker task"
-    default 1
-    range 0 1
-    depends on PCSX_MDEC_RUN_SPLIT
-
-config PCSX_MDEC_SPLIT_MIN
-    int "Fewest full macroblocks in a split DMA"
-    default 4
-    range 2 4096
-    depends on PCSX_MDEC_RUN_SPLIT
+        On the P4 boards with two cores: the emulator task and a worker on
+        CPU1 decode the full macroblocks of one MDEC output DMA at the same
+        time; the DMA call waits for both. Calls that do not meet the
+        conditions in mdec_split.h, such as an emulator task on CPU1, are
+        decoded by the emulator task. Otherwise the emulator task decodes
+        every DMA.
 
 config PCSX_MDEC_CHECKSUM
     bool "Log a checksum of MDEC output"
@@ -82,24 +55,15 @@ config PCSX_SPU_MIX_LONG_CHECK
         Debug: the boot check compares the vector mixing with the C mixing
         on about 10^6 samples instead of about 5000.
 
-config PCSX_VRAM_PAD
-    bool "Pad VRAM rows to 1056 halfwords"
-    default y
-    help
-        VRAM rows lie 1056 halfwords apart in memory (1024 and one 64-byte
-        cache line), so that the frame buffer and texture rows spread over
-        all cache sets instead of a third of them. State files and VRAM
-        transfers keep 1024 x 512, and reads past column 1023 go on at the
-        next row as with 1024-halfword rows (see the README).
-
 config PCSX_IRAM_MORE_HOT
-    bool "More hot code and data in internal RAM"
-    default y
+    bool
+    default y if !PCSX_P4C5
     depends on IDF_TARGET_ESP32P4
     help
         Five more hot GPU, GTE and SPU functions (about 7 KB) and the HLE
-        BIOS data (about 4 KB) stay in internal RAM. Turn it off on boards
-        whose static internal data does not fit below the 512 KB L2 cache.
+        BIOS data (about 4 KB) stay in internal RAM. Off on the OSPTEK P4C5:
+        with Wi-Fi, the 800x480 LCD and touch, its static internal data does
+        not fit below the 512 KB L2 cache.
 
 config PCSX_UNAI_PIE_LONG_CHECK
     bool "Long check of the vector polygon spans"

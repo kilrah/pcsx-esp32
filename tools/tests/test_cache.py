@@ -9,11 +9,10 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[2]
-CHOICES = ("OFF", "RAM", "RAM_VRAM", "PSRAM", "PSRAM_NO_VRAM")
 
 HEADERS = {
     "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_ERR_TIMEOUT 0x107\n",
-    "esp_log.h": "#define ESP_LOGI(tag, ...) ((void)0)\n#define ESP_LOGW(tag, ...) ((void)0)\n",
+    "esp_log.h": "#define ESP_LOGI(tag, ...) ((void)(tag))\n#define ESP_LOGW(tag, ...) ((void)(tag))\n",
     "esp_psram.h": "#include <stddef.h>\n"
         "static inline size_t esp_psram_get_size(void) { return 32u << 20; }\n",
     "esp_timer.h": "#include <stdint.h>\n"
@@ -46,16 +45,12 @@ HEADERS = {
 @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
 class CacheTest(unittest.TestCase):
     def test_autoload_areas_and_pauses(self):
-        cases = [(area, choice, 0, 0) for area, choice in enumerate(CHOICES)] + [
-            (3, "PSRAM", 1, 0), (1, "RAM", 0, 1), (4, "PSRAM_NO_VRAM", 0, 1)]
-        for area, choice, miss, vram in cases:
-            with self.subTest(choice=choice, miss=miss, vram=vram), \
-                    tempfile.TemporaryDirectory() as directory:
+        for vram in (0, 1):
+            with self.subTest(vram=vram), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 headers = dict(HEADERS)
-                headers["sdkconfig.h"] = f"#define CONFIG_PCSX_P4_DCACHE_AUTOLOAD_{choice} 1\n" + (
-                    "#define CONFIG_PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY 1\n" if miss else "") + (
-                    "#define CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU 1\n" if vram else "")
+                headers["sdkconfig.h"] = (
+                    "#define CONFIG_PCSX_GPU_THREAD_VOUT 1\n" if vram else "")
                 for name, text in headers.items():
                     (root / name).parent.mkdir(exist_ok=True)
                     (root / name).write_text("#pragma once\n" + text)
@@ -63,7 +58,7 @@ class CacheTest(unittest.TestCase):
                 build = subprocess.run([
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-parameter", "-fsanitize=address,undefined", "-g",
-                    f"-DAREA={area}", f"-DMISS={miss}", f"-DVRAM={vram}", "-I" + str(root),
+                    f"-DVRAM={vram}", "-I" + str(root),
                     "-I" + str(REPO / "boards/p4_nano"), "-I" + str(REPO / "components/p4_shared"),
                     "-I" + str(REPO / "components/p4_shared/include"),
                     "-I" + str(REPO / "components/pcsx_platform/include"),
@@ -78,8 +73,7 @@ class CacheTest(unittest.TestCase):
         # A mutex for the lock and atomic registers: a report is a race in
         # p4_cache.c.
         headers = dict(HEADERS)
-        headers["sdkconfig.h"] = ("#define CONFIG_PCSX_P4_DCACHE_AUTOLOAD_RAM 1\n"
-            "#define CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU 1\n")
+        headers["sdkconfig.h"] = "#define CONFIG_PCSX_GPU_THREAD_VOUT 1\n"
         # time per thread: the other thread's polls do not end a pause early
         headers["esp_timer.h"] = ("#include <stdint.h>\nstatic inline int64_t "
             "esp_timer_get_time(void) { static _Thread_local int64_t t; return t++; }\n")

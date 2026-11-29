@@ -114,9 +114,7 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     SIO_MCD_SAVE_HOOK=pcsx_memcard_written
 )
 # VRAM rows in memory (components/pcsx_platform/include/pcsx_vram.h)
-if(CONFIG_PCSX_VRAM_PAD)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_VRAM_STRIDE=1056)
-endif()
+target_compile_definitions(${COMPONENT_LIB} PRIVATE PCSX_VRAM_STRIDE=1056)
 if(CONFIG_PCSX_RV32REC)
     # gte.c's CTC2 clears the GTE ranges rv32rec_gte.c keeps.
     # psxRegs sits in the emulator task's stack block (main/cpu0_stack.S).
@@ -211,7 +209,7 @@ endif()
 # After the asm GPU code: its hot functions follow that code in iram0_text.
 target_sources(${COMPONENT_LIB} PRIVATE "unai/unai_poly.c")
 
-# MDEC output decoding runs where CONFIG_PCSX_MDEC_RUN says.
+# MDEC output decoding, split with a worker with CONFIG_PCSX_MDEC_RUN_SPLIT.
 target_sources(${COMPONENT_LIB} PRIVATE "mdec/mdec_run.c")
 list(APPEND pcsx_mdec_defs "PCSX_MDEC_RUN")
 if(CONFIG_PCSX_MDEC_CHECKSUM)

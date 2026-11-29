@@ -36,13 +36,13 @@ int esp_cache_msync(void *addr, size_t size, int flags)
 
 static void *task(void *arg)
 {
-    void *ram = (void *)0x48200000, *other = (void *)0x48700000;
+    void *ram = (void *)0x48200000, *vram = (void *)0x48500000;
 
     __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE))
     {
         if (MODE == 0)
-            assert(!p4_cache_covers(other, 64));
+            (void)p4_cache_covers(vram, 64);
         else if (MODE == 1)
             assert(p4_cache_settle(ram, 64) == 0);
         else

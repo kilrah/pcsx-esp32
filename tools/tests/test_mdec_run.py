@@ -40,13 +40,13 @@ HEADERS = {
         "UBaseType_t caps);\n",
 }
 
-# (worker core or -1, split): sdkconfig.h
+# (worker core or -1, split): sdkconfig.h. Without the split no worker
+# exists; the build puts it on CPU1, the test also on CPU0.
+SPLIT = "#define CONFIG_PCSX_MDEC_RUN_SPLIT 1\n"
 POLICIES = {
-    (-1, 0): "#define CONFIG_PCSX_MDEC_RUN_CALLER 1\n",
-    (0, 0): "#define CONFIG_PCSX_MDEC_RUN_CPU0 1\n",
-    (1, 0): "#define CONFIG_PCSX_MDEC_RUN_CPU1 1\n",
-    (0, 1): "#define CONFIG_PCSX_MDEC_RUN_SPLIT 1\n#define CONFIG_PCSX_MDEC_SPLIT_CORE 0\n",
-    (1, 1): "#define CONFIG_PCSX_MDEC_RUN_SPLIT 1\n#define CONFIG_PCSX_MDEC_SPLIT_CORE 1\n",
+    (-1, 0): "",
+    (0, 1): SPLIT,
+    (1, 1): SPLIT,
 }
 
 
@@ -71,6 +71,7 @@ class MdecRunTest(unittest.TestCase):
                 "-fsanitize=" + sanitizer, "-fno-sanitize-recover=all",
                 "-DMOCK_CORE=%d" % core,
                 "-DMOCK_SPLIT=%d" % split,
+                *(["-DMDEC_WORKER_CORE=%d" % core] if split else []),
                 "-I" + str(root), "-I" + str(REPO / "components/pcsx/mdec"),
                 str(REPO / "tools/tests/mdec_run_test.c"),
                 str(REPO / "tools/tests/mdec_freertos_mock.c"),

@@ -4,16 +4,29 @@
 
 - P4 Nano: build with `PCSX_BOARD=p4_nano`. The default board is `espemu`.
   - Other boards keep their configuration in `<build dir>/sdkconfig`.
-  - Defaults: `sdkconfig.defaults` and `sdkconfig.p4_nano.defaults`.
+  - Defaults: `sdkconfig.defaults`, `sdkconfig.p4.defaults` (all P4 boards)
+    and `sdkconfig.p4_nano.defaults`.
+  - An explicit `SDKCONFIG_DEFAULTS` list must hold `sdkconfig.p4.defaults`
+    after `sdkconfig.defaults`; older lists without it lose the P4 settings
+    (PSRAM, L2 cache, console, partitions, Wi-Fi, recompiler).
+  - The board files keep the board values: a 13312 KiB recompiler code
+    cache on the P4 Nano and WT9234-TINY, 10240 KiB on the OSPTEK P4C5, the
+    WT9234-TINY console on USB Serial/JTAG.
+  - Defaults apply to a new `sdkconfig` only; an existing
+    `<build dir>/sdkconfig` keeps its values.
 
 ```sh
 idf.py -B build-p4 -D PCSX_BOARD=p4_nano build
 idf.py -B build-p4 -D PCSX_BOARD=p4_nano -p PORT flash
+# the same defaults as an explicit list
+idf.py -B build-p4 -D PCSX_BOARD=p4_nano \
+  -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.p4.defaults;sdkconfig.p4_nano.defaults" \
+  build
 ```
 
 - WT9234-TINY: build with `PCSX_BOARD=wt9234` in a separate build directory.
-  - Defaults: `sdkconfig.defaults`, `sdkconfig.p4_nano.defaults` and
-    `sdkconfig.wt9234.defaults`.
+  - Defaults: `sdkconfig.defaults`, `sdkconfig.p4.defaults`,
+    `sdkconfig.p4_nano.defaults` and `sdkconfig.wt9234.defaults`.
   - Fixed by the board: LCD D/C on GPIO 23, software panel reset, no
     Wi-Fi. Without an I2C codec, the I2S output and audio player remain
     enabled.
@@ -32,7 +45,7 @@ idf.py -B build-wt9234 -D PCSX_BOARD=wt9234 build
     flash a WT9234 build.
 
 - For faster flashing, add `-b 2000000` after `-p PORT`.
-- The L2 cache is 512 KB with 128-byte lines (`sdkconfig.p4_nano.defaults`).
+- The L2 cache is 512 KB with 128-byte lines (`sdkconfig.p4.defaults`).
   - The bootloader sets the same size. After a change of the L2 size, flash
     the bootloader, the partition table and the app together. `idf.py flash`
     does. With built files only:
@@ -91,7 +104,7 @@ esptool --chip esp32p4 -p PORT write-flash \
       not exact, edge pixels are cropped or thin side borders remain.
       Examples: 256 and 320 fill 320; 368 shows 365 source pixels in 319;
       384 shows all pixels in 312 with 4-pixel borders.
-  - With `CONFIG_PCSX_GPU_THREAD_VOUT` off, the core uses one PSRAM frame
+  - Without the GPU thread, the core uses one PSRAM frame
     buffer to retain partial display updates. It waits for PPA reads to
     finish before reusing the buffer.
   - Three panel buffers rotate. A task on CPU1 sends the newest frame,
@@ -105,8 +118,10 @@ esptool --chip esp32p4 -p PORT write-flash \
   - The left and right channels are mixed for the one speaker.
   - The core mix is 6 dB lower to avoid clipping; the DAC volume makes up for
     it.
-  - Sound goes to a 371 ms queue in PSRAM. A task on CPU1 (priority 6, above
-    the GPU thread and the LCD task) plays it in 10 ms blocks. Play starts
+  - Sound goes to a 371 ms queue in PSRAM. A task on CPU0 (priority 6, above
+    the emulator and the LCD tasks) plays it in 10 ms blocks; CPU1 runs the
+    GPU thread, which limits the frame in the heaviest scenes. Without the
+    GPU thread the task runs on CPU1. Play starts
     when 100 ms are queued.
   - Frame pacing (`CONFIG_PCSX_FRAME_PACING`, default on with the speaker):
     frames start at the game's frame rate, to the nearest 1 ms tick; the
@@ -147,18 +162,15 @@ esptool --chip esp32p4 -p PORT write-flash \
     not registered IRAM-safe, and the app writes no flash while it runs, so
     the cache stays on.
   - Without the speaker, sound is dropped and frames run as fast as they can.
-- VRAM rows lie 1056 halfwords apart in memory (`CONFIG_PCSX_VRAM_PAD`,
-  default on), so that frame buffer and texture rows use all cache sets.
+- VRAM rows lie 1056 halfwords apart in memory, so that frame buffer and
+  texture rows use all cache sets.
   - Reads and writes past column 1023 go on at the start of the next row, as
     with 1024-halfword rows. Primitives whose texels or CLUT entries lie
     there are drawn by slower spans that read VRAM by those addresses.
 - L1 data cache autoload: misses and hits in PSRAM outside VRAM load the next
-  cache lines (`CONFIG_PCSX_P4_DCACHE_AUTOLOAD`, default PSRAM except VRAM).
-  - Other choices: off, PS1 RAM, PS1 RAM with VRAM, and all PSRAM.
-  - `CONFIG_PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY` loads them on misses only.
-  - `CONFIG_PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU` adds VRAM while the GPU limits
-    the frame rate (default on; PS1 RAM or PSRAM except VRAM). The GPU
-    thread checks every 16 frames:
+  cache lines.
+  - When the GPU thread converts frames, it adds VRAM while the GPU limits
+    the frame rate. It checks every 16 frames:
     - VRAM goes in when CPU0 waits for the GPU 1 ms per frame or more.
     - It goes out when CPU0 waits less than 0.25 ms and CPU1 idles 2 ms per
       frame or more.
@@ -170,7 +182,8 @@ esptool --chip esp32p4 -p PORT write-flash \
     and screen captures drop the lines loaded during the DMA.
 - `CONFIG_PCSX_P4_PANIC_RECORDS` prints the memory, bus, cache and MSPI error
   records before a panic report (default off).
-- `CONFIG_PCSX_GPU_THREAD` runs the GPU renderer on CPU1 (default off).
+- On the P4 boards with two cores, the GPU renderer runs on CPU1
+  (`CONFIG_PCSX_GPU_THREAD`; off on the ESP-EMU backend).
   - The emulator queues drawing commands. It waits where it needs results,
     such as VRAM reads and display updates.
   - `gpu_wait` measures frontend mutex/condition waits, including wakeup
@@ -181,10 +194,8 @@ esptool --chip esp32p4 -p PORT write-flash \
     for the GPU more than 1 ms per frame (mean of 8 frames, less the second
     task's time), a scale that ends while the GPU thread runs wakes a second
     LCD task on CPU0 instead, until the wait falls under 0.5 ms.
-  - Video output conversion stays on the emulator task, after the drawing
-    it shows.
-  - `CONFIG_PCSX_GPU_THREAD_VOUT` queues display updates with the drawing
-    commands instead (default off). The GPU thread converts each frame after
+  - Display updates are queued with the drawing commands
+    (`CONFIG_PCSX_GPU_THREAD_VOUT`). The GPU thread converts each frame after
     the drawing before it, into one of two PSRAM source buffers, and
     continues with the next commands.
     - Frames get the same size and halving as in the core.
@@ -195,14 +206,16 @@ esptool --chip esp32p4 -p PORT write-flash \
       PS1 frame, 640x512 (default); the largest frame for the panel (368x256
       here, 912 KiB less PSRAM); or a set size. A buffer is never smaller
       than the panel. A larger frame is not shown and is logged with a count.
-    - Two source buffers are allocated only with this option.
+    - Two source buffers are allocated only with the GPU thread; without it,
+      video output conversion stays on the emulator task, after the drawing
+      it shows.
     - The emulator waits while two queued frames are not yet converted.
     - The GPU thread starts the PPA scale of the frame when the PPA and a
       panel buffer are free; otherwise a task on CPU0 starts it later. A frame
       that waits for the PPA is replaced by a newer one.
     - `CONFIG_PCSX_P4_OUTPUT_NO_DROP` keeps every frame for checking output.
       Emulation then slows to the panel rate.
-    - `CONFIG_PCSX_P4_CONVERT_DMA` (default on): the rows of 15-bit frames go
+    - With ESP-IDF v6.1, the rows of 15-bit frames go
       through the BitScrambler (a GDMA loopback) while the GPU thread waits.
       24-bit frames, the 640 and 512 to 320 picks, odd widths and rows that
       wrap at the right edge of VRAM stay on the CPU, and so does every frame

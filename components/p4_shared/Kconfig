@@ -4,6 +4,11 @@ menu "PCSX P4 shared"
 config PCSX_WT9234
     bool
 
+# The physical P4 boards build this component; the ESP-EMU backend does not.
+config PCSX_P4_BOARD
+    bool
+    default y
+
 config PCSX_P4_OSD
     bool "Draw the status overlay"
     default y
@@ -39,62 +44,6 @@ config PCSX_P4_GAME_DIR
     help
         Loads the first CUE file in this folder. When empty, loads the
         first CUE file by path in /sdcard/roms and its folders.
-
-choice PCSX_P4_DCACHE_AUTOLOAD
-    prompt "L1 data cache autoload"
-    default PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
-    help
-        Accesses in the chosen PSRAM areas load the next cache lines.
-        When VRAM is covered, VRAM fills by the PPA pause it. SD reads and
-        screen captures drop lines loaded during the DMA.
-
-config PCSX_P4_DCACHE_AUTOLOAD_OFF
-    bool "Off"
-
-config PCSX_P4_DCACHE_AUTOLOAD_RAM
-    bool "PS1 RAM"
-
-config PCSX_P4_DCACHE_AUTOLOAD_RAM_VRAM
-    bool "PS1 RAM and VRAM"
-
-config PCSX_P4_DCACHE_AUTOLOAD_PSRAM
-    bool "All PSRAM"
-
-config PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
-    bool "PSRAM except VRAM"
-
-endchoice
-
-config PCSX_P4_CONVERT_DMA
-    bool "Convert 15-bit frames with the BitScrambler"
-    depends on PCSX_GPU_THREAD_VOUT
-    default y
-    help
-        The GPU thread converts the rows of 15-bit frames with the
-        BitScrambler (a GDMA loopback) and waits for it, instead of the CPU.
-        Frames with 24-bit color, the 640 or 512 to 320 pick, odd widths or
-        rows that wrap at the right edge of VRAM keep the CPU convert. The
-        first frame runs a check against the CPU convert; a failed check
-        keeps the CPU. Needs IDF v6.1 (private GDMA calls); other versions
-        keep the CPU.
-
-config PCSX_P4_DCACHE_AUTOLOAD_VRAM_GPU
-    bool "Add VRAM while the GPU limits the frame rate"
-    depends on PCSX_P4_DCACHE_AUTOLOAD_RAM || PCSX_P4_DCACHE_AUTOLOAD_PSRAM_NO_VRAM
-    depends on PCSX_GPU_THREAD_VOUT
-    default y
-    help
-        The GPU thread adds VRAM to the autoload areas while the emulator
-        waits for it, and takes it out when the emulator does not wait and
-        CPU1 has idle time again (see the README). VRAM fills by the PPA
-        pause autoload while VRAM is covered.
-
-config PCSX_P4_DCACHE_AUTOLOAD_MISS_ONLY
-    bool "Load next lines on misses only"
-    depends on !PCSX_P4_DCACHE_AUTOLOAD_OFF
-    default n
-    help
-        Without it, hits in an autoload area also load the next lines.
 
 choice PCSX_P4_SOURCE_BUFFER
     prompt "Converted frame buffer size"

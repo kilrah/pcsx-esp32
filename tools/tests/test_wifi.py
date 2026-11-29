@@ -188,7 +188,7 @@ class WifiTest(unittest.TestCase):
                       (REPO / "sdkconfig.wt9234.defaults").read_text())
         # Internal RAM: the kept stacks and event loop in PSRAM, received packets copied
         # into PSRAM pbufs, and no NVS on the host.
-        for name in ("sdkconfig.p4_nano.defaults", "sdkconfig.osptek_p4c5.defaults"):
+        for name in ("sdkconfig.p4.defaults",):
             defaults = (REPO / name).read_text()
             for key in ("CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y",
                         "CONFIG_ESP_EVENT_LOOP_IN_EXT_RAM=y", "CONFIG_LWIP_L2_TO_L3_COPY=y",

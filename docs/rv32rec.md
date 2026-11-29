@@ -2,14 +2,15 @@
 
 - Details of the RV32 dynamic recompiler.
 
-- Off by default. `sdkconfig.rv32rec.defaults` enables it and disables
-  `CONFIG_ESP_SYSTEM_MEMPROT`, because generated code runs from PSRAM.
-
-```sh
-idf.py -B build-p4-rec -D PCSX_BOARD=p4_nano \
-  -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.p4_nano.defaults;sdkconfig.rv32rec.defaults" \
-  build
-```
+- On by default on the P4 boards: `sdkconfig.p4.defaults` sets
+  `CONFIG_PCSX_RV32REC` and disables `CONFIG_ESP_SYSTEM_MEMPROT`, because
+  generated code runs from PSRAM.
+- For comparison, `CONFIG_PCSX_RV32REC=n` (menuconfig, in the same build)
+  runs the interpreter. `CONFIG_ESP_SYSTEM_MEMPROT` is a separate setting:
+  it can be turned on again only with the recompiler off.
+- Defaults apply to a new `sdkconfig` only.
+- The ESP-EMU backend runs the interpreter; `sdkconfig.rv32rec.defaults`
+  holds the same two lines.
 
 - Blocks of guest RAM code are translated, up to 128 instructions and
   not across a 4 KiB page. `v0`, `v1`, `a0`, `s0`, `at`, `ra`, and `sp`

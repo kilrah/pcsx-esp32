@@ -23,7 +23,7 @@ extern int mock_core, mock_semaphore_fails, mock_semaphores, mock_live, mock_cal
 extern unsigned mock_prio;
 
 static pthread_t ran_on;
-static int runs, nested;
+static int runs;
 static bool done;
 
 static void job(void *arg)
@@ -34,22 +34,9 @@ static void job(void *arg)
     *(bool *)arg = true;
 }
 
-static __attribute__((unused)) void inner(void *arg)
-{
-    assert(pthread_equal(pthread_self(), ran_on));
-    nested++;
-}
-
 static __attribute__((unused)) void no_fork(void *arg)
 {
     *(bool *)arg = !mdec_run_can_fork();
-}
-
-static __attribute__((unused)) void outer(void *arg)
-{
-    ran_on = pthread_self();
-    mdec_run(inner, NULL);
-    runs++;
 }
 
 int main(void)
@@ -117,21 +104,6 @@ int main(void)
     mock_caller_core = !MOCK_CORE;
     mdec_run_stats(&worker, &direct, &wait);
     assert(worker == 201 && direct == 102 && mdec_run_stack_free() == 1234);
-#elif MOCK_CORE >= 0
-    /* One worker for the application; init again does nothing. */
-    assert(mock_core == MOCK_CORE && mock_prio == 5 && mock_live == 3);
-    /* On the worker; the call returns after the function has ended. */
-    for (int i = 0; i < 200; i++)
-    {
-        done = false;
-        mdec_run(job, &done);
-        assert(done && runs == 3 + i && !pthread_equal(ran_on, pthread_self()));
-    }
-    /* A call from the worker runs there directly. */
-    mdec_run(outer, NULL);
-    assert(nested == 1 && runs == 203);
-    mdec_run_stats(&worker, &direct, &wait);
-    assert(worker == 201 && direct == 3 && mdec_run_stack_free() == 1234);
 #else
     assert(mock_core < 0 && !mock_live);
     done = false;

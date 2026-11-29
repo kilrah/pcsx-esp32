@@ -14,26 +14,24 @@ from test_mdec_run import HEADERS
 REPO = Path(__file__).resolve().parents[2]
 CORE = REPO / "components/pcsx/core"
 
-SPLIT = "#define CONFIG_PCSX_MDEC_RUN_SPLIT 1\n#define CONFIG_PCSX_MDEC_SPLIT_MIN 4\n"
+SPLIT = "#define CONFIG_PCSX_MDEC_RUN_SPLIT 1\n"
 SPLIT_DEFINES = ["-DPCSX_MDEC_RUN", "-DPCSX_MDEC_SPLIT"]
-WORKER = "#define CONFIG_PCSX_MDEC_SPLIT_CORE %d\n"
 
 # Name: (mdec.c defines, sdkconfig.h, sanitizer)
 VARIANTS = {
-    "direct": ([], "#define CONFIG_PCSX_MDEC_RUN_CALLER 1\n", "address"),
-    "caller": (["-DPCSX_MDEC_RUN"], "#define CONFIG_PCSX_MDEC_RUN_CALLER 1\n", "address"),
-    "cpu1": (["-DPCSX_MDEC_RUN"], "#define CONFIG_PCSX_MDEC_RUN_CPU1 1\n", "address"),
-    "cpu1-thread": (["-DPCSX_MDEC_RUN"], "#define CONFIG_PCSX_MDEC_RUN_CPU1 1\n", "thread"),
+    "direct": ([], "", "address"),
+    "caller": (["-DPCSX_MDEC_RUN"], "", "address"),
     # Caller on CPU0, worker on CPU1
-    "split": (SPLIT_DEFINES, SPLIT + WORKER % 1, "address,undefined"),
-    "split-thread": (SPLIT_DEFINES, SPLIT + WORKER % 1, "thread"),
+    "split": (SPLIT_DEFINES, SPLIT, "address,undefined"),
+    "split-thread": (SPLIT_DEFINES, SPLIT, "thread"),
     # Caller on CPU1, worker on CPU0
-    "split-w0": (SPLIT_DEFINES + ["-DCALLER_CORE=1"], SPLIT + WORKER % 0, "address,undefined"),
+    "split-w0": (SPLIT_DEFINES + ["-DCALLER_CORE=1", "-DMDEC_WORKER_CORE=0"], SPLIT,
+                 "address,undefined"),
     # Small start table: the size fallback
-    "split-max": (SPLIT_DEFINES + ["-DMDEC_SPLIT_MAX=7"], SPLIT + WORKER % 1, "address"),
+    "split-max": (SPLIT_DEFINES + ["-DMDEC_SPLIT_MAX=7"], SPLIT, "address"),
     # The caller on the worker's core: the core fallback only
-    "split-same1": (SPLIT_DEFINES + ["-DCALLER_CORE=1"], SPLIT + WORKER % 1, "address"),
-    "split-same0": (SPLIT_DEFINES, SPLIT + WORKER % 0, "address"),
+    "split-same1": (SPLIT_DEFINES + ["-DCALLER_CORE=1"], SPLIT, "address"),
+    "split-same0": (SPLIT_DEFINES + ["-DMDEC_WORKER_CORE=0"], SPLIT, "address"),
 }
 
 REASONS = ("done", "small", "core", "align", "size", "scan", "overlap")

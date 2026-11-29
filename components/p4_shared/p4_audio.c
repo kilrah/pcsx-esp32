@@ -96,6 +96,13 @@ static struct audio_player *player;
 static int16_t *block;
 static struct audio_slots slots;
 static TaskHandle_t task;
+/* CPU0 beside the emulator when the GPU thread holds CPU1, where the
+   renderer limits the frame; CPU1 without it. */
+#if CONFIG_PCSX_GPU_THREAD
+#define AUDIO_CORE 0
+#else
+#define AUDIO_CORE 1
+#endif
 static atomic_uint i2s_overflows;
 /* Requested DAC volume, stretch and speaker on or off; the player task
    owns the codec and applies them. */
@@ -276,7 +283,7 @@ static bool dac_volume(int db)
     return codec_volume(db) == ESP_OK;
 }
 
-/* CPU1: blocks on the I2S DMA, so the speaker clock paces the queue. The
+/* AUDIO_CORE: blocks on the I2S DMA, so the speaker clock paces the queue. The
    DAC is muted after a flush until sound plays again. A stretch change or
    the speaker turned on takes effect at a flush; turned off, the speaker
    plays silence with the DAC muted and the amplifier off. */
@@ -526,10 +533,10 @@ esp_err_t p4_audio_init(void)
         AUDIO_TRY(codec_start());
     /* The DAC stays muted until the first queued sound plays. */
     AUDIO_TRY(gpio_set_level(AUDIO_PIN_AMPLIFIER, 1));
-    /* Above the GPU thread (4) and the LCD task (5) on CPU1. The stack is in
-       PSRAM; the task makes no flash calls. */
+    /* Above the emulator and the LCD tasks (up to 5) on its core. The stack
+       is in PSRAM; the task makes no flash calls. */
     if (xTaskCreatePinnedToCoreWithCaps(player_task, "pcsx_audio", 4096, NULL,
-            tskIDLE_PRIORITY + 6, &task, 1, MALLOC_CAP_SPIRAM) != pdPASS)
+            tskIDLE_PRIORITY + 6, &task, AUDIO_CORE, MALLOC_CAP_SPIRAM) != pdPASS)
     {
         task = NULL;
         result = ESP_ERR_NO_MEM;

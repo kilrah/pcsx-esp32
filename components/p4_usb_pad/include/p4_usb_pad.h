@@ -19,7 +19,8 @@
 #if CONFIG_PCSX_P4_USB_PAD
 /* Supports XInput (Xbox 360 class), Xbox One, Switch Pro Controller,
    DualShock 4 and DualSense devices. With CONFIG_PCSX_P4_USB_BT, USB HCI
-   adapters provide Bluetooth Classic HID pads. Tasks run on CPU1. */
+   adapters provide Bluetooth Classic HID pads. The USB tasks run on CPU0
+   with the GPU thread (else CPU1), the Bluetooth tasks on CPU1. */
 esp_err_t p4_usb_pad_init(void);
 /* Held buttons of the wired and Bluetooth pads, or 0 without a pad. */
 uint32_t p4_usb_pad_read(void);

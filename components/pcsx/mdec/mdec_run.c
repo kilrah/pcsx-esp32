@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* MDEC decoding on a configured core; see mdec_run.h. The emulator task
-   submits one DMA call's decoding and waits. */
+/* The MDEC split worker; see mdec_run.h. The emulator task forks part of
+   one DMA call's decoding to it and waits at the join. */
 
 #include "mdec_run.h"
 
@@ -17,17 +17,17 @@
 
 #define TAG "mdec_run"
 
-#if CONFIG_PCSX_MDEC_RUN_CPU0
-#define CORE 0
-#elif CONFIG_PCSX_MDEC_RUN_CPU1
-#define CORE 1
-#elif CONFIG_PCSX_MDEC_RUN_SPLIT
-/* The worker only takes forked parts; the caller runs mdec_run() jobs. */
-#define CORE CONFIG_PCSX_MDEC_SPLIT_CORE
+#if CONFIG_PCSX_MDEC_RUN_SPLIT
+/* The worker only takes forked parts; the caller runs mdec_run() jobs. The
+   host tests also put it on CPU0. */
+#ifndef MDEC_WORKER_CORE
+#define MDEC_WORKER_CORE 1
+#endif
+#define CORE MDEC_WORKER_CORE
 #define SPLIT 1
 #endif
 
-#ifdef CORE
+#ifdef SPLIT
 /* Above the GPU thread on CPU1, as the LCD tasks, since the caller waits */
 #define PRIO (tskIDLE_PRIORITY + 5)
 /* blk, the IDCT, the RGB24 conversion and its kernel, with margin */
@@ -58,7 +58,7 @@ static uint64_t wait_cycles;
 
 void mdec_run_init(void)
 {
-#ifdef CORE
+#ifdef SPLIT
     TaskHandle_t task;
 
     if (worker)
@@ -80,32 +80,12 @@ void mdec_run_init(void)
         return;
     }
     worker = task;
-#ifdef SPLIT
     ESP_LOGI(TAG, "MDEC split worker on CPU%d", CORE);
-#else
-    ESP_LOGI(TAG, "MDEC decoding on CPU%d", CORE);
-#endif
 #endif
 }
 
 void mdec_run(void (*fn)(void *), void *arg)
 {
-#if defined(CORE) && !defined(SPLIT)
-    if (worker && xTaskGetCurrentTaskHandle() != worker)
-    {
-        uint32_t t = esp_cpu_get_cycle_count();
-
-        xSemaphoreTake(lock, portMAX_DELAY);
-        job.fn = fn;
-        job.arg = arg;
-        xSemaphoreGive(start);
-        xSemaphoreTake(done, portMAX_DELAY);
-        worker_calls++;
-        wait_cycles += esp_cpu_get_cycle_count() - t;
-        xSemaphoreGive(lock);
-        return;
-    }
-#endif
     direct_calls++;
     fn(arg);
 }
@@ -172,7 +152,7 @@ void mdec_run_reset(void)
 
 uint32_t mdec_run_stack_free(void)
 {
-#ifdef CORE
+#ifdef SPLIT
     if (worker)
         return uxTaskGetStackHighWaterMark(worker);
 #endif

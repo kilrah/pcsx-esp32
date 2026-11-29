@@ -26,8 +26,13 @@
 #include "libretro.h"
 #include "usb/usb_host.h"
 
+/* With the GPU thread on CPU1, which limits the frame in the heaviest
+   scenes, CPU0 beside the emulator; else CPU1. The USB interrupt follows
+   the library task. The Bluetooth host tasks stay on CPU1 (p4_usb_bt.c). */
 #if CONFIG_FREERTOS_UNICORE
 #define PAD_TASK_CORE tskNO_AFFINITY
+#elif CONFIG_PCSX_GPU_THREAD
+#define PAD_TASK_CORE 0
 #else
 #define PAD_TASK_CORE 1
 #endif

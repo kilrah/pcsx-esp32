@@ -504,7 +504,7 @@ def main(argv=None):
     r.add_argument("--min-stack", type=int, default=1024,
                    help="least free worker stack in bytes (worker and split policies)")
     r.add_argument("--split-min", type=int, default=4,
-                   help="CONFIG_PCSX_MDEC_SPLIT_MIN of the build")
+                   help="MDEC_SPLIT_MIN of the build (mdec_split.h)")
     r.add_argument("--max-c", type=int, default=0, help="most C-converted RGB24 blocks")
     r.add_argument("log")
     caller_help = "core of the emulator task (main task; default 0)"

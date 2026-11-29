@@ -9,14 +9,12 @@
   - WT9234-TINY: P4 Nano board code without Wi-Fi.
   - OSPTEK P4C5: 800x480 MIPI DSI LCD, touch panel, USB port.
 - Features on the P4 boards:
-  - Optional RV32 dynamic recompiler.
-  - Optional GPU thread on CPU1.
+  - RV32 dynamic recompiler on CPU0, GPU renderer (UNAI) on CPU1.
   - HLE BIOS; no BIOS file is needed.
   - Games, save states and memory cards on the SD card.
   - Speaker sound with frame pacing.
   - Full-screen menu with save state pictures, a game list and settings.
-  - Status overlay: CPU use, FPS, speed and memory, with code cache use
-    when the dynamic recompiler is on.
+  - Status overlay: CPU use, FPS, speed, memory and JIT cache.
   - Wi-Fi and File Transfer from a web browser (P4 Nano, P4C5).
   - Touch Virtual Pad, USB and Bluetooth gamepads (P4C5).
 
@@ -88,6 +86,8 @@ tools/run-espemu.sh
 
 | Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano | WT9234-TINY | P4C5 |
 | --- | --- | --- | --- | --- | --- |
+| `RV32REC` | RV32 dynamic recompiler | - | on | on | on |
+| `RV32REC_CODE_KB` | Dynamic recompiler code cache (KiB) | - | 13312 | 13312 | 10240 |
 | `GPU_APPROX` | GPU Approx in the menu and console | off | off | off | off |
 | `FRAME_PACING` | Pace frames to the game's rate | off | on | on | on |
 | `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 | -1 |
@@ -105,7 +105,6 @@ tools/run-espemu.sh
 | `P4_USB_BT` | USB Bluetooth adapters | - | - | - | on |
 | `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 | 80 | - |
 | `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on | on | off |
-| `GPU_THREAD` | Render GPU commands on CPU1 | off | off | off | off |
 
 ## Use on the P4 boards
 

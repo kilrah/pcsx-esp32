@@ -165,7 +165,7 @@ class SdReadTest(unittest.TestCase):
     def test_fast_seek(self):
         # Disc images are opened read-only (fopen "rb"), which IDF gives a
         # cluster map; without it a far seek walks the FAT chain on CPU0.
-        defaults = (REPO / "sdkconfig.p4_nano.defaults").read_text().splitlines()
+        defaults = (REPO / "sdkconfig.p4.defaults").read_text().splitlines()
         self.assertIn("CONFIG_FATFS_USE_FASTSEEK=y", defaults)
         self.assertIn("CONFIG_FATFS_FAST_SEEK_BUFFER_SIZE=256", defaults)
         file = (REPO / "components/p4_shared/p4_file.c").read_text()
