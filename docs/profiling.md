@@ -96,6 +96,14 @@ python3 tools/espemu-host.py "roms/Game Name/Game Name.cue" \
       `run:io:gpu_wait:wait:compiles`: retro_run time, its I/O waits, GPU
       waits and the wait after the frame (ms), and code blocks translated.
     - `GPU_YIELD`: GPU thread yields with mean/max time.
+    - `PACE`, with the frame-boundary hold: frames with the hold's gate open,
+      the hold (mean/max), the wait in the flip requests (mean/max), frames
+      under half the margin (`late`), without a flip wait (`zero`) and at
+      the cap, the GPU thread's wait for commands over the hold and the
+      frame (mean/max, and frames with one), all GPU waits in `retro_run`
+      (`run_wait`), oversleep (mean/max and frames), frames cut by the
+      ceiling, and the GPU thread's wait during the hold (mean/max and
+      frames).
     - `JIT`, with the RV32 recompiler: code cache use at the end, and flushes
       because the cache was full, blocks and step blocks translated, and code
       regions dropped to make room (`drops`) inside the range.

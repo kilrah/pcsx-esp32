@@ -58,12 +58,20 @@ static esp_timer_handle_t task_timer(TaskHandle_t task)
     return NULL;
 }
 
-void pcsx_sleep_us(uint32_t us)
+bool pcsx_sleep_try_us(uint32_t us)
 {
     esp_timer_handle_t timer = task_timer(xTaskGetCurrentTaskHandle());
 
     ulTaskNotifyTake(pdTRUE, 0);
     if (!timer || esp_timer_start_once(timer, us) != ESP_OK)
+        return false;
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    return true;
+}
+
+void pcsx_sleep_us(uint32_t us)
+{
+    if (!pcsx_sleep_try_us(us))
     {
         bool warn;
 
@@ -74,7 +82,5 @@ void pcsx_sleep_us(uint32_t us)
         if (warn)
             ESP_LOGW(TAG, "No esp_timer wait for this task; using tick delays");
         vTaskDelay(((uint64_t)us * configTICK_RATE_HZ + 999999) / 1000000 + 1);
-        return;
     }
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 }

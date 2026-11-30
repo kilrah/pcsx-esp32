@@ -17,6 +17,7 @@
 #include "pcsx_frameskip.h"
 #include "pcsx_map.h"
 #include "pcsx_memcard.h"
+#include "pcsx_pace.h"
 #include "pcsx_pacing.h"
 #include "pcsx_png.h"
 #include "pcsx_preview.h"
@@ -282,11 +283,35 @@ void __wrap_GPUwriteStatus(uint32_t data)
 /* Flip requests to the GPU thread, timed at entry; the call may wait. */
 void __real_gpu_async_flip(struct psx_gpu *gpu,
         const struct pl_vout_async *ops, const struct pl_vout_frame *frame);
+#if CONFIG_PCSX_PACE_GPU
+/* CPU0's wait inside the flip requests (the queue of flips full): the wait
+   the frame-boundary hold can move; frontend task only */
+static uint32_t flip_wait_us;
+#endif
+
 void __wrap_gpu_async_flip(struct psx_gpu *gpu,
         const struct pl_vout_async *ops, const struct pl_vout_frame *frame)
 {
     pcsx_frameskip_gpu_request(&fskip_gpu, esp_timer_get_time());
+#if CONFIG_PCSX_PACE_GPU
+    uint32_t start = pcsx_threads_wait_us();
+#endif
     __real_gpu_async_flip(gpu, ops, frame);
+#if CONFIG_PCSX_PACE_GPU
+    flip_wait_us += pcsx_threads_wait_us() - start;
+#endif
+}
+#endif
+
+#if CONFIG_PCSX_PACE_GPU
+/* Holds before a frame only with the GPU thread's output, not while
+   frameskip skips or is fixed, and not for Weave of 480 lines */
+static bool pace_gate(void)
+{
+    unsigned threshold;
+
+    return pcsx_vout_async() && !gpu.frameskip.active && pcsx_board_frameskip(&threshold, NULL) <= 0
+            && !(gpu_ilace_i480(&gpu) && interlace == PCSX_INTERLACE_WEAVE);
 }
 #endif
 
@@ -632,6 +657,10 @@ esp_err_t pcsx_frontend_run(const char *path)
             pcsx_pacing_init(&pacing, av.timing.fps, esp_timer_get_time());
 #endif
             double period_us = 1000000.0 / av.timing.fps;
+#if CONFIG_PCSX_PACE_GPU
+            struct pcsx_pace pace;
+            pcsx_pace_reset(&pace);
+#endif
             pcsx_frameskip_gpu_reset(&fskip_gpu);
             pcsx_board_gpu_wait(0, NULL, true);
             output_result = pcsx_profile_start(pcsx_board_profile, pcsx_board_drain_output);
@@ -646,6 +675,9 @@ esp_err_t pcsx_frontend_run(const char *path)
                     pcsx_pacing_restart(&pacing, esp_timer_get_time());
 #endif
                     pcsx_frameskip_gpu_reset(&fskip_gpu);
+#if CONFIG_PCSX_PACE_GPU
+                    pcsx_pace_reset(&pace);
+#endif
                     pcsx_board_gpu_wait(0, NULL, true);
                 }
                 if (audio_status)
@@ -675,15 +707,71 @@ esp_err_t pcsx_frontend_run(const char *path)
 #if CONFIG_PCSX_GPU_THREAD
                 uint32_t wait_start = pcsx_threads_wait_us();
                 pcsx_board_gpu_wait_begin();
+#if CONFIG_PCSX_PACE_GPU
+                /* While the GPU limits: the wait moved before the frame. It
+                   counts in the wait total, so the readers of frame_wait and
+                   the GPU-limit rule see the same slack as without it. */
+                /* the time first: the clamp's span then covers the snapshot's */
+                uint32_t idle_at = esp_timer_get_time(), idle_start = pcsx_threads_gpu_idle_us();
+                /* the gate again: a frameskip or mode change since the rule */
+                uint32_t hold = pace_gate() ? pace.hold : 0, held = hold ? pcsx_threads_hold_us(hold) : 0;
+                /* the GPU thread's wait during the hold, for the log */
+                uint32_t idle_mid = pcsx_threads_gpu_idle_us();
+                uint32_t idle_mid_span = (uint32_t)esp_timer_get_time() - idle_at;
+                uint32_t flip_start = flip_wait_us;
+#endif
 #endif
                 uint32_t wait_epoch = fskip_gpu.epoch;
                 int64_t start = esp_timer_get_time();
                 retro_run();
                 uint32_t run_us = esp_timer_get_time() - start;
+#if CONFIG_PCSX_PACE_GPU
+                /* the ends of W and the GPU thread's idle, with frame_wait's */
+                uint32_t idle_end = pcsx_threads_gpu_idle_us(), flip_end = flip_wait_us;
+                uint32_t idle_span = (uint32_t)esp_timer_get_time() - idle_at;
+#endif
 #if CONFIG_PCSX_GPU_THREAD
                 uint32_t frame_wait = pcsx_threads_wait_us() - wait_start;
                 pcsx_frameskip_gpu_wait(&fskip_gpu, frame_wait, wait_epoch);
                 pcsx_board_gpu_wait(frame_wait, pcsx_threads_gpu_task(), false);
+#if CONFIG_PCSX_PACE_GPU
+                {
+                    /* no hold while frameskip skips or is fixed, without the GPU
+                       thread's output, or for Weave of 480 lines */
+                    /* W: the wait in the flip requests; all of retro_run's
+                       (frame_wait less the hold, the same counter) for the log */
+                    uint32_t flip_wait = flip_end - flip_start;
+                    uint32_t raw_wait = frame_wait > held ? frame_wait - held : 0;
+                    /* within the time between the two reads, whatever the totals did */
+                    int32_t idle_delta = (int32_t)(idle_end - idle_start);
+                    int32_t hold_delta = (int32_t)(idle_mid - idle_start);
+                    uint32_t idle = idle_delta < 0 ? 0 : (uint32_t)idle_delta > idle_span ? idle_span
+                            : (uint32_t)idle_delta;
+                    uint32_t hold_idle = !held || hold_delta < 0 ? 0
+                            : (uint32_t)hold_delta > idle_mid_span ? idle_mid_span : (uint32_t)hold_delta;
+                    bool gate = pace_gate();
+                    struct pcsx_pace_params params;
+
+#if CONFIG_PCSX_PACE_GPU_TUNE
+                    pcsx_control_pace(&params.margin_us, &params.cap_us);
+#else
+                    params = (struct pcsx_pace_params){PCSX_PACE_MARGIN_US, PCSX_PACE_CAP_US};
+#endif
+                    /* the GPU thread's wait for commands in the hold and the
+                       frame: a hold too long shows in either (the first commands
+                       come late); stray short waits are under the rule's threshold */
+                    pcsx_pace_next(&pace, &params, hold, held, flip_wait, idle, gate);
+                    if (gate)
+                    {
+                        const uint32_t none = PCSX_PROFILE_OUTPUT_NONE;
+                        uint32_t v[] = {hold, flip_wait, flip_wait < params.margin_us / 2 ? 1 : none,
+                                hold && hold == params.cap_us ? 1 : none, !flip_wait ? 1 : none,
+                                idle ? idle : none, raw_wait, held > hold ? held - hold : none,
+                                pace.ceiled ? 1 : none, hold_idle ? hold_idle : none};
+                        pcsx_profile_outputs(PCSX_PROFILE_OUT_PACE_HOLD, v, sizeof(v) / sizeof(v[0]));
+                    }
+                }
+#endif
 #else
                 pcsx_frameskip_gpu_wait(&fskip_gpu, 0, wait_epoch);
 #endif

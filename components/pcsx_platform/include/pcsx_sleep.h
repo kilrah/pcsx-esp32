@@ -5,6 +5,7 @@
 #ifndef PCSX_SLEEP_H
 #define PCSX_SLEEP_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Blocks the calling task for at least us microseconds with esp_timer
@@ -15,5 +16,8 @@
    never freed), and that use their task notification for nothing else (the
    wait takes it, and the timer gives it). */
 void pcsx_sleep_us(uint32_t us);
+/* The same with the esp_timer only: false, without waiting, when this task
+   has no timer (no tick delay). */
+bool pcsx_sleep_try_us(uint32_t us);
 
 #endif

@@ -234,6 +234,25 @@ enum pcsx_gpu_approx pcsx_control_gpu_approx(void)
 }
 #endif
 
+#if CONFIG_PCSX_PACE_GPU_TUNE
+/* main/pcsx_pace.h: PCSX_PACE_MARGIN_US, PCSX_PACE_CAP_US */
+static uint32_t pace_margin = 700, pace_cap = 4500;
+
+void pcsx_control_set_pace(uint32_t margin_us, uint32_t cap_us)
+{
+    if (margin_us)
+        __atomic_store_n(&pace_margin, margin_us, __ATOMIC_RELAXED);
+    if (cap_us)
+        __atomic_store_n(&pace_cap, cap_us, __ATOMIC_RELAXED);
+}
+
+void pcsx_control_pace(uint32_t *margin_us, uint32_t *cap_us)
+{
+    *margin_us = __atomic_load_n(&pace_margin, __ATOMIC_RELAXED);
+    *cap_us = __atomic_load_n(&pace_cap, __ATOMIC_RELAXED);
+}
+#endif
+
 /* The ticket goes into the request word, so the frontend task reads both
    at once. */
 static uint32_t queue_request(unsigned kind)

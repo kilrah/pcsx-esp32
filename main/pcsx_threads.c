@@ -10,6 +10,7 @@
 
 #include "pcsx_profile.h"
 #include "pcsx_threads.h"
+#include "pcsx_sleep.h"
 #include "pcsxr-threads.h"
 
 #include <pthread.h>
@@ -193,6 +194,60 @@ uint32_t pcsx_threads_wait_us(void)
     return __atomic_load_n(&wait_us, __ATOMIC_RELAXED);
 }
 
+#if CONFIG_PCSX_PACE_GPU
+/* The GPU thread's waits for commands (queue empty): the total of the
+   ended ones and the start of the open one, changed by the GPU thread
+   under idle_seq (odd while it changes them), read by the frontend */
+static uint32_t gpu_idle_us, idle_seq, idle_since;
+static bool idle_open;
+
+/* The time is read after the odd count is out: a reader that saw the wait
+   open at some time read its count before this change began, so before
+   the time read here, and never counts more than the change will close. */
+static void idle_change(bool open)
+{
+    __atomic_fetch_add(&idle_seq, 1, __ATOMIC_ACQ_REL);
+    uint32_t now = (uint32_t)esp_timer_get_time();
+#ifdef PCSX_THREADS_IDLE_HOOK
+    PCSX_THREADS_IDLE_HOOK();
+#endif
+    if (!open)
+        __atomic_store_n(&gpu_idle_us, gpu_idle_us + (now - idle_since), __ATOMIC_RELAXED);
+    __atomic_store_n(&idle_since, now, __ATOMIC_RELAXED);
+    __atomic_store_n(&idle_open, open, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&idle_seq, 1, __ATOMIC_RELEASE);
+}
+
+uint32_t pcsx_threads_hold_us(uint32_t us)
+{
+    int64_t start = esp_timer_get_time();
+
+    /* a tick delay would hold whole ticks: no hold then */
+    if (!pcsx_sleep_try_us(us))
+        return 0;
+    uint32_t held = esp_timer_get_time() - start;
+    __atomic_fetch_add(&wait_us, held, __ATOMIC_RELAXED);
+    return held;
+}
+
+uint32_t pcsx_threads_gpu_idle_us(void)
+{
+    for (;;)
+    {
+        uint32_t seq = __atomic_load_n(&idle_seq, __ATOMIC_ACQUIRE);
+        uint32_t total = __atomic_load_n(&gpu_idle_us, __ATOMIC_RELAXED);
+        uint32_t since = __atomic_load_n(&idle_since, __ATOMIC_RELAXED);
+        bool open = __atomic_load_n(&idle_open, __ATOMIC_RELAXED);
+        uint32_t now = (uint32_t)esp_timer_get_time();
+
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (!(seq & 1) && __atomic_load_n(&idle_seq, __ATOMIC_RELAXED) == seq)
+            /* a wait still open counts up to now */
+            return total + (open ? now - since : 0);
+    }
+}
+#endif
+
 void slock_lock(struct slock *lock)
 {
     if (esp_cpu_get_core_id() == 0)
@@ -242,6 +297,16 @@ void scond_wait(struct scond *cond, struct slock *lock)
 
     if (esp_cpu_get_core_id() != 0)
     {
+#if CONFIG_PCSX_PACE_GPU
+        /* the GPU thread waits here only for commands */
+        if (xTaskGetCurrentTaskHandle() == __atomic_load_n(&gpu_task, __ATOMIC_RELAXED))
+        {
+            idle_change(true);
+            pthread_cond_wait(&cond->cond, &lock->mutex);
+            idle_change(false);
+            return;
+        }
+#endif
         pthread_cond_wait(&cond->cond, &lock->mutex);
         return;
     }

@@ -91,6 +91,7 @@ tools/run-espemu.sh
 | `GPU_APPROX` | GPU Approx in the menu and console | off | on | on | on |
 | `GPU_APPROX_DEFAULT` | GPU Approx before a saved choice | - | Flat | Flat | Flat |
 | `GPU_APPROX_FLAT` | Flat vertex color spread limit (of 255) | - | 16 | 16 | 16 |
+| `PACE_GPU` | Hold the emulator before a frame while the GPU limits the frame rate | - | off | off | on |
 | `FRAME_PACING` | Pace frames to the game's rate | off | on | on | on |
 | `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 | -1 |
 | `STATE_AUTO` | Auto state save and load | on | on | on | on |

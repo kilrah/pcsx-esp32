@@ -77,5 +77,10 @@ enum pcsx_gpu_approx
 };
 void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode);
 enum pcsx_gpu_approx pcsx_control_gpu_approx(void);
+/* CONFIG_PCSX_PACE_GPU_TUNE (measurement): the hold's margin and cap (us),
+   set by the console, read by the frontend task each frame; 0 keeps a
+   value. Starts at main/pcsx_pace.h's constants. */
+void pcsx_control_set_pace(uint32_t margin_us, uint32_t cap_us);
+void pcsx_control_pace(uint32_t *margin_us, uint32_t *cap_us);
 
 #endif

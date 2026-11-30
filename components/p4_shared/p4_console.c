@@ -229,6 +229,25 @@ static void approx_command(const char *args)
 }
 #endif
 
+#if CONFIG_PCSX_PACE_GPU_TUNE
+/* "pace [margin_us [cap_us]]": the frame-boundary hold while it is tuned
+   (0 keeps a value) */
+static void pace_command(const char *args)
+{
+    unsigned margin = 0, cap = 0;
+
+    if (args[0] && sscanf(args, "%u %u", &margin, &cap) < 1)
+    {
+        ESP_LOGW(TAG, "Use pace [margin_us [cap_us]]");
+        return;
+    }
+    pcsx_control_set_pace(margin, cap);
+    uint32_t m, c;
+    pcsx_control_pace(&m, &c);
+    ESP_LOGI(TAG, "Pace: margin %"PRIu32" us, cap %"PRIu32" us", m, c);
+}
+#endif
+
 /* Print or set the requested rule states. */
 static void rule_command(const char *args)
 {
@@ -301,6 +320,10 @@ static void command_line(const char *line)
 #if CONFIG_PCSX_GPU_APPROX
     else if (strncmp(line, "approx", 6) == 0 && (!line[6] || line[6] == ' '))
         approx_command(line[6] ? line + 7 : "");
+#endif
+#if CONFIG_PCSX_PACE_GPU_TUNE
+    else if (strncmp(line, "pace", 4) == 0 && (!line[4] || line[4] == ' '))
+        pace_command(line[4] ? line + 5 : "");
 #endif
     else if (strcmp(line, "volume") == 0 || strcmp(line, "volume +") == 0
             || strcmp(line, "volume -") == 0)

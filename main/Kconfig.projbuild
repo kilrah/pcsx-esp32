@@ -86,6 +86,24 @@ config PCSX_VIDEO_OUTPUT
         Disable to measure execution without video copy and output.
         Software rendering and video callbacks still run.
 
+config PCSX_PACE_GPU
+    bool "Hold the emulator before a frame while the GPU limits"
+    depends on PCSX_GPU_THREAD
+    help
+        While the GPU thread limits the frame rate, the emulator waits
+        before a frame instead of at the flip inside it, so that the wait
+        left at the flip is a small margin; it runs faster later in the GPU
+        thread's frame. The hold follows the wait of recent frames and is
+        0 when the GPU does not limit. On for the P4C5 (its board defaults).
+
+config PCSX_PACE_GPU_TUNE
+    bool "Console tuning of the frame-boundary hold (measurement)"
+    depends on PCSX_PACE_GPU
+    help
+        The console command "pace [margin_us [cap_us]]" sets the hold's
+        margin and cap while it runs; without it the constants of
+        main/pcsx_pace.h apply.
+
 config PCSX_FRAME_PACING
     bool "Pace frames to the game's rate"
     default y if PCSX_P4_AUDIO

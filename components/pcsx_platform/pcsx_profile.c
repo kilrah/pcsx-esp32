@@ -184,6 +184,23 @@ void pcsx_profile_output(enum pcsx_profile_output event, uint32_t value)
     portEXIT_CRITICAL_SAFE(&output_lock);
 }
 
+void pcsx_profile_outputs(enum pcsx_profile_output first, const uint32_t *values, unsigned count)
+{
+    portENTER_CRITICAL_SAFE(&output_lock);
+    for (unsigned i = 0; i < count; i++)
+    {
+        struct output_stat *stat = &outputs[first + i];
+
+        if (values[i] == PCSX_PROFILE_OUTPUT_NONE)
+            continue;
+        stat->count++;
+        stat->total += values[i];
+        if (values[i] > stat->max)
+            stat->max = values[i];
+    }
+    portEXIT_CRITICAL_SAFE(&output_lock);
+}
+
 void pcsx_profile_output_clock(uint32_t frame)
 {
     __atomic_store_n(&output_clock, frame, __ATOMIC_RELAXED);
@@ -666,6 +683,29 @@ static void log_ranges(void)
                         span->total / helper->count, span->max, hw->total / helper->count,
                         hw->max);
             }
+        }
+        const struct output_stat *hold = &r->outputs[PCSX_PROFILE_OUT_PACE_HOLD];
+        if (hold->count)
+        {
+            const struct output_stat *pw = &r->outputs[PCSX_PROFILE_OUT_PACE_WAIT];
+            const struct output_stat *idle = &r->outputs[PCSX_PROFILE_OUT_PACE_IDLE];
+            const struct output_stat *raw = &r->outputs[PCSX_PROFILE_OUT_PACE_RAW];
+            ESP_LOGI("pcsx_profile", "%sPACE frames=%"PRIu32" hold=%"PRIu32"/%"PRIu32"us flip_wait=%"PRIu32
+                    "/%"PRIu32"us late=%"PRIu32" zero=%"PRIu32" cap=%"PRIu32" gpu_idle=%"PRIu32"/%"PRIu32
+                    "us idle_frames=%"PRIu32" run_wait=%"PRIu32"/%"PRIu32"us over=%"PRIu32"/%"PRIu32
+                    "us over_frames=%"PRIu32" ceiled=%"PRIu32" hold_idle=%"PRIu32"/%"PRIu32"us hold_idle_frames=%"
+                    PRIu32, tag, hold->count,
+                    hold->total / hold->count, hold->max, pw->count ? pw->total / pw->count : 0, pw->max,
+                    r->outputs[PCSX_PROFILE_OUT_PACE_LATE].count, r->outputs[PCSX_PROFILE_OUT_PACE_ZERO].count,
+                    r->outputs[PCSX_PROFILE_OUT_PACE_CAP].count, idle->total / hold->count, idle->max,
+                    idle->count, raw->count ? raw->total / raw->count : 0, raw->max,
+                    r->outputs[PCSX_PROFILE_OUT_PACE_OVER].count
+                        ? r->outputs[PCSX_PROFILE_OUT_PACE_OVER].total / r->outputs[PCSX_PROFILE_OUT_PACE_OVER].count : 0,
+                    r->outputs[PCSX_PROFILE_OUT_PACE_OVER].max, r->outputs[PCSX_PROFILE_OUT_PACE_OVER].count,
+                    r->outputs[PCSX_PROFILE_OUT_PACE_CEILED].count,
+                    r->outputs[PCSX_PROFILE_OUT_PACE_HOLD_IDLE].total / hold->count,
+                    r->outputs[PCSX_PROFILE_OUT_PACE_HOLD_IDLE].max,
+                    r->outputs[PCSX_PROFILE_OUT_PACE_HOLD_IDLE].count);
         }
         const struct output_stat *hw = &r->outputs[PCSX_PROFILE_OUT_CONVERT_HW];
         if (hw->total)

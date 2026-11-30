@@ -194,6 +194,27 @@ esptool --chip esp32p4 -p PORT write-flash \
     for the GPU more than 1 ms per frame (mean of 8 frames, less the second
     task's time), a scale that ends while the GPU thread runs wakes a second
     LCD task on CPU0 instead, until the wait falls under 0.5 ms.
+  - Frame-boundary hold (`CONFIG_PCSX_PACE_GPU`; on for the P4C5): while
+    the GPU thread limits the frame rate, the emulator waits before a frame
+    instead of at the flip inside it, and then runs faster later in the GPU
+    thread's frame.
+    - A frame's slack is its hold plus CPU0's wait in the flip requests
+      inside `retro_run`. The next hold is the median slack of the last 3
+      frames less 0.7 ms, at most 4.5 ms, and none under 0.2 ms. A frame
+      whose flip wait was under half the margin cuts it further by twice
+      the shortfall.
+    - A frame with a hold in which the GPU thread waited at least 0.15 ms
+      for commands came late: its hold less that wait becomes a ceiling,
+      which rises by 1/32 of the margin a frame and goes after 16 frames in
+      a row without a hold.
+    - No hold while frameskip skips or is fixed, without the GPU thread's
+      video output, or for Weave of 480 lines; a state load, a reset or a
+      restart starts over.
+    - The hold is timed with a one-shot timer (no tick delay) and counts as
+      GPU wait, so frameskip Auto, the LCD worker rule and the GPU-limit rule
+      see the same slack as without it.
+    - `CONFIG_PCSX_PACE_GPU_TUNE` (measurement) adds the console command
+      `pace [margin_us [cap_us]]` (0 keeps a value).
   - Display updates are queued with the drawing commands
     (`CONFIG_PCSX_GPU_THREAD_VOUT`). The GPU thread converts each frame after
     the drawing before it, into one of two PSRAM source buffers, and

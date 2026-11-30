@@ -35,9 +35,12 @@ HEADERS = {
 
 @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
 class VoutTest(unittest.TestCase):
-    def build_and_run(self, source, *sources, defines=()):
+    def build_and_run(self, source, *sources, defines=(), files=None, fail=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            # sources that shadow the repository's (mutants)
+            for name, text in (files or {}).items():
+                (root / name).write_text(text)
             for name, text in HEADERS.items():
                 (root / name).parent.mkdir(exist_ok=True)
                 (root / name).write_text("#pragma once\n" + text)
@@ -59,7 +62,10 @@ class VoutTest(unittest.TestCase):
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            if fail:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+            else:
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
 
     def test_conversion_layout(self):
@@ -125,6 +131,37 @@ class VoutTest(unittest.TestCase):
 
     def test_gpu_limit(self):
         self.build_and_run("gpu_limit_test.c")
+
+    def test_pace(self):
+        self.build_and_run("pace_test.c")
+
+    def test_pace_mutants(self):
+        # Each change of the hold rule fails a step or the closed loop of pace_test.c
+        text = (REPO / "main/pcsx_pace.c").read_text()
+        mutants = {
+            "no margin": ("slack - params->margin_us : 0;", "slack : 0;"),
+            "last frame only": ("median3(last, pace->slack[0], pace->slack[1]);", "median3(last, last, last);"),
+            "slacks not shifted": ("    pace->slack[1] = pace->slack[0];\n", ""),
+            "slacks kept by a reset": ("    pace->slack[0] = pace->slack[1] = 0;\n", ""),
+            "no cut when nearly late": ("next = next > cut ? next - cut : 0;", "(void)cut;"),
+            "no cap": ("        next = params->cap_us;", ""),
+            "sleeps under the least": ("        next = 0;\n    pace->hold", "        next = next;\n    pace->hold"),
+            "gate ignored": ("    if (!gate)\n", "    if (0)\n"),
+            "oversleep counted": ("uint32_t asked = held < hold ? held : hold;", "uint32_t asked = held;"),
+            "late frames ignored": ("    if (asked && idle >= PCSX_PACE_LATE_MIN_US)\n    {", "    if (0)\n    {"),
+            "learns without a hold": ("    if (asked && idle >= PCSX_PACE_LATE_MIN_US)", "    if (idle >= PCSX_PACE_LATE_MIN_US)"),
+            "no release": ("    if (pace->unheld >= PCSX_PACE_RELEASE)\n        pace->ceiling = UINT32_MAX;\n", ""),
+            "no late threshold": ("    if (asked && idle >= PCSX_PACE_LATE_MIN_US)\n    {", "    if (asked && idle)\n    {"),
+            "no ceiling": ("    if (pace->ceiled)\n        next = pace->ceiling;\n", ""),
+            "ceiling never rises": ("        pace->ceiling += params->margin_us / 32 ? params->margin_us / 32 : 1;",
+                                    "        pace->ceiling += 0;"),
+            "no least rise": ("params->margin_us / 32 ? params->margin_us / 32 : 1;", "params->margin_us / 32;"),
+            "ceiling kept by a reset": ("    pace->ceiling = UINT32_MAX;\n    pace->ceiled = false;\n", "    pace->ceiled = false;\n"),
+        }
+        for name, (old, new) in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertIn(old, text)
+                self.build_and_run("pace_test.c", files={"pcsx_pace.c": text.replace(old, new, 1)}, fail=True)
 
     def test_bgr555_to_rgb565(self):
         self.build_and_run("cspace_test.c", "components/pcsx/cspace/cspace_rgb565.c")

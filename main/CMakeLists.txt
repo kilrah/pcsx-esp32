@@ -5,7 +5,7 @@ idf_component_get_property(pcsx_component_dir pcsx COMPONENT_DIR)
 
 idf_component_register(
     SRCS "app_main.c" "cpu0_stack.S" "pcsx_core_time.c" "pcsx_frameskip.c" "pcsx_frontend.c" "pcsx_gpu_limit.c"
-        "pcsx_map.c" "pcsx_pacing.c" "pcsx_state.c" "pcsx_threads.c" "pcsx_vout.c"
+        "pcsx_map.c" "pcsx_pace.c" "pcsx_pacing.c" "pcsx_state.c" "pcsx_threads.c" "pcsx_vout.c"
     PRIV_INCLUDE_DIRS "${pcsx_component_dir}/core/frontend" "${pcsx_component_dir}/rv32rec"
     PRIV_REQUIRES $ENV{PCSX_BOARD} pcsx_platform pcsx log heap esp_hw_support esp_timer
         pthread esp_rom

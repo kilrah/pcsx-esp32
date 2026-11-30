@@ -117,6 +117,29 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
             raise AssertionError(build.stdout + build.stderr)
         return binary
 
+    def test_gpu_idle_snapshot(self):
+        # pcsx_threads.c with the frame-boundary hold: the GPU thread's idle
+        # total counts an open wait up to the read; the hold sleeps with the
+        # timer only. Under ThreadSanitizer too.
+        for sanitize in ("address,undefined", "thread"):
+            with self.subTest(sanitize=sanitize):
+                binary = self.root / ("threads_idle_test_" + sanitize.split(",")[0])
+                build = subprocess.run([
+                    shutil.which("cc"), "-std=gnu11", "-O1", "-g", "-pthread",
+                    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                    "-fsanitize=" + sanitize, "-DCONFIG_PCSX_PACE_GPU=1",
+                    *(["-Wno-error=tsan"] if sanitize == "thread" and TSAN_WARNING else []),
+                    "-I" + str(self.root), "-I" + str(REPO / "main"),
+                    "-I" + str(REPO / "components/pcsx_platform/include"),
+                    "-I" + str(REPO / "components/pcsx/core/frontend"),
+                    str(REPO / "tools/tests/threads_idle_test.c"), "-o", str(binary),
+                ], capture_output=True, text=True)
+                self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+                result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=120,
+                                        env={"TSAN_OPTIONS": "halt_on_error=1"})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("PASS threads idle", result.stdout)
+
     def build_order(self, thread, first=None):
         # gpulib (gpu.c) with a recording renderer, without and with the GPU thread;
         # first: a directory searched before the others (a mutant gpu.c)

@@ -91,6 +91,25 @@ enum pcsx_profile_output
     PCSX_PROFILE_OUT_FLIP_HELPER = PCSX_PROFILE_OUT_OVERLAP_END + 5,
     PCSX_PROFILE_OUT_FLIP_HELPER_SPAN,
     PCSX_PROFILE_OUT_FLIP_HELPER_WAIT,
+    /* The hold before a frame while the GPU limits (pcsx_pace.h), one per
+       frame the rule ran: the hold asked, the wait in the flip requests
+       (the rule's); 1 for frames that waited less than half the margin
+       there, were held the most, or did not wait there; the GPU thread's
+       wait for commands meanwhile (frames it waited in); all of
+       retro_run's GPU wait; the time the hold took beyond the one asked
+       (the timer, then the task's turn on CPU0; frames with it); 1 for a
+       next hold cut by the ceiling learned from late frames; the part of
+       the GPU thread's wait that fell in the hold (frames) */
+    PCSX_PROFILE_OUT_PACE_HOLD,
+    PCSX_PROFILE_OUT_PACE_WAIT,
+    PCSX_PROFILE_OUT_PACE_LATE,
+    PCSX_PROFILE_OUT_PACE_CAP,
+    PCSX_PROFILE_OUT_PACE_ZERO,
+    PCSX_PROFILE_OUT_PACE_IDLE,
+    PCSX_PROFILE_OUT_PACE_RAW,
+    PCSX_PROFILE_OUT_PACE_OVER,
+    PCSX_PROFILE_OUT_PACE_CEILED,
+    PCSX_PROFILE_OUT_PACE_HOLD_IDLE,
     PCSX_PROFILE_OUTPUTS
 };
 #define PCSX_PROFILE_OVERLAP_ENDS 5
@@ -179,6 +198,10 @@ void pcsx_profile_output_begin(bool screenshot);
 void pcsx_profile_output_end(bool screenshot);
 /* Adds an output event. Callable from any task or interrupt. */
 void pcsx_profile_output(enum pcsx_profile_output event, uint32_t value);
+/* Adds values[i] to event first + i under one lock, skipping
+   PCSX_PROFILE_OUTPUT_NONE. Callable from any task. */
+#define PCSX_PROFILE_OUTPUT_NONE UINT32_MAX
+void pcsx_profile_outputs(enum pcsx_profile_output first, const uint32_t *values, unsigned count);
 /* Sets the guest frame count after each frontend frame. */
 void pcsx_profile_output_clock(uint32_t frame);
 /* Frontend frames finished since a request at this guest frame count.
