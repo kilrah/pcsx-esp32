@@ -1062,8 +1062,8 @@ static void test_stalls(void)
 }
 
 #if CONFIG_PCSX_GPU_APPROX
-/* GPU Approx: Off, Auto, Auto+ and Full in turn, saved by key, Off when
-   the saved key is unknown */
+/* GPU Approx: Off, Auto, Auto+, Full, Flat, Auto+ Flat and Full Flat in
+   turn, saved by key, Off when the saved key is unknown */
 static void test_approx(void)
 {
     setting_writes = 0;
@@ -1091,7 +1091,22 @@ static void test_approx(void)
     assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_FULL);
     assert(text_at(MENU_WIDE_RIGHT - 8 * 7, y, "< Full >", P4_UI_COLOR_TEXT));
     press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_FLAT);
+    assert(text_at(MENU_WIDE_RIGHT - 8 * 7, y, "< Flat >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_AUTO_PLUS_FLAT);
+    assert(text_at(MENU_WIDE_RIGHT - 14 * 7, y, "< Auto+ Flat >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_FULL_FLAT);
+    assert(text_at(MENU_WIDE_RIGHT - 13 * 7, y, "< Full Flat >", P4_UI_COLOR_TEXT));
+    press(PCSX_SERIAL_RIGHT);
     assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_OFF);
+    press(PCSX_SERIAL_LEFT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_FULL_FLAT);
+    press(PCSX_SERIAL_LEFT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_AUTO_PLUS_FLAT);
+    press(PCSX_SERIAL_LEFT);
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_FLAT);
     press(PCSX_SERIAL_LEFT);
     assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_FULL);
     press(PCSX_SERIAL_LEFT);
@@ -1119,6 +1134,8 @@ static void test_approx(void)
         enum pcsx_gpu_approx mode;
     } boot[] = {{"full", PCSX_GPU_APPROX_FULL}, {"auto", PCSX_GPU_APPROX_AUTO},
             {"auto+", PCSX_GPU_APPROX_AUTO_PLUS}, {"off", PCSX_GPU_APPROX_OFF},
+            {"flat", PCSX_GPU_APPROX_FLAT}, {"auto+flat", PCSX_GPU_APPROX_AUTO_PLUS_FLAT},
+            {"full+flat", PCSX_GPU_APPROX_FULL_FLAT}, {"flat+full", PCSX_GPU_APPROX_OFF},
             {"Full", PCSX_GPU_APPROX_OFF}, {"auto +", PCSX_GPU_APPROX_OFF},
             {"", PCSX_GPU_APPROX_OFF}};
     for (unsigned i = 0; i < sizeof(boot) / sizeof(boot[0]); i++)
@@ -1131,6 +1148,40 @@ static void test_approx(void)
     setting_writes = 0;
     p4_menu_upkeep();
     assert(!setting_writes);
+    setting_approx[0] = '\0';
+    p4_menu_init();
+}
+#endif
+
+#if CONFIG_PCSX_GPU_APPROX_DEFAULT_FLAT
+/* A board default of Flat: used before a saved choice and for an unknown
+   key, not saved by itself; a saved choice is kept */
+static void test_approx_default(void)
+{
+    static const struct
+    {
+        const char *text;
+        enum pcsx_gpu_approx mode;
+    } boot[] = {{"", PCSX_GPU_APPROX_FLAT}, {"Full", PCSX_GPU_APPROX_FLAT},
+            {"off", PCSX_GPU_APPROX_OFF}, {"full", PCSX_GPU_APPROX_FULL}, {"flat", PCSX_GPU_APPROX_FLAT}};
+    for (unsigned i = 0; i < sizeof(boot) / sizeof(boot[0]); i++)
+    {
+        snprintf(setting_approx, sizeof(setting_approx), "%s", boot[i].text);
+        approx_mode = PCSX_GPU_APPROX_FULL;
+        setting_writes = 0;
+        p4_menu_init();
+        assert(pcsx_control_gpu_approx() == boot[i].mode);
+        p4_menu_upkeep();
+        assert(!setting_writes);
+    }
+    /* a choice of Off is saved as "off" and then kept */
+    setting_approx[0] = '\0';
+    p4_menu_init();
+    pcsx_control_set_gpu_approx(PCSX_GPU_APPROX_OFF);
+    assert(p4_menu_settings_save());
+    assert(!strcmp(setting_approx, "off"));
+    p4_menu_init();
+    assert(pcsx_control_gpu_approx() == PCSX_GPU_APPROX_OFF);
     setting_approx[0] = '\0';
     p4_menu_init();
 }
@@ -1498,7 +1549,10 @@ int main(void)
     test_mute();
     test_stalls();
     test_interlace();
-#if CONFIG_PCSX_GPU_APPROX
+#if CONFIG_PCSX_GPU_APPROX_DEFAULT_FLAT
+    test_approx_default();
+    (void)test_approx;
+#elif CONFIG_PCSX_GPU_APPROX
     test_approx();
 #endif
     test_game_list();

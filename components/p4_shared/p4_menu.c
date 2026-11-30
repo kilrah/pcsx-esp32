@@ -78,6 +78,47 @@ void pcsx_board_state_auto(bool *save, bool *load)
     *load = STATE_AUTO && atomic_load(&state_auto_load);
 }
 
+#if CONFIG_PCSX_GPU_APPROX
+static const char *const approx_keys[PCSX_GPU_APPROX_MODES] = {"off", "auto", "auto+", "full",
+    "flat", "auto+flat", "full+flat"};
+
+/* The board's mode before a saved choice (Kconfig choice GPU Approx before a
+   saved choice) */
+static int approx_default(void)
+{
+#if CONFIG_PCSX_GPU_APPROX_DEFAULT_AUTO
+    return PCSX_GPU_APPROX_AUTO;
+#elif CONFIG_PCSX_GPU_APPROX_DEFAULT_AUTO_PLUS
+    return PCSX_GPU_APPROX_AUTO_PLUS;
+#elif CONFIG_PCSX_GPU_APPROX_DEFAULT_FULL
+    return PCSX_GPU_APPROX_FULL;
+#elif CONFIG_PCSX_GPU_APPROX_DEFAULT_FLAT
+    return PCSX_GPU_APPROX_FLAT;
+#elif CONFIG_PCSX_GPU_APPROX_DEFAULT_AUTO_PLUS_FLAT
+    return PCSX_GPU_APPROX_AUTO_PLUS_FLAT;
+#elif CONFIG_PCSX_GPU_APPROX_DEFAULT_FULL_FLAT
+    return PCSX_GPU_APPROX_FULL_FLAT;
+#else
+    return PCSX_GPU_APPROX_OFF;
+#endif
+}
+
+/* At boot, with or without the menu: the saved mode, else the board's */
+static int approx_init(void)
+{
+    int mode = approx_default();
+    char key[12];
+
+    if (p4_setting_get("gpu_approx", key, sizeof(key)))
+        for (int i = 0; i < PCSX_GPU_APPROX_MODES; i++)
+            if (!strcmp(key, approx_keys[i]))
+                mode = i;
+    pcsx_control_set_gpu_approx((enum pcsx_gpu_approx)mode);
+    ESP_LOGI("p4_nano", "GPU approx: %s", approx_keys[mode]);
+    return mode;
+}
+#endif
+
 #if CONFIG_PCSX_P4_MENU
 
 #define MENU_TITLE "PCSX ReARMed (RV32 JIT by MK)"
@@ -259,8 +300,9 @@ static const char *const interlace_names[PCSX_INTERLACE_MODES] = {
 /* As in the settings file; frontend task only, in PSRAM. The mode itself
    is in pcsx_control. */
 static EXT_RAM_BSS_ATTR int approx_saved;
-static const char *const approx_keys[PCSX_GPU_APPROX_MODES] = {"off", "auto", "auto+", "full"};
-static const char *const approx_names[PCSX_GPU_APPROX_MODES] = {"Off", "Auto", "Auto+", "Full"};
+static const char *const approx_names[PCSX_GPU_APPROX_MODES] = {"Off", "Auto", "Auto+", "Full",
+    "Flat", "Auto+ Flat", "Full Flat"};
+
 #endif
 /* The menu's state slot (0-9 or MENU_AUTO_SLOT), set by the console task
    and read by the frontend task */
@@ -2013,13 +2055,7 @@ void p4_menu_init(void)
                 interlace_saved = i;
     atomic_store(&interlace_mode, interlace_saved);
 #if CONFIG_PCSX_GPU_APPROX
-    approx_saved = PCSX_GPU_APPROX_OFF;
-    if (p4_setting_get("gpu_approx", key, sizeof(key)))
-        for (int i = 0; i < PCSX_GPU_APPROX_MODES; i++)
-            if (!strcmp(key, approx_keys[i]))
-                approx_saved = i;
-    pcsx_control_set_gpu_approx((enum pcsx_gpu_approx)approx_saved);
-    ESP_LOGI(TAG, "GPU approx: %s", approx_keys[approx_saved]);
+    approx_saved = approx_init();
 #endif
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     pad_init();
@@ -2249,6 +2285,9 @@ void p4_menu_status(void)
 void p4_menu_init(void)
 {
     state_auto_init();
+#if CONFIG_PCSX_GPU_APPROX
+    approx_init();
+#endif
 }
 
 void p4_menu_upkeep(void)

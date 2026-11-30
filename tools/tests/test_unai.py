@@ -249,6 +249,37 @@ class UnaiTest(unittest.TestCase):
         return subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
 
     @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_approx_flat(self):
+        # GPU Approx Flat: Gouraud polygons with near vertex colors take the
+        # flat path of their own case with the mean color (equal to the mean
+        # colors drawn exactly where that is the same path); others, raw
+        # textures and the limit off unchanged
+        for fast in (True, False):
+            with self.subTest(fast=fast), tempfile.TemporaryDirectory() as directory:
+                run = self.run_renderer(Path(directory), "unai_flat_test", 1024, fast=fast,
+                                        extra=("-DPCSX_GPU_APPROX",))
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("unai_flat ", run.stdout)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_approx_flat_mutants(self):
+        # the spread test and the mean must matter
+        mutants = {
+            "no spread test": ("    if (hi[ch] - lo[ch] >= limit)\n      return false;", "    (void)limit;"),
+            "first color": ("(sum[0] / nv) | (sum[1] / nv) << 8 |\n      (sum[2] / nv) << 16",
+                            "(le32_to_u32(w[0]) & 0xffffff)"),
+            "limit direction": ("    if (hi[ch] - lo[ch] >= limit)", "    if (hi[ch] - lo[ch] < limit)"),
+            "quad 4th vertex": ("APPROX_FLAT(3, 4)", "APPROX_FLAT(3, 3)"),
+            "untextured quad 4th vertex": ("APPROX_FLAT(2, 4)", "APPROX_FLAT(2, 3)"),
+        }
+        for name, (old, new) in mutants.items():
+            with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:
+                run = self.run_renderer(Path(directory), "unai_flat_test", 1024,
+                                        ("plugins/gpu_unai/gpulib_if.cpp", old, new),
+                                        extra=("-DPCSX_GPU_APPROX",))
+                self.assertNotEqual(run.returncode, 0, name)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
     def test_reads_past_row_end_match_unpadded(self):
         # Texels and CLUT entries near and past column 1023: 4, 8 and 15 bpp,
         # sprites and polygons, texture windows, sprites over their own texels.

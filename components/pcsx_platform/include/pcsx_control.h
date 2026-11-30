@@ -58,8 +58,11 @@ int pcsx_control_rule_pin(enum pcsx_control_rule rule);
    and AUTO_PLUS: u and v steps per pixel along x at most
    CONFIG_PCSX_GPU_APPROX_STEP or CONFIG_PCSX_GPU_APPROX_STEP_PLUS / 1024
    texel). In FULL and AUTO_PLUS the Gouraud vector passes also light
-   each pair once (the pair has one color). Off until
-   set (the menu sets the saved mode at boot); applies from the next half
+   each pair once (the pair has one color). The FLAT modes alone or with
+   AUTO_PLUS and FULL also draw a Gouraud polygon, textured or not, whose
+   vertex colors differ by at most CONFIG_PCSX_GPU_APPROX_FLAT (of 255) in
+   every channel as the flat polygon of their mean color. Off until set
+   (the menu sets the saved mode at boot); applies from the next half
    triangle, command or span. */
 enum pcsx_gpu_approx
 {
@@ -67,6 +70,9 @@ enum pcsx_gpu_approx
     PCSX_GPU_APPROX_AUTO,
     PCSX_GPU_APPROX_AUTO_PLUS,
     PCSX_GPU_APPROX_FULL,
+    PCSX_GPU_APPROX_FLAT,
+    PCSX_GPU_APPROX_AUTO_PLUS_FLAT,
+    PCSX_GPU_APPROX_FULL_FLAT,
     PCSX_GPU_APPROX_MODES
 };
 void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode);

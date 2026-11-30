@@ -196,26 +196,41 @@ int pcsx_gpu_approx;
 /* Nonzero in Full and Auto+: the vector passes also light pixel pairs
    once. Read per command and per C span (unai_poly.c); PSRAM. */
 EXT_RAM_BSS_ATTR int pcsx_gpu_approx_light;
-/* Gouraud vertex color spread limit plus one. Zero disables it. */
+/* The largest channel spread of the vertex colors (of 255) at which the
+   unai command loop draws a Gouraud polygon as a flat one, plus one: 0 off.
+   Read per Gouraud polygon command (gpulib_if.cpp). */
 int pcsx_gpu_approx_flat;
 /* the menu's and console's choice; PSRAM, as it is read rarely */
 static EXT_RAM_BSS_ATTR int approx_mode;
 
+/* The menu (frontend task) and the console set the mode: one setter at a
+   time, so the four values are those of one mode. */
+static portMUX_TYPE approx_lock = portMUX_INITIALIZER_UNLOCKED;
+
 void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode)
 {
-    int step = mode == PCSX_GPU_APPROX_FULL ? -1 :
-            mode == PCSX_GPU_APPROX_AUTO_PLUS ? CONFIG_PCSX_GPU_APPROX_STEP_PLUS :
-            mode == PCSX_GPU_APPROX_AUTO ? CONFIG_PCSX_GPU_APPROX_STEP : 0;
+    bool flat = mode >= PCSX_GPU_APPROX_FLAT;
+    enum pcsx_gpu_approx pairs = mode == PCSX_GPU_APPROX_FULL_FLAT ? PCSX_GPU_APPROX_FULL
+            : mode == PCSX_GPU_APPROX_AUTO_PLUS_FLAT ? PCSX_GPU_APPROX_AUTO_PLUS
+            : flat ? PCSX_GPU_APPROX_OFF : mode;
+    int step = pairs == PCSX_GPU_APPROX_FULL ? -1 :
+            pairs == PCSX_GPU_APPROX_AUTO_PLUS ? CONFIG_PCSX_GPU_APPROX_STEP_PLUS :
+            pairs == PCSX_GPU_APPROX_AUTO ? CONFIG_PCSX_GPU_APPROX_STEP : 0;
 
-    __atomic_store_n(&approx_mode, mode, __ATOMIC_RELAXED);
+    portENTER_CRITICAL(&approx_lock);
     __atomic_store_n(&pcsx_gpu_approx_light,
-            mode == PCSX_GPU_APPROX_FULL || mode == PCSX_GPU_APPROX_AUTO_PLUS, __ATOMIC_RELAXED);
+            pairs == PCSX_GPU_APPROX_FULL || pairs == PCSX_GPU_APPROX_AUTO_PLUS, __ATOMIC_RELAXED);
     __atomic_store_n(&pcsx_gpu_approx, step, __ATOMIC_RELAXED);
+    __atomic_store_n(&pcsx_gpu_approx_flat, flat ? CONFIG_PCSX_GPU_APPROX_FLAT + 1 : 0,
+            __ATOMIC_RELAXED);
+    /* the mode shown is the one set last, after its values */
+    __atomic_store_n(&approx_mode, mode, __ATOMIC_RELEASE);
+    portEXIT_CRITICAL(&approx_lock);
 }
 
 enum pcsx_gpu_approx pcsx_control_gpu_approx(void)
 {
-    return (enum pcsx_gpu_approx)__atomic_load_n(&approx_mode, __ATOMIC_RELAXED);
+    return (enum pcsx_gpu_approx)__atomic_load_n(&approx_mode, __ATOMIC_ACQUIRE);
 }
 #endif
 

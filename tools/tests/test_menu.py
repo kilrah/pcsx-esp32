@@ -235,6 +235,31 @@ class MenuTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_menu_gpu_approx_board_default(self):
+        """GPU Approx with a board default of Flat (the OSPTEK P4C5)."""
+        headers = {**HEADERS, "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",
+                   "sdkconfig.h": HEADERS["sdkconfig.h"] + "#define CONFIG_PCSX_GPU_APPROX 1\n"
+                   "#define CONFIG_PCSX_GPU_APPROX_STEP 512\n"
+                   "#define CONFIG_PCSX_GPU_APPROX_STEP_PLUS 1024\n"
+                   "#define CONFIG_PCSX_GPU_APPROX_DEFAULT_FLAT 1\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            binary = self.build(Path(directory), headers, "menu_test.c")
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_no_menu_gpu_approx(self):
+        """Without the menu: the saved GPU Approx mode, else the board's default."""
+        headers = {**HEADERS, "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",
+                   "sdkconfig.h": "#define CONFIG_PCSX_STATE_AUTO 1\n#define CONFIG_PCSX_GPU_APPROX 1\n"
+                   "#define CONFIG_PCSX_GPU_APPROX_DEFAULT_FLAT 1\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            binary = self.build(Path(directory), headers, "menu_approx_test.c", sources=())
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no menu approx OK", result.stdout)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_menu_virtual_pad(self):
         """The same checks with the virtual pad built in, on a board without a
         working panel, and the menu layers."""

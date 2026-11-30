@@ -88,7 +88,9 @@ tools/run-espemu.sh
 | --- | --- | --- | --- | --- | --- |
 | `RV32REC` | RV32 dynamic recompiler | - | on | on | on |
 | `RV32REC_CODE_KB` | Dynamic recompiler code cache (KiB) | - | 13312 | 13312 | 10240 |
-| `GPU_APPROX` | GPU Approx in the menu and console | off | off | off | off |
+| `GPU_APPROX` | GPU Approx in the menu and console | off | on | on | on |
+| `GPU_APPROX_DEFAULT` | GPU Approx before a saved choice | - | Flat | Flat | Flat |
+| `GPU_APPROX_FLAT` | Flat vertex color spread limit (of 255) | - | 16 | 16 | 16 |
 | `FRAME_PACING` | Pace frames to the game's rate | off | on | on | on |
 | `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 | -1 |
 | `STATE_AUTO` | Auto state save and load | on | on | on | on |
@@ -119,10 +121,13 @@ tools/run-espemu.sh
   - Main page: Resume, Slot, Save State, Load State, Reset Game, Game List,
     File Transfer, Settings.
   - Frameskip: Off, Auto or a fixed skip from 1 to 9.
-- GPU Approx (optional build setting):
+- GPU Approx:
+  - Flat (default on the P4 boards): Gouraud polygons whose vertex colors
+    differ by at most the configured limit (16 of 255) use one shading color.
   - Auto, Auto+ and Full use one texel per pixel pair. Auto applies at
     2x horizontal magnification or more, Auto+ at 1:1 or larger, and
     Full to all supported textured polygons.
+  - Auto+ Flat and Full Flat combine both.
 - File Transfer: the menu shows a web address. The page lists, uploads,
   downloads, renames and deletes SD card files.
 - Console: UART at 2000000 baud, or USB Serial/JTAG on the WT9234-TINY.
@@ -130,7 +135,7 @@ tools/run-espemu.sh
   - `status`, `stop`, `resume`, `screenshot`.
   - `save [0-9|auto]`, `load [0-9|auto]`, `game FOLDER`, `measure WARMUP FRAMES`.
   - `volume +|-`, `mute on|off`.
-  - `approx` with `CONFIG_PCSX_GPU_APPROX`.
+  - `approx`.
 - Host tools in `tools/`: `p4-input.py`, `serial-pad`, `p4-state.py`,
   `p4-file.py`, `p4-screenshot.py`, `p4-measure.py`.
   See [P4 boards](docs/p4-boards.md).

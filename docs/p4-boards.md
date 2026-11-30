@@ -273,8 +273,9 @@ esptool --chip esp32p4 -p PORT write-flash \
   - `volume`, `volume +`, `volume -`: print the speaker volume, or change it
     by 3 dB, as `Volume: N dB`. `status` also prints it.
   - `mute`, `mute on`, `mute off`: print or change Mute, as `Mute: on`.
-  - `approx`, `approx off|auto|auto+|full` (with `CONFIG_PCSX_GPU_APPROX`): print
-    or change GPU Approx, as `GPU approx: auto`; saved as the menu choice.
+  - `approx`, `approx off|auto|auto+|full|flat|auto+flat|full+flat` (with
+    `CONFIG_PCSX_GPU_APPROX`): print or change GPU Approx, as
+    `GPU approx: auto`; saved as the menu choice.
   - `audio`, `audio on`, `audio off`, `audio stretch wsola|rate|off`: print
     or change the speaker state and the stretch, as `Audio: on, stretch
     wsola`. A change drops queued sound.
@@ -387,15 +388,22 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     Nano has Progressive (line pairs averaged into its 240 lines), Discard
     (default) and Bob, the OSPTEK P4C5 all four (Bob by default);
     `interlace=progressive|discard|bob|weave`. GPU Approx (with
-    `CONFIG_PCSX_GPU_APPROX`): Off (default), Auto, Auto+ or Full. Full:
+    `CONFIG_PCSX_GPU_APPROX`, on for the P4 boards): Off, Auto, Auto+, Full,
+    Flat, Auto+ Flat or Full Flat; before a saved choice the board's default
+    (Kconfig choice "GPU Approx before a saved choice"): Flat on the P4
+    boards. Full:
     4 bpp polygons take one texel per pixel pair (half horizontal texture
     detail, faster); Gouraud-lit ones also one color per pair. Auto: one
     texel per pair only where a texture is magnified two times or more
     along the screen x axis (`CONFIG_PCSX_GPU_APPROX_STEP` 512); textures
     drawn 1:1 or smaller there stay as they are. Auto+: as Full where a
     texture is drawn 1:1 or larger (`CONFIG_PCSX_GPU_APPROX_STEP_PLUS`
-    1024);
-    `gpu_approx=off|auto|auto+|full`. Virtual Pad
+    1024). Flat (alone, or with Auto+ or Full): a Gouraud polygon, untextured
+    or with a lit texture, whose vertex colors differ by at most
+    `CONFIG_PCSX_GPU_APPROX_FLAT` (16 of 255) in every channel takes the
+    flat path with the mean color; the limit is on the input colors, and
+    the pixels covered are those of the flat path;
+    `gpu_approx=off|auto|auto+|full|flat|auto+flat|full+flat`. Virtual Pad
     On or Off (default) and Pad Opacity 25% (default), 50% or 100%, with a
     touch panel (OSPTEK P4C5); `virtual_pad=off|on`,
     `virtual_pad_opacity=25|50|100`. Auto Save On (default) or Off and

@@ -55,7 +55,8 @@
 static const char *TAG = "p4_nano";
 static SemaphoreHandle_t lock;
 #if CONFIG_PCSX_GPU_APPROX
-static const char *const approx_keys[PCSX_GPU_APPROX_MODES] = {"off", "auto", "auto+", "full"};
+static const char *const approx_keys[PCSX_GPU_APPROX_MODES] = {"off", "auto", "auto+", "full",
+    "flat", "auto+flat", "full+flat"};
 #endif
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
 /* With touch: the buttons of the last message and its time, apart from the
@@ -207,8 +208,9 @@ static void audio_command(const char *args)
 
 #if CONFIG_PCSX_GPU_APPROX
 /* "approx": the state; "approx off|auto|auto+|full": half horizontal
-   texture resolution nowhere, on magnified textures or everywhere (saved
-   with the menu settings) */
+   texture resolution nowhere, on magnified textures or everywhere;
+   "flat", "auto+flat", "full+flat": also Gouraud polygons with near vertex
+   colors drawn flat (saved with the menu settings) */
 static void approx_command(const char *args)
 {
     int mode = -1;
@@ -218,7 +220,7 @@ static void approx_command(const char *args)
             mode = i;
     if (args[0] && mode < 0)
     {
-        ESP_LOGW(TAG, "Use approx [off|auto|auto+|full]");
+        ESP_LOGW(TAG, "Use approx [off|auto|auto+|full|flat|auto+flat|full+flat]");
         return;
     }
     if (mode >= 0)

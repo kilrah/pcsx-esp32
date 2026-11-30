@@ -78,3 +78,9 @@ CONFIG_HTTPD_MAX_URI_LEN=1024
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 # Wi-Fi power saving runs on the co-processor: no host sleep code in IRAM.
 # CONFIG_WIFI_RMT_SLP_IRAM_OPT is not set
+# GPU Approx in the menu and console; before a saved choice Flat on every P4
+# board (Kconfig choice "GPU Approx before a saved choice"): Gouraud polygons,
+# untextured or with a lit texture, whose vertex colors are near take the
+# flat path with their mean color.
+CONFIG_PCSX_GPU_APPROX=y
+CONFIG_PCSX_GPU_APPROX_DEFAULT_FLAT=y

@@ -87,15 +87,42 @@ config PCSX_GPU_APPROX
     depends on IDF_TARGET_ESP32P4
     help
         Adds the menu item GPU Approx (saved) and the console command
-        'approx off|auto|auto+|full'. Full: flat-lit 4 bpp polygon rows and
+        'approx off|auto|auto+|full|flat|auto+flat|full+flat'. Full: flat-lit 4 bpp polygon rows and
         Gouraud 4 bpp vector passes take one texel per pixel pair (half
         horizontal texture resolution); the Gouraud passes also take one
         lighting and dither value per pair (each pair one color). Auto: the
         texel per pair only in triangles whose texture is magnified along
         the screen x axis (see PCSX_GPU_APPROX_STEP); with the default step
         textures drawn 1:1 or smaller along x stay exact. Auto+: as Full in
-        triangles within PCSX_GPU_APPROX_STEP_PLUS. Off by default. The
-        code (about 12 KB) is in flash.
+        triangles within PCSX_GPU_APPROX_STEP_PLUS. Flat: Gouraud polygons
+        with near vertex colors drawn flat (PCSX_GPU_APPROX_FLAT). The mode
+        before a saved choice is PCSX_GPU_APPROX_DEFAULT (Off unless the
+        board sets another; also without the menu). The code (about 12 KB)
+        is in flash.
+
+choice PCSX_GPU_APPROX_DEFAULT
+    prompt "GPU Approx before a saved choice"
+    default PCSX_GPU_APPROX_DEFAULT_OFF
+    depends on PCSX_GPU_APPROX
+    help
+        The mode used until the menu or the console saves one (setting
+        gpu_approx); a saved choice is kept.
+
+    config PCSX_GPU_APPROX_DEFAULT_OFF
+        bool "Off"
+    config PCSX_GPU_APPROX_DEFAULT_AUTO
+        bool "Auto"
+    config PCSX_GPU_APPROX_DEFAULT_AUTO_PLUS
+        bool "Auto+"
+    config PCSX_GPU_APPROX_DEFAULT_FULL
+        bool "Full"
+    config PCSX_GPU_APPROX_DEFAULT_FLAT
+        bool "Flat"
+    config PCSX_GPU_APPROX_DEFAULT_AUTO_PLUS_FLAT
+        bool "Auto+ Flat"
+    config PCSX_GPU_APPROX_DEFAULT_FULL_FLAT
+        bool "Full Flat"
+endchoice
 
 config PCSX_GPU_APPROX_STEP
     int "Largest texel step of GPU Approx Auto (1/1024 texel per pixel)"
