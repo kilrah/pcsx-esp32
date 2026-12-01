@@ -20,7 +20,10 @@ HEADERS.update({
         "static inline int esp_cache_msync(void *p, size_t n, int f) { return 0; }\n",
     "esp_heap_caps.h": "#include <stdlib.h>\n#define MALLOC_CAP_SPIRAM 1\n"
         "#define MALLOC_CAP_INTERNAL 2\n#define MALLOC_CAP_DMA 4\n#define MALLOC_CAP_8BIT 8\n"
-        "static inline void *heap_caps_malloc(size_t n, unsigned c) { return malloc(n); }\n"
+        "#include <stdint.h>\n"
+        "extern size_t heap_fail_from; /* larger blocks fail (a fragmented PSRAM) */\n"
+        "static inline void *heap_caps_malloc(size_t n, unsigned c) "
+        "{ return n >= heap_fail_from ? NULL : malloc(n); }\n"
         "static inline void *heap_caps_calloc(size_t n, size_t s, unsigned c) "
         "{ return calloc(n, s); }\n"
         "static inline void *heap_caps_aligned_calloc(size_t a, size_t n, size_t s, "

@@ -6,6 +6,7 @@
    release. The token must keep fill/blend submissions out of that gap.
    Scales can complete and hand off before their submission call returns. */
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -254,13 +255,67 @@ int esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t panel, int x0, int y0, int 
     return ESP_OK;
 }
 
+/* Console output of the screenshot check */
+static char console_text[1 << 17];
+static size_t console_used;
+
 int p4_console_printf(const char *format, ...)
 {
-    return 0;
+    va_list args;
+
+    va_start(args, format);
+    int n = vsnprintf(console_text + console_used, sizeof(console_text) - console_used, format, args);
+    va_end(args);
+    if (n > 0 && console_used + n < sizeof(console_text))
+        console_used += n;
+    return n;
 }
 
+/* The lines p4_console_base64 prints (57 bytes each), as their bytes in hex */
 void p4_console_base64(const char *tag, const uint8_t *data, size_t size)
 {
+    for (size_t offset = 0; offset < size; offset += 57)
+    {
+        p4_console_printf("%s ", tag);
+        for (size_t i = offset; i < size && i < offset + 57; i++)
+            p4_console_printf("%02x", data[i]);
+        p4_console_printf("\n");
+    }
+}
+
+enum { SHOT_W = 37, SHOT_H = 23 };
+static uint8_t shot[SHOT_W * SHOT_H * 2];
+static unsigned shot_row_calls;
+
+static void shot_row(void *context, unsigned y, uint8_t *out)
+{
+    /* Other bytes in the row buffer between calls */
+    memset(out, 0xa5, SHOT_W * 2);
+    memcpy(out, (const uint8_t *)context + y * SHOT_W * 2, SHOT_W * 2);
+    shot_row_calls++;
+}
+
+/* Rows send the same lines as one block; lines run across rows */
+static void check_screen_rows(void)
+{
+    static char block[1 << 16];
+
+    for (unsigned i = 0; i < sizeof(shot); i++)
+        shot[i] = (uint8_t)(i * 31 + 7);
+    console_used = 0;
+    p4_screen_send(shot, SHOT_W, SHOT_H, false);
+    if (console_used >= sizeof(block))
+        exit(1);
+    memcpy(block, console_text, console_used + 1);
+    console_used = 0;
+    if (!p4_screen_send_rows(shot_row, shot, SHOT_W, SHOT_H) || shot_row_calls != 2 * SHOT_H
+            || strcmp(block, console_text) || !strstr(block, "SCREENSHOT_END"))
+    {
+        printf("screenshot rows differ (%u row calls):\n%s\n---\n%s\n", shot_row_calls, block,
+                console_text);
+        exit(1);
+    }
+    console_used = 0;
 }
 
 size_t p4_deflate(const uint8_t *data, size_t size, uint8_t *out)
@@ -601,6 +656,7 @@ static void menu_mode_scales(void)
 
 int main(void)
 {
+    check_screen_rows();
     /* The panel as the board reports it */
     struct pcsx_panel panel;
     p4_lcd_panel(&panel);

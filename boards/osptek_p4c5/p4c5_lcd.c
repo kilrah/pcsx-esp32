@@ -177,6 +177,8 @@ static atomic_bool layer_broken;
 /* Last buffer submitted, for captures; -1 for none. Its picture is the
    newest the panel was given; scanout may still read the one before. */
 static int last_submitted = -1;
+/* The buffer a screenshot reads in place, or -1 */
+static int held = -1;
 static volatile uint32_t sent_frames;
 /* Converted frames; the first is also the frame buffer of the frontend task. */
 #if CONFIG_PCSX_GPU_THREAD_VOUT
@@ -216,6 +218,9 @@ static struct
 static volatile uint32_t scale_us;
 static volatile bool scale_measured;
 
+/* A capture copies the shown picture into pixels; without pixels it holds
+   the shown buffer instead: no present until the hold ends, so nothing
+   writes it. */
 struct screenshot
 {
     uint8_t *pixels;
@@ -846,7 +851,7 @@ static void serve(void)
 
     portENTER_CRITICAL(&lock);
     /* After a failed present that buffer may be scanned: it stays as it is. */
-    if (output == OUTPUT_READY && !atomic_load(&output_failed))
+    if (output == OUTPUT_READY && !atomic_load(&output_failed) && held < 0)
         index = next;
     capture = capture_request;
     capture_request = NULL;
@@ -913,8 +918,17 @@ static void serve(void)
         /* The PPA wrote this picture; nothing writes a submitted buffer. */
         if (taken == ESP_OK)
             taken = p4_cache_settle(buffers[from], LCD_BYTES);
-        if (taken == ESP_OK)
+        if (taken == ESP_OK && capture->pixels)
             copy_shown(capture->pixels, from);
+        else if (taken == ESP_OK)
+        {
+            portENTER_CRITICAL(&lock);
+            if (held < 0)
+                held = from;
+            else
+                taken = ESP_ERR_INVALID_STATE;
+            portEXIT_CRITICAL(&lock);
+        }
         capture->result = taken;
         xSemaphoreGive(capture->done);
     }
@@ -1289,7 +1303,9 @@ void p4_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitc
     xTaskNotifyGive(output_task);
 }
 
-/* Copies the shown picture as presented into pixels (800x480). */
+/* Copies the shown picture as presented into pixels (800x480). With pixels
+   NULL it holds the shown buffer instead (held): no present until
+   release_held(). */
 static esp_err_t capture_into(uint8_t *pixels)
 {
     if (!p4_lcd_workers_task())
@@ -1315,6 +1331,26 @@ static esp_err_t capture_into(uint8_t *pixels)
         capture.result = ESP_ERR_INVALID_STATE;
     vSemaphoreDelete(capture.done);
     return capture.result;
+}
+
+/* Ends a hold: the waiting picture is presented. */
+static void release_held(void)
+{
+    portENTER_CRITICAL(&lock);
+    held = -1;
+    portEXIT_CRITICAL(&lock);
+    p4_lcd_workers_wake();
+}
+
+/* One shown row of the held buffer */
+static void held_row(void *context, unsigned y, uint8_t *out)
+{
+    const uint16_t *frame = buffers[held];
+    uint16_t *pixels = (uint16_t *)out;
+
+    (void)context;
+    for (unsigned x = 0; x < LCD_WIDTH; x++)
+        pixels[x] = frame[native_index(x, y)];
 }
 
 /* Copies the shown picture into a new PSRAM buffer. */
@@ -1497,6 +1533,22 @@ esp_err_t p4_lcd_screenshot(bool deflate)
     {
         p4_screen_send(pixels, LCD_WIDTH, LCD_HEIGHT, deflate);
         free(pixels);
+        return ESP_OK;
+    }
+    if (result != ESP_ERR_NO_MEM)
+        return result;
+    /* No free block of a whole picture (the virtual pad and the menu layers
+       take PSRAM): the shown buffer is sent in place, as is. The panel keeps
+       that picture until the transfer ends. */
+    ESP_LOGW(TAG, "Screenshot in place: PSRAM free %u KiB, largest %u KiB",
+            (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+            (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+    result = capture_into(NULL);
+    if (result == ESP_OK)
+    {
+        if (!p4_screen_send_rows(held_row, NULL, LCD_WIDTH, LCD_HEIGHT))
+            result = ESP_ERR_NO_MEM;
+        release_held();
     }
     return result;
 }

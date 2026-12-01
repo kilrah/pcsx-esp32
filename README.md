@@ -18,6 +18,11 @@
   - Wi-Fi and File Transfer from a web browser (P4 Nano, P4C5).
   - Touch Virtual Pad, USB and Bluetooth gamepads (P4C5).
 
+| | |
+| --- | --- |
+| ![In-game menu on the OSPTEK P4C5](docs/images/menu.png) | ![Virtual Pad at 100% opacity](docs/images/virtual-pad.png) |
+| Menu | Virtual Pad (100% opacity) |
+
 ## Layout
 
 - `components/pcsx/core/`: upstream PCSX ReARMed (subtree); `deps/` holds
@@ -33,9 +38,10 @@
 - `components/p4_usb_pad/`: USB gamepads and Bluetooth adapters (P4C5).
 - `boards/`: `espemu`, `p4_nano`, `wt9234`, `osptek_p4c5`.
 - `tools/`: host tools, run scripts and tests (`tools/tests/`).
-- `docs/`: [P4 boards](docs/p4-boards.md),
+- `docs/`: [architecture](docs/architecture.md),
+  [P4 boards](docs/p4-boards.md),
   [RV32 dynamic recompiler](docs/rv32rec.md),
-  [profiling](docs/profiling.md).
+  [profiling](docs/profiling.md) and README images.
 
 ## Build
 

@@ -144,7 +144,7 @@ esptool --chip esp32p4 -p PORT write-flash \
       slower than the stretch play in short bursts.
   - Stop, save, load, reset and resume drop queued sound. The DAC is muted
     until 100 ms are queued again.
-  - Volume: 3 dB steps from -60 to 0 dB; -6 dB at first
+  - Volume: 3 dB steps from -60 to 0 dB; -18 dB at first
     (`CONFIG_PCSX_P4_AUDIO_VOLUME_DB`). Changed with the console or serial
     commands.
   - Mute (console `mute on|off`, Mute in the Settings menu) mutes the DAC
@@ -617,8 +617,12 @@ python3 tools/p4-state.py PORT pull 1 --game "Mr. Driller (USA)" --output md1.st
 python3 tools/p4-screenshot.py PORT screenshots/name.png
 ```
 
-  - A transfer takes about 0.4-0.6 s at 2000000 baud (1.2 s as is, `--raw`) and
-    can slow the game.
+  - A transfer of the P4 Nano's 320x240 picture takes about 0.4-0.6 s at
+    2000000 baud (1.2 s as is, `--raw`) and can slow the game. The P4C5's
+    800x480 picture is five times larger (about 5.4 s as is).
+  - On the P4C5, without a free PSRAM block for a copy (for example with
+    the virtual pad and the menu layers), the picture is sent as is from the
+    shown buffer. The panel keeps that picture until the transfer ends.
   - The tool tries each picture up to three times if it is incomplete
     or fails the CRC check.
   - The tool also prints both CRCs. Use `--crc` without a filename to print

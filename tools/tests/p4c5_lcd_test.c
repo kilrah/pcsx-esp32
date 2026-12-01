@@ -527,12 +527,32 @@ void p4_osd_draw(uint16_t *top, uint16_t *bottom)
 
 static uint8_t sent_pixels[800 * 480 * 2];
 static unsigned sent_w, sent_h;
+static bool sent_rows;
+size_t heap_fail_from = SIZE_MAX;
+/* Called halfway through a transfer in place */
+static void (*rows_halfway)(void);
 
 void p4_screen_send(const uint8_t *pixels, unsigned width, unsigned height, bool deflate)
 {
     memcpy(sent_pixels, pixels, sizeof(sent_pixels));
     sent_w = width;
     sent_h = height;
+    sent_rows = false;
+}
+
+bool p4_screen_send_rows(void (*row)(void *context, unsigned y, uint8_t *out), void *context,
+        unsigned width, unsigned height)
+{
+    for (unsigned y = 0; y < height; y++)
+    {
+        if (y == height / 2 && rows_halfway)
+            rows_halfway();
+        row(context, y, sent_pixels + (size_t)y * width * 2);
+    }
+    sent_w = width;
+    sent_h = height;
+    sent_rows = true;
+    return true;
 }
 
 uint32_t p4_rgb_crc(const uint16_t *pixels, unsigned width, unsigned y0, unsigned y1)
@@ -771,6 +791,19 @@ static void check_osd(void)
 
 #endif
 
+static int held_shown;
+
+/* A new frame during a transfer in place is not presented */
+static void frame_while_held(void)
+{
+    held_shown = last_submitted;
+    if (p4_lcd_present(frame_pixels, 320, 240, 640) != ESP_OK)
+        FAIL("present while held");
+    serve();
+    if (last_submitted != held_shown)
+        FAIL("presented while a screenshot held buffer %d", held_shown);
+}
+
 static void check_capture(void)
 {
     frame(320, 240);
@@ -780,17 +813,31 @@ static void check_capture(void)
         FAIL("capture buffer %d is not the selected %d", last_submitted, selected);
     for (unsigned i = 0; i < 480 * 800; i++)
         shown[i] = i * 7;
-    if (p4_lcd_screenshot(false) != ESP_OK || sent_w != 800 || sent_h != 480)
-        FAIL("screenshot");
-    const uint16_t *pixels = (const uint16_t *)sent_pixels;
-    for (unsigned y = 0; y < 480; y++)
-        for (unsigned x = 0; x < 800; x++)
-        {
-            struct rect p = expect_native(x, y, 1, 1);
+    /* A copy; then, without a free block of a whole picture, in place */
+    for (int pass = 0; pass < 2; pass++)
+    {
+        heap_fail_from = pass ? 800 * 480 * 2 : SIZE_MAX;
+        rows_halfway = pass ? frame_while_held : NULL;
+        memset(sent_pixels, 0, sizeof(sent_pixels));
+        esp_err_t result = p4_lcd_screenshot(false);
+        heap_fail_from = SIZE_MAX;
+        rows_halfway = NULL;
+        if (result != ESP_OK || sent_w != 800 || sent_h != 480 || sent_rows != (pass == 1))
+            FAIL("screenshot pass %d: %d", pass, result);
+        const uint16_t *pixels = (const uint16_t *)sent_pixels;
+        for (unsigned y = 0; y < 480; y++)
+            for (unsigned x = 0; x < 800; x++)
+            {
+                struct rect p = expect_native(x, y, 1, 1);
 
-            if (pixels[y * 800 + x] != (uint16_t)((p.y * 480 + p.x) * 7))
-                FAIL("capture pixel %u,%u", x, y);
-        }
+                if (pixels[y * 800 + x] != (uint16_t)((p.y * 480 + p.x) * 7))
+                    FAIL("capture pixel %u,%u (pass %d)", x, y, pass);
+            }
+    }
+    /* The hold ends: the waiting frame is presented */
+    serve();
+    if (last_submitted == held_shown || held != -1)
+        FAIL("no present after the hold");
 }
 
 /* The native pixel of shown (x, y) in buffer index */

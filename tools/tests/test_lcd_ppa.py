@@ -27,7 +27,8 @@ HEADERS = {
         "static inline int64_t esp_timer_get_time(void) { return mock_now; }\n",
     "esp_rom_crc.h": "#include <stddef.h>\n#include <stdint.h>\n"
         "static inline uint32_t esp_rom_crc32_le(uint32_t c, const uint8_t *p, size_t n) "
-        "{ return c; }\n",
+        "{ c = ~c; while (n--) { c ^= *p++; for (int k = 0; k < 8; k++) "
+        "c = c >> 1 ^ (0xedb88320u & -(c & 1)); } return ~c; }\n",
     "esp_cache.h": "#include <stddef.h>\n#define ESP_CACHE_MSYNC_FLAG_DIR_C2M 1\n"
         "#define ESP_CACHE_MSYNC_FLAG_DIR_M2C 2\n#define ESP_CACHE_MSYNC_FLAG_INVALIDATE 4\n"
         "static inline int esp_cache_msync(void *p, size_t n, int f) { return 0; }\n",
