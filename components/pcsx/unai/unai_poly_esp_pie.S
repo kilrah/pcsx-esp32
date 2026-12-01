@@ -9,9 +9,13 @@
 #define unai_poly_4bpp_gd_esp_pie	unai_poly_4bpp_gd_esp_pie_a2
 #define unai_poly_4bpp_gd_esp_pie_k	unai_poly_4bpp_gd_esp_pie_k_a2
 #define UNAI_PIE_PAIRS
+#elif defined(UNAI_PIE_BLEND)
+/* the blended form (unai_poly_esp_pie_b0.S): blending mode 0 */
+#define unai_poly_4bpp_gd_esp_pie	unai_poly_4bpp_gd_esp_pie_b0
+#define unai_poly_4bpp_gd_esp_pie_k	unai_poly_4bpp_gd_esp_pie_k_b0
 #endif
 /* first in iram0_text, ahead of code whose size changes often */
-#if defined(UNAI_ROWS_IL) || defined(UNAI_PIE_PAIRS)
+#if defined(UNAI_ROWS_IL) || defined(UNAI_PIE_PAIRS) || defined(UNAI_PIE_BLEND)
 #define UNAI_HOT_TEXT .text
 #else
 #define UNAI_HOT_TEXT .section .iram1.unai_poly_esp_pie, "ax", @progbits
@@ -65,7 +69,8 @@
 #define CFG_VXRM	0xf0
 
 /* Registers of the PIE instructions: a0 dst, a2 st, a3 row pointer, a4 and
-   a5 scratch, s0 0 and s1 0x7fff (clamp). The texel loop uses t0 u, t1 v,
+   a5 scratch, s0 0 and s1 4095 (clamp: x clamped to 4095 >> 7 is x >> 7
+   clamped to 31 for x >= 0, so lights may reach 255). The texel loop uses t0 u, t1 v,
    t2 u step, t3 v step, t4 u mask, t5 v mask, t6 texture base, a6 CLUT, a7
    passes drawn. */
 
@@ -245,6 +250,39 @@
 .endm
 #endif
 
+#ifdef UNAI_PIE_BLEND
+/* The eight pixels of q1 blended over the eight at a0 where bit 15 of q1
+   is set, as gpuBlending<0, false>() | 0x8000 without
+   GPU_UNAI_USE_ACCURATE_BLENDING: ((d & 0x7bde) + (s & 0x7bde)) >> 1 (bit
+   15 of the sum may come back from the shift; the OR sets it anyway); the
+   others stay. Uses a4, a5, q2-q4. */
+.macro blend8
+	lw	a4, 0(a0)
+	esp.movi.32.q	q2, a4, 0
+	lw	a4, 4(a0)
+	esp.movi.32.q	q2, a4, 1
+	lw	a4, 8(a0)
+	esp.movi.32.q	q2, a4, 2
+	lw	a4, 12(a0)
+	esp.movi.32.q	q2, a4, 3
+	la	a5, blend_k
+	esp.vld.128.ip	q4, a5, 16	/* 0x7bde */
+	esp.andq	q3, q1, q4
+	esp.andq	q2, q2, q4
+	esp.vadd.u16	q3, q3, q2
+	esp.vld.128.ip	q4, a5, 16	/* -1 */
+	esp.vsld.16	q3, q3, q4
+	esp.vld.128.ip	q4, a5, 0	/* 0x8000 */
+	esp.orq	q3, q3, q4
+	/* lanes with bit 15 of q1: q4 all ones */
+	esp.andq	q2, q1, q4
+	esp.vcmp.eq.s16	q2, q2, q4
+	esp.xorq	q3, q3, q1
+	esp.andq	q3, q3, q2
+	esp.xorq	q1, q1, q3
+.endm
+#endif
+
 /* a3: the rows of the lighting */
 .macro rows_at
 #ifdef UNAI_PIE_A2
@@ -326,7 +364,7 @@ unai_poly_4bpp_gd_esp_pie_k:
 	andi	a4, a4, ~CFG_VXRM
 	esp.movx.w.cfg	a4
 	li	s0, 0
-	li	s1, 0x7fff
+	li	s1, 4095
 	li	a4, 0
 	esp.movx.w.sar	a4
 #ifdef UNAI_PIE_A2
@@ -646,6 +684,9 @@ unai_poly_4bpp_gd_esp_pie_k:
 	esp.movi.32.q	q0, s11, 3
 	addi	a0, a0, 32
 #else
+#ifdef UNAI_PIE_BLEND
+	blend8
+#endif
 	esp.movi.32.a	q1, a4, 0
 	esp.movi.32.a	q1, a5, 1
 	sw	a4, 0(a0)
@@ -723,6 +764,9 @@ unai_poly_4bpp_gd_esp_pie_k:
 	bnez	a4, 11f
 	srli	a7, a7, 3		/* unai_poly_4bpp_gd_esp_pie(): passes */
 #else
+#ifdef UNAI_PIE_BLEND
+	blend8
+#endif
 	/* two registers in turn: no store waits for its move */
 	esp.movi.32.a	q1, a4, 0
 	esp.movi.32.a	q1, a5, 1
@@ -813,7 +857,7 @@ unai_poly_4bpp_gd_esp_pie_k:
 	ret
 	.size unai_poly_4bpp_gd_esp_pie, . - unai_poly_4bpp_gd_esp_pie
 
-#ifndef UNAI_PIE_PAIRS
+#if !defined(UNAI_PIE_PAIRS) && !defined(UNAI_PIE_BLEND)
 /* Eight pixels of the pass into q4 from q0-q3 and q7, with the rows at a4
    (a4 advances past the shift and mask rows) */
 .macro gpass
@@ -910,4 +954,20 @@ unai_poly_gouraud_d_esp_pie:
 9:	esp.movx.w.cfg	a2
 	ret
 	.size unai_poly_gouraud_d_esp_pie, . - unai_poly_gouraud_d_esp_pie
+#endif
+
+#ifdef UNAI_PIE_BLEND
+	.section .rodata.unai_poly_blend_k, "a", @progbits
+	.balign 16
+/* blend8 rows: 0x7bde, -1, 0x8000 */
+blend_k:
+	.rept 8
+	.half	0x7bde
+	.endr
+	.rept 8
+	.half	-1
+	.endr
+	.rept 8
+	.half	0x8000
+	.endr
 #endif

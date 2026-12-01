@@ -30,8 +30,11 @@ unai_poly_check
 unai_poly_fill_half
 unai_poly_gouraud_d_esp_pie
 unai_poly_lit_clear
+unai_poly_lit8_fill_pie      # unai_poly.c: lit8_fill_v(), GTE_PIE_USED() after the call
+unai_poly_lit8p_fill_pie?    # CONFIG_PCSX_GPU_APPROX only; lit8p_fill_v(), GTE_PIE_USED() after
 unai_poly_4bpp_gd_esp_pie_k_ap?  # CONFIG_PCSX_GPU_APPROX only; the same hooks as _k
 unai_poly_4bpp_gd_esp_pie_k_a2?  # CONFIG_PCSX_GPU_APPROX only; the same hooks as _k
+unai_poly_4bpp_gd_esp_pie_k_b0   # blending mode 0 form; the same hooks as _k (gd_pie())
 # CPU1 tasks or the RTOS:
 audio_dot_esp_pie
 p4_audio_dot_check

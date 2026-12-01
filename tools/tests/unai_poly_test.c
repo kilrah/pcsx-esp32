@@ -140,24 +140,35 @@ static void ref_g(uint16_t *dst, uint32_t count, int y, uint32_t c0, uint32_t c1
 	} while (--count);
 }
 
-/* gpuPolySpanFn<0x2a1 | mask set> */
-static void ref_gt(uint16_t *dst, uint32_t count, int y, const uint8_t *tba, const uint16_t *cba,
-	uint32_t u, uint32_t v, int32_t u_inc, int32_t v_inc, uint32_t mask, uint32_t c0,
-	uint32_t c1, uint32_t i0, uint32_t i1, uint16_t maskset)
+/* gpuPolySpanFn<0x2a1 | mask set>, or 0x2a3 / 0x2ab with blending mode bm */
+static void ref_gtb(uint16_t *dst, uint32_t count, int y, const uint8_t *tba,
+	const uint16_t *cba, uint32_t u, uint32_t v, int32_t u_inc, int32_t v_inc, uint32_t mask,
+	uint32_t c0, uint32_t c1, uint32_t i0, uint32_t i1, uint16_t maskset, int bm)
 {
 	v <<= 1;
 	v_inc *= 2;
 	do {
 		uint32_t tu = (u >> 10) & mask, tv = v & (mask >> 13);
 		uint16_t s = cba[(tba[trow(tv) + (tu >> 1)] >> ((tu & 1) << 2)) & 0xf];
-		if (s)
-			*dst = light(s, (c0 & 0xffff) >> 8, c0 >> 24, (c1 & 0xffff) >> 8,
-				(int8_t)dlut[y & 3][((uintptr_t)dst >> 1) & 3]) | maskset;
+		if (s) {
+			uint16_t o = light(s, (c0 & 0xffff) >> 8, c0 >> 24, (c1 & 0xffff) >> 8,
+				(int8_t)dlut[y & 3][((uintptr_t)dst >> 1) & 3]);
+			if (bm >= 0 && (o & 0x8000))
+				o = blend(bm, o, *dst) | 0x8000;
+			*dst = o | maskset;
+		}
 		dst++;
 		u += u_inc;
 		v += v_inc;
 		gcol_add(&c0, &c1, i0, i1);
 	} while (--count);
+}
+
+static void ref_gt(uint16_t *dst, uint32_t count, int y, const uint8_t *tba, const uint16_t *cba,
+	uint32_t u, uint32_t v, int32_t u_inc, int32_t v_inc, uint32_t mask, uint32_t c0,
+	uint32_t c1, uint32_t i0, uint32_t i1, uint16_t maskset)
+{
+	ref_gtb(dst, count, y, tba, cba, u, v, u_inc, v_inc, mask, c0, c1, i0, i1, maskset, -1);
 }
 
 /* Compare the changed row each time and all VRAM every 256 spans. */
@@ -225,8 +236,6 @@ static int flat(long n)
 		/* An even U mask requires fallback. */
 		uint32_t wmask = step == 1 || (step > 2 && (r & 0x780000) == 0) ? mask & ~1u : mask;
 		int mode = (int)(rnd() % 5) - 1;
-		if (step == 0 || step == 2)
-			mode = mode < 1 ? -1 : mode < 3 ? 1 : 3;
 		if ((r & 0xe000) == 0 || (r & 0x70000) == 0 || step == 2) {
 			/* new CLUT colors (some zero, some with the mask bit) or one changed */
 			for (int k = 0; k < 16; k++)
@@ -454,7 +463,8 @@ static int entry(long n)
 		uint16_t ms = (cf & 0x100) ? 0x8000 : 0;
 		if (x + count > W)
 			count = W - x;
-		gcol(c, inc, 256, 0, 129 << 10, 0);
+		/* lights up to 255 for half the spans: the blended 0x2a3 spans take them */
+		gcol(c, inc, 256, 0, rnd() & 1 ? 256 << 10 : 129 << 10, 0);
 		struct unai_poly_inn in[2];
 		for (int p = 0; p < 2; p++) {
 			uint16_t *v = p ? vram_b : vram_a;
@@ -463,7 +473,7 @@ static int entry(long n)
 				.u = rnd() & 0x3ffff, .v = rnd() & 0x3ffff, .mask_v00u = 0xff0000ff,
 				.u_inc = (int32_t)(rnd() % 4096) - 2048, .v_inc = (int32_t)(rnd() % 4096) - 2048,
 				.bgr0888 = rnd() & 0xffffff, .gcol = {c[0], c[1]}, .ginc = {inc[0], inc[1]},
-				.pixel = rnd(),
+				.pixel = rnd() & (rnd() & 1 ? 0x7fff : 0xffff),
 			};
 			if (p) {
 				/* same values in the second VRAM */
@@ -477,18 +487,26 @@ static int entry(long n)
 			const struct unai_poly_inn *s = &in[p];
 			if (p && unai_poly_span(cf, d, count, s, dlut, y))
 				continue;
-			if (p && (cf & 0x80) == 0 && !(d < s->cba + 16 && s->cba < d + count)) {
+			/* flat blended spans with a color over 0x7fff go back */
+			if (p && (cf & 0x80) == 0 && !(d < s->cba + 16 && s->cba < d + count) &&
+			    !((cf & 0xe7) == 0x002 && (s->pixel & 0x8000))) {
 				printf("FAIL cf %03x span %ld not drawn\n", cf, i);
 				return 1;
 			}
 			if ((cf & 0xff) == 0)
 				for (uint32_t k = 0; k < count; k++)
 					d[k] = s->pixel | ms;
+			else if ((cf & 0xe7) == 0x002)
+				/* gpuBlendingGeneric<mode, true>(): the same as blend() for
+				   colors under 0x8000 */
+				for (uint32_t k = 0; k < count; k++)
+					d[k] = blend(mode, s->pixel, d[k]) | ms;
 			else if ((cf & 0x60) == 0)
 				ref_g(d, count, y, s->gcol[0], s->gcol[1], s->ginc[0], s->ginc[1], ms);
 			else if (cf & 0x80)
-				ref_gt(d, count, y, s->tba, s->cba, s->u, s->v, s->u_inc, s->v_inc,
-					s->mask_v00u, s->gcol[0], s->gcol[1], s->ginc[0], s->ginc[1], ms);
+				ref_gtb(d, count, y, s->tba, s->cba, s->u, s->v, s->u_inc, s->v_inc,
+					s->mask_v00u, s->gcol[0], s->gcol[1], s->ginc[0], s->ginc[1], ms,
+					cf & 2 ? mode : -1);
 			else
 				ref(d, count, y, s->tba, s->cba, s->u, s->v, s->u_inc, s->v_inc,
 					s->mask_v00u, s->bgr0888, mode, dlut);

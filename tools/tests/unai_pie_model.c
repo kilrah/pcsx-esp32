@@ -108,12 +108,27 @@ static vec component(uint8_t *st, unsigned *off, unsigned *loff, vec s, vec k1f,
 	memcpy(st + *loff, &light, 16);
 	*loff += 16;
 	p = vadds(p, vld(st, off));
-	p = vsat(p, 0, 0x7fff);
+	p = vsat(p, 0, 4095);
 	p = vsld(p, vld(st, off));
 	return shift ? vsld(p, vld(st, off)) : p;
 }
 
-static unsigned pass(uint16_t *dst, unsigned groups, struct gd_pie *pst)
+/* blend8 of unai_poly_esp_pie.S: lanes with bit 15 blended over dst with
+   blending mode 0, the others as they are */
+static void blend8(uint16_t *dst, vec *q1, int bm)
+{
+	for (int k = 0; k < 8; k++) {
+		uint32_t s = (uint16_t)q1->l[k], d = dst[k], o;
+
+		if (!(s & 0x8000))
+			continue;
+		(void)bm;
+		o = ((d & 0x7bde) + (s & 0x7bde)) >> 1;
+		q1->l[k] = (int16_t)(o | 0x8000);
+	}
+}
+
+static unsigned pass(uint16_t *dst, unsigned groups, struct gd_pie *pst, int bm)
 {
 	uint8_t *st = (uint8_t *)pst;
 	unsigned off = 18 * 16, done = 0;
@@ -143,6 +158,8 @@ static unsigned pass(uint16_t *dst, unsigned groups, struct gd_pie *pst)
 		q1 = orq(q1, andq(s, vld(st, &off)));
 		q1 = orq(q1, vld(st, &off));
 		assert(off == 18 * 16 && loff == 24 * 16);
+		if (bm >= 0)
+			blend8(dst, &q1, bm);
 		memcpy(dst, &q1, 16);
 		dst += 8;
 	}
@@ -196,16 +213,28 @@ void unai_poly_gouraud_d_esp_pie(uint16_t *dst, unsigned groups, const struct go
 		cfg = entry;
 }
 
-unsigned unai_poly_4bpp_gd_esp_pie(uint16_t *dst, unsigned groups, struct gd_pie *pst)
+/* the pass with the rounding mode FLOOR and CFG written back, as the entry
+   of unai_poly_esp_pie.S; bm: the blending mode of the blended forms or -1 */
+static unsigned entry_pass(uint16_t *dst, unsigned groups, struct gd_pie *pst, int bm)
 {
 	uint32_t entry = cfg;
 
 	if (CFG_BROKEN != 1)
 		cfg &= ~PIE_CFG_VXRM;
-	unsigned done = pass(dst, groups, pst);
+	unsigned done = pass(dst, groups, pst, bm);
 	if (CFG_BROKEN != 2)
 		cfg = entry;
 	return done;
+}
+
+unsigned unai_poly_4bpp_gd_esp_pie(uint16_t *dst, unsigned groups, struct gd_pie *pst)
+{
+	return entry_pass(dst, groups, pst, -1);
+}
+
+unsigned unai_poly_4bpp_gd_esp_pie_b0(uint16_t *dst, unsigned groups, struct gd_pie *pst)
+{
+	return entry_pass(dst, groups, pst, 0);
 }
 
 #ifdef PCSX_GPU_APPROX
@@ -234,6 +263,41 @@ unsigned unai_poly_4bpp_gd_esp_pie_a2(uint16_t *dst, unsigned groups, struct gd_
 	return pair_pass(dst, groups);
 }
 #endif
+
+/* unai_poly_lit8_pie.S: lanes of products, the dither value added,
+   clamped to 0..4095, shifted right 7 and to the field */
+void unai_poly_lit8_fill_pie(uint16_t (*t)[96], const struct unai_lit8_k *k, uint32_t need)
+{
+	for (int d = 0; d < 8; d++) {
+		if (!(need >> d & 1))
+			continue;
+		for (int c = 0; c < 3; c++)
+			for (int s = 0; s < 32; s++) {
+				int32_t x = k->s[s] * k->light[c] + k->dv[d];
+				x = x < 0 ? 0 : x > 4095 ? 4095 : x;
+				t[d][c * 32 + s] = (uint16_t)((x >> -k->right[0]) << k->pos[c][0]);
+			}
+	}
+}
+
+/* The pair fill: the lanes of both dither values of the pair, zipped */
+void unai_poly_lit8p_fill_pie(uint32_t (*t)[96], const struct unai_lit8_k *k, uint32_t need)
+{
+	for (int d = 0; d < 4; d++) {
+		if (!(need >> d & 1))
+			continue;
+		for (int c = 0; c < 3; c++)
+			for (int s = 0; s < 32; s++) {
+				uint32_t e = 0;
+				for (int h = 0; h < 2; h++) {
+					int32_t x = k->s[s] * k->light[c] + k->pdv[d][h];
+					x = x < 0 ? 0 : x > 4095 ? 4095 : x;
+					e |= (uint32_t)(uint16_t)((x >> -k->right[0]) << k->pos[c][0]) << 16 * h;
+				}
+				t[d][c * 32 + s] = e;
+			}
+	}
+}
 
 int main(void)
 {

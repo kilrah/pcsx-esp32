@@ -165,7 +165,8 @@ if(CONFIG_IDF_TARGET_ESP32P4)
         # CFG access for the checks of the PIE kernels
         target_include_directories(${COMPONENT_LIB} PRIVATE "pie")
         target_sources(${COMPONENT_LIB} PRIVATE "cspace/cspace_rgb565_esp_pie.S"
-            "mdec/mdec_rgb24.c" "mdec/mdec_rgb24_esp_pie.S" "unai/unai_poly_esp_pie.S")
+            "mdec/mdec_rgb24.c" "mdec/mdec_rgb24_esp_pie.S" "unai/unai_poly_esp_pie.S"
+            "unai/unai_poly_lit8_pie.S" "unai/unai_poly_esp_pie_b0.S")
         set_source_files_properties("unai/unai_poly.c" "unai/unai_poly_gt.S" "unai/unai_poly_gt_il.S"
             "unai/unai_poly_rows.S" "unai/unai_poly_rows_il.S"
             PROPERTIES COMPILE_DEFINITIONS "PCSX_UNAI_PIE")
@@ -173,7 +174,8 @@ if(CONFIG_IDF_TARGET_ESP32P4)
             # Pair forms of the 4 bpp rows and vector passes (console 'approx')
             # in flash: objects outside the IRAM and phased GPU mappings
             target_sources(${COMPONENT_LIB} PRIVATE "unai/unai_poly_esp_pie_ap.S"
-                "unai/unai_poly_esp_pie_a2.S" "unai/unai_poly_rows_ap.S" "unai/unai_poly_rows_ap_il.S")
+                "unai/unai_poly_esp_pie_a2.S" "unai/unai_poly_rows_ap.S" "unai/unai_poly_rows_ap_il.S"
+                "unai/unai_poly_lit8p_pie.S")
             set_property(SOURCE "unai/unai_poly.c" "unai/unai_poly_rows.S" "unai/unai_poly_rows_il.S"
                 "unai/unai_poly_rows_ap.S" "unai/unai_poly_rows_ap_il.S" "unai/unai_poly_gt.S"
                 "unai/unai_poly_gt_il.S" "unai/unai_poly_esp_pie_ap.S" "unai/unai_poly_esp_pie_a2.S"

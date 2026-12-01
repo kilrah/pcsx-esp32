@@ -38,8 +38,9 @@ struct __attribute__((may_alias)) unai_poly_inn {
 	uint16_t pixel;
 };
 
-/* Nonzero after a span checked its light table. The GP0 command loop
-   clears it; spans of one command see no other VRAM writes. */
+/* 1 or 2 after a span checked the unblended or the blended light table.
+   The GP0 command loop clears it; spans of one command see no other VRAM
+   writes. */
 extern int unai_poly_checked;
 
 #ifdef PCSX_GPU_APPROX
@@ -53,7 +54,7 @@ extern int pcsx_gpu_approx_light;
 #endif
 
 /* Draws a span of row y of a 4 bpp polygon with flat lighting and
-   dithering, without mask bits. mode is the blending mode 1 or 3, or -1
+   dithering, without mask bits. mode is the blending mode 0..3, or -1
    for none; dither the 4x4 dither values. Returns 0, drawing nothing, for
    other modes, when the span overlaps its CLUT or when the texture window
    masks the lowest u bit. */
@@ -87,7 +88,37 @@ int unai_poly_4bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_pol
 int unai_poly_4bpp_ld_rows_il(const struct unai_poly_rows_il *r, const struct unai_poly_inn *inn,
 	const int16_t (*dither)[4]);
 
-/* unai_poly_4bpp_ld_rows() for blending mode 1 or 3 */
+/* Constants of the PIE fill of the flat-lit 8 bpp light tables
+   (unai_poly_lit8_pie.S): the CLUT component values 0..31, the right shift
+   -7, the field shifts of r, g and b, the dither values of the table rows,
+   the light components and the two dither values of each table pair. */
+struct unai_lit8_k {
+	int16_t s[32];
+	int16_t right[8];
+	int16_t pos[3][8];
+	int16_t dv[8];
+	int16_t light[4];
+	int16_t pdv[4][2];
+} __attribute__((aligned(16)));
+
+/* The rows of an 8 bpp triangle half with flat light and dither (driver
+   0x241), without interlace, as gpuDrawPolyFT() draws them; with
+   pcsx_gpu_approx one texel per pixel pair as the 4 bpp pair rows. Returns
+   0, drawing nothing, when skip is more than 1, or when the half needs new
+   light table entries and has under LIT8_MIN_PIXELS pixels: the core loop
+   draws it. */
+int unai_poly_8bpp_ld_rows(const struct unai_poly_rows *r, const struct unai_poly_inn *inn,
+	const int16_t (*dither)[4]);
+#ifdef PCSX_GPU_APPROX
+/* unai_poly_8bpp_ld_rows() for pcsx_gpu_approx on: the light tables per
+   dither pair, the colors of a pixel pair from 3 table entries */
+int unai_poly_8bpp_lp_rows(const struct unai_poly_rows *r, const struct unai_poly_inn *inn,
+	const int16_t (*dither)[4]);
+#endif
+
+/* unai_poly_4bpp_ld_rows() for blending mode 0..3. Halves of modes 0 and 2
+   under LB_MIN_PIXELS pixels return 0: their spans are cheaper in the
+   core loop. */
 int unai_poly_4bpp_lb_rows(const struct unai_poly_rows *r, const struct unai_poly_inn *inn,
 	const int16_t (*dither)[4], int mode);
 
@@ -162,6 +193,13 @@ void unai_poly_gt_il(struct unai_poly_gt_cmd *c, const uint32_t dither_words[4])
 void unai_poly_gt_rv(const struct unai_poly_gt_cmd *c);
 void unai_poly_gt_rv_il(struct unai_poly_gt_cmd *c);
 
+/* unai_poly_4bpp_gd() blended with blending mode 0 where the lit texel has
+   bit 15, without mask bits (driver 0x2a3, without
+   GPU_UNAI_USE_ACCURATE_BLENDING); 8-bit lights up to 255. Returns 0,
+   drawing nothing, when the texture window masks the lowest u bit. */
+int unai_poly_4bpp_gb(uint16_t *dst, uint32_t count, const struct unai_poly_inn *inn,
+	const int16_t (*dither)[4], int y);
+
 /* Draws a span of row y of an untextured Gouraud polygon with dithering,
    without blending or mask check; mask sets the mask bit. Returns 0,
    drawing nothing, when a color with dithering could leave 0..31. */
@@ -185,16 +223,34 @@ int unai_poly_check(void);
    without blending or mask check. */
 void unai_poly_fill(uint16_t *dst, uint32_t count, uint32_t color);
 
+/* Draws count > 0 pixels of color blended with blending mode 0..3, as a
+   flat untextured polygon span without mask check (mode 0 without
+   GPU_UNAI_USE_ACCURATE_BLENDING); mask sets the mask bit. Returns 0,
+   drawing nothing, for a color with bit 15. */
+int unai_poly_blend(uint16_t *dst, uint32_t count, uint32_t color, int mode, uint32_t mask);
+
+/* Nonzero when unai_poly_blend() matches the core loop for blending mode 0:
+   the core's mode 0 without GPU_UNAI_USE_ACCURATE_BLENDING */
+#ifdef GPU_UNAI_USE_ACCURATE_BLENDING
+#define UNAI_POLY_BLEND0 0
+#else
+#define UNAI_POLY_BLEND0 1
+#endif
+
 /* cf is the gpuPolySpanFn() template value: bit 0 light, 1 blending,
    2 mask check, 3-4 blending mode, 5-6 texture mode, 7 Gouraud, 8 mask
    set, 9 dither. */
 
 /* Nonzero for the cf values unai_poly_span() draws: 4 bpp with flat light
-   and dither, unblended or with blending mode 1 or 3; flat untextured;
-   dithered Gouraud untextured; 4 bpp with dithered Gouraud light. */
+   and dither, unblended or with blending mode 1 or 3; flat untextured,
+   unblended or blended (mode 0 as UNAI_POLY_BLEND0 says);
+   dithered Gouraud untextured; 4 bpp with dithered Gouraud light,
+   unblended or with blending mode 0 as UNAI_POLY_BLEND0 says. */
 #define UNAI_POLY_HAS(cf) \
 	((((cf) & 0x3e5) == 0x221 && ((cf) & 0xa) != 0x2) || ((cf) & 0xff) == 0 || \
-	 ((cf) & 0x2ff) == 0x281 || ((cf) & 0x2ff) == 0x2a1)
+	 (((cf) & 0xe7) == 0x002 && (UNAI_POLY_BLEND0 || ((cf) & 0x18))) || \
+	 ((cf) & 0x2ff) == 0x281 || ((cf) & 0x2ff) == 0x2a1 || \
+	 (UNAI_POLY_BLEND0 && ((cf) & 0x3ff) == 0x2a3))
 
 /* Draws a span of row y for cf, or returns 0 to leave it to gpuPolySpanFn() */
 static inline int unai_poly_span(int cf, uint16_t *dst, uint32_t count,
@@ -204,10 +260,14 @@ static inline int unai_poly_span(int cf, uint16_t *dst, uint32_t count,
 		unai_poly_fill(dst, count, inn->pixel | (cf & 0x100 ? 0x8000 : 0));
 		return 1;
 	}
+	if ((cf & 0xe7) == 0x002 && (UNAI_POLY_BLEND0 || (cf & 0x18)))
+		return unai_poly_blend(dst, count, inn->pixel, (cf >> 3) & 3, cf & 0x100 ? 0x8000 : 0);
 	if ((cf & 0x2ff) == 0x281)
 		return unai_poly_gouraud_d(dst, count, inn, dither, y, cf & 0x100 ? 0x8000 : 0);
 	if ((cf & 0x2ff) == 0x2a1)
 		return unai_poly_4bpp_gd(dst, count, inn, dither, y, cf & 0x100 ? 0x8000 : 0);
+	if ((cf & 0x3ff) == 0x2a3)
+		return unai_poly_4bpp_gb(dst, count, inn, dither, y);
 	return unai_poly_4bpp_ld(dst, count, inn, dither, y, cf & 2 ? (cf >> 3) & 3 : -1);
 }
 

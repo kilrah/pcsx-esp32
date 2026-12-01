@@ -101,7 +101,8 @@ int main(void)
             if (!(next() % 4) || ((op & 2) && (next() & 0x100)))
                 clut = (uint32_t)((by + size / 3) & 511) << 6 | ((bx + size / 3) & 1023) >> 4;
 
-            list[len++] = 0xe1000000 | (next() & 1) << 9 | tpage;
+            /* dither from a high bit: the low bits of next() follow the blending choice */
+            list[len++] = 0xe1000000 | (next() >> 12 & 1) << 9 | tpage;
             list[len++] = 0xe2000000 | (next() & 3 ? 0 : next() & 0xfffff);
             list[len++] = 0xe3000000 | (y0 & 511) << 10 | (x0 & 1023);
             list[len++] = 0xe4000000 | (y1 > 511 ? 511 : y1) << 10 | (x1 > 1023 ? 1023 : x1);

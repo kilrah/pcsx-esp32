@@ -67,6 +67,110 @@ class UnaiTest(unittest.TestCase):
                                         timeout=120)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_flat_blend_mutants(self):
+        # The word blend of flat untextured spans: a carry or mask slip fails
+        # the span comparison
+        source = (REPO / "components/pcsx/unai/unai_poly.c").read_text()
+        mutants = {
+            "mode 0 lane mask": ("((d & 0x7bde7bde) + k) >> 1", "((d & 0x7bdf7bdf) + k) >> 1"),
+            "mode 2 without clamp": ("\t\treturn (x - b) & (b - (b >> 5));\n",
+                                     "\t\treturn x - b;\n"),
+            "modes 1 and 3 without low bits": ("(x - ((d ^ k) & 0x04210421))", "(x - 0)"),
+        }
+        for name, (old, new) in mutants.items():
+            with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:
+                self.assertEqual(source.count(old), 1, name)
+                mutated = Path(directory) / "unai_poly.c"
+                mutated.write_text(source.replace(old, new))
+                binary = Path(directory) / "unai_poly_test"
+                build = subprocess.run([
+                    shutil.which("cc"), "-std=gnu11", "-O1", "-DUNAI_GCOL_64=1",
+                    "-I" + str(REPO / "components/pcsx/unai"),
+                    str(REPO / "tools/tests/unai_poly_test.c"), str(mutated), "-o", str(binary),
+                ], capture_output=True, text=True)
+                self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+                result = subprocess.run([str(binary)], capture_output=True, text=True,
+                                        timeout=120)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_gouraud_blend_mutants(self):
+        # The blended 4 bpp Gouraud spans: a wrong pixel choice or mode fails
+        # the span comparison
+        source = (REPO / "components/pcsx/unai/unai_poly.c").read_text()
+        mutants = {
+            "every lit texel blended": ("\t\tif (bm >= 0 && (s & 0x8000)) \\\n",
+                                        "\t\tif (bm >= 0) \\\n"),
+            "mode 1 blend": ("o = blend(BLEND0, o, *dst);", "o = blend(1, o, *dst);"),
+            "no upper clamp": ("uint32_t o = bm >= 0 ? clamp31(max0(r) >> 7) |",
+                               "uint32_t o = bm >= 0 ? (max0(r) >> 7) |"),
+        }
+        for name, (old, new) in mutants.items():
+            with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:
+                self.assertEqual(source.count(old), 1, name)
+                mutated = Path(directory) / "unai_poly.c"
+                mutated.write_text(source.replace(old, new))
+                binary = Path(directory) / "unai_poly_test"
+                build = subprocess.run([
+                    shutil.which("cc"), "-std=gnu11", "-O1", "-DUNAI_GCOL_64=1",
+                    "-I" + str(REPO / "components/pcsx/unai"),
+                    str(REPO / "tools/tests/unai_poly_test.c"), str(mutated), "-o", str(binary),
+                ], capture_output=True, text=True)
+                self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+                result = subprocess.run([str(binary)], capture_output=True, text=True,
+                                        timeout=120)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def run_pairs(self, stride=(), mutant=None):
+        with tempfile.TemporaryDirectory() as directory:
+            unai = Path(directory) / "unai"
+            shutil.copytree(REPO / "components/pcsx/unai", unai)
+            if mutant:
+                text = (unai / "unai_poly.c").read_text()
+                self.assertEqual(text.count(mutant[0]), 1, mutant[0])
+                (unai / "unai_poly.c").write_text(text.replace(*mutant))
+            binary = Path(directory) / "unai_g8_pairs_test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
+                "-DPCSX_GPU_APPROX", *stride, "-I" + str(unai),
+                str(REPO / "tools/tests/unai_g8_pairs_test.c"), str(unai / "unai_poly.c"),
+                "-o", str(binary),
+            ], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            return subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
+
+    def test_8bpp_lit_pairs(self):
+        # GPU Approx: flat-lit 8 bpp rows take one texel per pixel pair where
+        # the texel step allows, each pixel with its own dither
+        for stride in ((), ("-DPCSX_VRAM_STRIDE=1056",)):
+            with self.subTest(stride=stride):
+                run = self.run_pairs(stride)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("PASS", run.stdout)
+        mutants = {
+            "pairs stepped by one pixel": (
+                "LIT8P_PAIR(p, s_); \\\n\tdst += 2; u += 2 * u_inc; v += 2 * v_inc;",
+                "LIT8P_PAIR(p, s_); \\\n\tdst += 2; u += u_inc; v += v_inc;"),
+            "texel step ignored": ("int pairs = pair_step && (pair_step == -1 ||",
+                                   "int pairs = pair_step && (1 ||"),
+            "second pixel with the first dither": (
+                "b = ((key[i] & 7) - 4) * 16;", "b = ((key[i] >> 3) - 4) * 16;"),
+            "pairs at x & 3 of 2 with the first pair": (
+                "\t\tq0 = pt[1];\n\t\tq1 = pt[0];\n", ""),
+            "mask bit of the second pixel dropped": ("((s) & 0x8000) * 0x10001u)",
+                                                     "((s) & 0x8000))"),
+            "dither pairs of the first row for all": ("const int16_t *dl = dither[yi];",
+                                                      "const int16_t *dl = dither[y & 3];"),
+            "pairs of the first two pixels only": ("b = lit8_pair(dl[2], dl[3]);",
+                                                   "b = lit8_pair(dl[0], dl[1]);"),
+            "tables kept over a change of form": (
+                "if (lit8.bgr != ~0u || lit8.pbgr != bgr) {", "if (lit8.pbgr != bgr) {"),
+            "rows per dither value kept over the pairs": ("\t\t\tlit8.bgr = ~0u;\n", ""),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.run_pairs(mutant=mutant).returncode, 0)
+
     def test_polygon_spans_match_renderer_with_vector_pass(self):
         # The renderer comparison with the C model of unai_poly_esp_pie.S in
         # use: spans over their CLUT or texels, texture windows, transparent
@@ -410,12 +514,18 @@ class UnaiTest(unittest.TestCase):
                 "\t\t\t\tif ((crow < ya || crow >= ya + loop1) &&\n\t\t\t\t    unai_poly_4bpp_lb_rows(",
                 "\t\t\t\tif (1 &&\n\t\t\t\t    unai_poly_4bpp_lb_rows("),
             "blending modes swapped": ("plugins/gpu_unai/gpu_raster_polygon.h",
-                "PolySpanPort<0x22b> ? 1 : 3", "PolySpanPort<0x22b> ? 3 : 1"),
+                "PolySpanPort<0x22b> ? 1 :", "PolySpanPort<0x22b> ? 3 :"),
             "Gouraud odd first row": ("plugins/gpu_unai/gpu_raster_polygon.h",
                 "\t\t\t\tif ((ya ^ lp) & 1) {", "\t\t\t\tif (0) {"),
             "Gouraud steps not scaled": ("plugins/gpu_unai/gpu_raster_polygon.h",
                 "sg3 = dg3 * rstep", "sg3 = dg3"),
         }
+        path = REPO / "components/pcsx/core/plugins/gpu_unai/gpu_raster_polygon.h"
+        source = path.read_text()
+        clut_forms = (mutants['blended rows over their CLUT'], ('plugins/gpu_unai/gpu_raster_polygon.h', '\t\t\t\tif (crow < ya || crow >= ya + loop1) {\n\t\t\t\t\tif (unai_poly_4bpp_lb_rows(', '\t\t\t\tif (1) {\n\t\t\t\t\tif (unai_poly_4bpp_lb_rows('))
+        matches = [form for form in clut_forms if source.count(form[1]) == 1]
+        self.assertEqual(len(matches), 1)
+        mutants['blended rows over their CLUT'] = matches[0]
         reference = self.run_rows(1024, fast=False)
         for name, mutant in mutants.items():
             with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:
