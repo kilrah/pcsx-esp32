@@ -145,5 +145,6 @@ tools/run-espemu.sh
 
 - The original port code is licensed under GPL-3.0-or-later. See
   [COPYING](COPYING).
-- Upstream and bundled files retain their copyright and license notices. See
-  [core COPYING](components/pcsx/core/COPYING).
+- Upstream and bundled files retain their copyright and license notices.
+- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the components
+  and notices included in firmware builds.

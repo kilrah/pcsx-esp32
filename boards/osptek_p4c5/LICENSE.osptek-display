@@ -1,21 +1,21 @@
-MIT License
+OSPTEK panel initialization in p4c5_init.h
 
-Copyright (c) 2026 Osptek
+Copyright (c) 2026 OSPTEK 鱼鹰光电
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+The 18 initialization entries from the first 0x99 to 0x29 in p4c5_init.h come
+from OSPTEK sample code:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+  https://github.com/osptek/display-tft-4.3inch-480x800/blob/f930bcae66135c5048af2ba31b1c58a35ce5f0d2/examples/esp32p4-idf6-st7102-mipi-lvgl-port-lvgl9-ppa/main/st7102_init_cmds.h
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+OSPTEK licenses its sample code under the Creative Commons Attribution 4.0
+International License (CC BY 4.0):
+
+  https://creativecommons.org/licenses/by/4.0/
+  https://creativecommons.org/licenses/by/4.0/legalcode
+
+Changes: the entries were moved into fixed-size entries of
+struct dsi_init_command. Commands, data, lengths and delays are unchanged.
+The entries before them and the rest of p4c5_init.h are port code under
+GPL-3.0-or-later (see COPYING at the repository root).
+
+The material is provided as is, without warranties.

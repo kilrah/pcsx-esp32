@@ -1,10 +1,19 @@
-/* OSPTEK YDP430BT009-V1 initialization, adapted to fixed-size entries.
- * Copyright (c) 2026 Osptek
- * SPDX-License-Identifier: MIT
- * Source: osptek/tft-4.3-480x800-mipi-st7102,
- * versions/YDP430BT009-V1/examples/esp32p4-idf6_st7102-mipi_esp-lvgl-port_lvgl9_ppa/main/st7102_init_cmds.h.
- * Revision: 601868ee4a83271281689be94cb4164c1270076c.
- * See LICENSE.osptek-display.
+/* OSPTEK YDP430BT009-V1 (ST7102) initialization.
+ *
+ * The 18 entries from the first 0x99 to 0x29 are OSPTEK sample code:
+ *   Copyright (c) 2026 OSPTEK 鱼鹰光电
+ *   License: CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+ *   Source: https://github.com/osptek/display-tft-4.3inch-480x800,
+ *   revision f930bcae66135c5048af2ba31b1c58a35ce5f0d2,
+ *   examples/esp32p4-idf6-st7102-mipi-lvgl-port-lvgl9-ppa/main/st7102_init_cmds.h.
+ *   Changes: moved into fixed-size entries; commands, data, lengths and
+ *   delays unchanged. See LICENSE.osptek-display.
+ *
+ * The entries before them (reset, 0xf0, 0x36, 0x3a) and the rest of this
+ * file:
+ *   Copyright (C) 2026 Midworld Kim
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later AND CC-BY-4.0
  */
 static const struct dsi_init_command s_init_commands[] = {
     {0x01, {0}, 0, 120},

@@ -44,8 +44,8 @@
     confirms within 5 s; B cancels). Leaving the page stops a search.
   - USB tasks run on CPU0 with the GPU thread (else CPU1), Bluetooth tasks
     on CPU1.
-- `p4c5_init.h`: the panel maker's initialization table (MIT, revision 601868ee;
-  see `LICENSE.osptek-display`).
+- `p4c5_init.h`: the panel initialization. Its 18 OSPTEK entries are under
+  CC BY 4.0 (revision f930bcae; see `LICENSE.osptek-display`).
 
 | Function | P4 GPIO |
 | --- | --- |
@@ -58,4 +58,4 @@
 ## References
 
 - [Carrier and schematic](https://github.com/osptek/esp32-p4c5-module-dev-board).
-- [Panel initialization and timing](https://github.com/osptek/tft-4.3-480x800-mipi-st7102/tree/601868ee4a83271281689be94cb4164c1270076c/versions/YDP430BT009-V1).
+- [Panel initialization](https://github.com/osptek/display-tft-4.3inch-480x800/tree/f930bcae66135c5048af2ba31b1c58a35ce5f0d2/examples/esp32p4-idf6-st7102-mipi-lvgl-port-lvgl9-ppa).
