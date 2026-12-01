@@ -8,27 +8,22 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* The core's frameskip options from the board's choice: 0 off, -1 auto
-   (skip while the speaker queue, less its stretch, is below the threshold),
-   1-9 frames skipped after each drawn one. Measured ranges run without it. */
 struct pcsx_frameskip
 {
     char text[12];
-    /* What the core last read: the board's change count and the frames
-       in effect */
     uint32_t changes;
-    int frames;
+    int rate; /* Effective rate last read by the core. */
+    unsigned credit, vrate, skipped;
 };
 
-/* The value of a frameskip option, or NULL for other keys and for the
-   interval outside fixed frameskip. */
-const char *pcsx_frameskip_option(struct pcsx_frameskip *state, const char *key, int frames,
+/* The core's frameskip options for Game, Auto or a frontend target. */
+const char *pcsx_frameskip_option(struct pcsx_frameskip *state, const char *key, int rate,
         unsigned threshold, uint32_t changes, bool quiet);
-/* True when the choice, or the frames in effect, changed since the core
-   last read the options. A measured range with frameskip off changes
-   nothing: the core then does not reconfigure the GPU. */
-bool pcsx_frameskip_update(const struct pcsx_frameskip *state, int frames, uint32_t changes,
+bool pcsx_frameskip_update(const struct pcsx_frameskip *state, int rate, uint32_t changes,
         bool quiet);
+void pcsx_frameskip_target_reset(struct pcsx_frameskip *state);
+/* Skip decision for a target at a new game display start. */
+bool pcsx_frameskip_target(struct pcsx_frameskip *state, uint32_t gap, unsigned vrate);
 /* Queue level for Auto: reduced by 5% of its original value for each 1%
    of stretch, then clamped to 0..100. Stretch below 1 does not raise it. */
 unsigned pcsx_frameskip_occupancy(float fill, float stretch);

@@ -142,7 +142,11 @@ class MenuTest(unittest.TestCase):
         inc = (decide + "\nstatic void before_execute(void)\n{\n" + before + "\n}\n"
                "\nstatic void after_execute(void)\n{\n" + after + "\n}\n")
         with tempfile.TemporaryDirectory() as directory:
-            binary = self.build(Path(directory), {"frameskip_core.inc": inc}, "frameskip_order_test.c",
+            frontend = (REPO / "main/pcsx_frontend.c").read_text()
+            wrap = frontend[frontend.index("void __wrap_GPUwriteStatus(uint32_t data)"):]
+            wrap = wrap[:wrap.index("\n}\n") + 3]
+            binary = self.build(Path(directory), {"frameskip_core.inc": inc, "frameskip_wrap.inc": wrap},
+                                "frameskip_order_test.c",
                                 ["-I" + str(REPO / "main")], ["main/pcsx_frameskip.c"])
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -159,7 +163,7 @@ class MenuTest(unittest.TestCase):
                         get.index('"pcsx_rearmed_bios"'))
         update = frontend[frontend.index("case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:"):]
         update = update[:update.index("return true;")]
-        self.assertIn("pcsx_frameskip_update(&frameskip, frames, changes, pcsx_profile_quiet())",
+        self.assertIn("pcsx_frameskip_update(&frameskip, rate, changes, pcsx_profile_quiet())",
                       update)
         # The stall choice: read as pcsx_rearmed_nostalls, and a change is an update.
         self.assertIn("|| pcsx_board_stalls() != stalls || pcsx_board_interlace() != interlace;",
@@ -180,6 +184,8 @@ class MenuTest(unittest.TestCase):
         wrap = wrap[:wrap.index("\n}\n")]
         self.assertLess(wrap.index("bool active = gpu.frameskip.active;"),
                         wrap.index("__real_GPUwriteStatus(data);"))
+        self.assertLess(wrap.index("pl_rearmed_cbs.fskip_force = pcsx_frameskip_target("),
+                        wrap.index("__real_GPUwriteStatus(data);"))
         # gpulib's active before the write ends a skip, after it begins one.
         call = "pcsx_frameskip_gpu_display(&fskip_gpu, gpu.frameskip.set, active, gpu.frameskip.active,"
         self.assertLess(wrap.index("__real_GPUwriteStatus(data);"), wrap.index(call))
@@ -197,10 +203,9 @@ class MenuTest(unittest.TestCase):
         loop = frontend[frontend.index("while (output_result == ESP_OK)"):]
         self.assertLess(loop.index("audio_status(true, occupancy, occupancy < threshold);"),
                         loop.index("retro_run();"))
-        # The stretch is read only for the report, which only Auto asks for:
-        # the core registers no callback for off and fixed frameskip.
+        # Only Auto reports queue and lateness pressure.
         self.assertEqual(frontend.count("pcsx_board_audio_stretch()"), 1)
-        report = loop[loop.index("if (audio_status)"):]
+        report = loop[loop.index("if (audio_status && frameskip.rate == PCSX_FRAME_RATE_AUTO)"):]
         report = report[:report.index("audio_status(true, occupancy")]
         # The speaker queue while sound plays, else frame lateness
         self.assertIn("if (pcsx_board_audio_on())\n"
@@ -248,8 +253,8 @@ class MenuTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
-    def test_no_menu_gpu_approx(self):
-        """Without the menu: the saved GPU Approx mode, else the board's default."""
+    def test_no_menu_settings(self):
+        """Load GPU Approx and load, change and save Frame Rate without the menu."""
         headers = {**HEADERS, "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",
                    "sdkconfig.h": "#define CONFIG_PCSX_STATE_AUTO 1\n#define CONFIG_PCSX_GPU_APPROX 1\n"
                    "#define CONFIG_PCSX_GPU_APPROX_DEFAULT_FLAT 1\n"}
@@ -257,7 +262,7 @@ class MenuTest(unittest.TestCase):
             binary = self.build(Path(directory), headers, "menu_approx_test.c", sources=())
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("no menu approx OK", result.stdout)
+            self.assertIn("no menu settings OK", result.stdout)
 
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_menu_virtual_pad(self):

@@ -28,13 +28,16 @@ bool p4_menu_touch_blocked(void);
 void p4_menu_tick(void);
 /* Logs "Menu open, page=NAME item=NAME slot=N" while open. */
 void p4_menu_status(void);
+const char *p4_menu_frame_rate_name(int rate);
+bool p4_menu_set_frame_rate(const char *key);
+bool p4_menu_set_frame_rate_threshold(unsigned threshold);
 
-/* The main task at boot, before the console: reads the frameskip, the
+/* The main task at boot, before the console: reads Frame Rate, the
    stall choice, the state slot and auto choices and, with touch, the
    virtual pad choices from /sdcard/settings.txt (only from a mounted
    card). */
 void p4_menu_init(void);
-/* The frontend task between frames: saves a changed frameskip, stall,
+/* The frontend task between frames: saves a changed frame rate, stall,
    state slot, auto or virtual pad choice, outside measured ranges. */
 void p4_menu_upkeep(void);
 /* The same with the game held, before a restart, also writing again

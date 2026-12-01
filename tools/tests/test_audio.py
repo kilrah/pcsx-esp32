@@ -56,7 +56,7 @@ class AudioTest(unittest.TestCase):
             headers.mkdir()
             (headers / "esp_log.h").write_text(
                 "#pragma once\n#include <stdio.h>\n"
-                "#define ESP_LOGE(tag, ...) (fprintf(stderr, __VA_ARGS__), fputc('\\n', stderr))\n"
+                "#define ESP_LOGE(tag, ...) ((void)(tag), fprintf(stderr, __VA_ARGS__), fputc('\\n', stderr))\n"
                 "#define ESP_LOGI ESP_LOGE\n")
             (headers / "esp_err.h").write_text("#pragma once\ntypedef int esp_err_t;\n")
             path = Path(directory) / "settings.txt"

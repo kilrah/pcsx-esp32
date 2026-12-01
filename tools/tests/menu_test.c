@@ -5,7 +5,7 @@
 /* components/p4_shared/p4_menu.c with fakes for the run state, the request
    queue, the speaker, the card, the settings file and the LCD: pages, rows,
    the cursor and its repeat, values, actions and their results, the
-   frameskip and its storage, Select+Start, and what the picture shows. */
+   frame rate and its storage, Select+Start, and what the picture shows. */
 
 #include <assert.h>
 #include <stdarg.h>
@@ -113,9 +113,9 @@ void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
     disturbs++;
 }
 
-/* The settings file: frameskip, frameskip_threshold, stalls, interlace and
-   the state choices */
-static char setting_frameskip[16], setting_threshold[16], setting_stalls[16],
+/* The settings file, including the old rate keys. */
+static char setting_rate[16], setting_threshold[16], legacy_rate[16], legacy_threshold[16],
+        setting_stalls[16],
         setting_interlace[16], setting_slot[16], setting_auto_save[16], setting_auto_load[16],
         setting_approx[16], setting_flat_diff[16];
 static unsigned setting_writes;
@@ -123,8 +123,10 @@ static bool setting_fails;
 
 static char *setting(const char *key)
 {
-    return !strcmp(key, "frameskip") ? setting_frameskip
-            : !strcmp(key, "frameskip_threshold") ? setting_threshold
+    return !strcmp(key, "frame_rate") ? setting_rate
+            : !strcmp(key, "frame_rate_threshold") ? setting_threshold
+            : !strcmp(key, "frameskip") ? legacy_rate
+            : !strcmp(key, "frameskip_threshold") ? legacy_threshold
             : !strcmp(key, "stalls") ? setting_stalls
             : !strcmp(key, "interlace") ? setting_interlace
             : !strcmp(key, "state_slot") ? setting_slot
@@ -146,7 +148,7 @@ bool p4_setting_get(const char *key, char *value, size_t size)
 bool p4_setting_set(const char *key, const char *value)
 {
     char *text = setting(key);
-    assert(text && strlen(value) < sizeof(setting_frameskip));
+    assert(text && strlen(value) < sizeof(setting_rate));
     if (setting_fails)
         return false;
     strcpy(text, value);
@@ -245,7 +247,7 @@ bool p4_sd_ready(void)
 {
     return card_ready;
 }
-static const char *game_path = "/sdcard/roms/Mr. Driller (USA)/Mr. Driller (USA).cue";
+static char game_path[256] = "/sdcard/roms/Mr. Driller (USA)/Mr. Driller (USA).cue";
 static long sizes[11] = {-1, 2167850, -1, -1, -1, -1, -1, -1, -1, 300, -1};
 static char started[200];
 /* Slots with a picture, as rows of one color each, and the reads */
@@ -843,9 +845,10 @@ static void test_settings(void)
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(menu.page == PAGE_SETTINGS && menu.rows == 5 + AUTO_ROWS + APPROX_ROWS && item() == ITEM_FRAMESKIP);
+    assert(menu.page == PAGE_SETTINGS && menu.rows == 5 + AUTO_ROWS + APPROX_ROWS && item() == ITEM_FRAME_RATE);
     assert(text_at(MENU_TEXT_X, MENU_TITLE_Y + 16, "Settings", P4_UI_COLOR_DIM));
-    assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y, "< Off >", P4_UI_COLOR_TEXT));
+    assert(text_at(MENU_TEXT_X, MENU_LIST_Y, "Frame Rate", P4_UI_COLOR_TEXT));
+    assert(text_at(MENU_WIDE_RIGHT - 8 * 7, MENU_LIST_Y, "< Game >", P4_UI_COLOR_TEXT));
     press(PCSX_SERIAL_DOWN);
     assert(item() == ITEM_VOLUME);
     assert(text_at(MENU_WIDE_RIGHT - 9 * 7, MENU_LIST_Y + 16, "< -6 dB >",
@@ -867,71 +870,72 @@ static void test_settings(void)
     assert(menu.page == PAGE_SETTINGS && p4_menu_toggle(0) && !menu.open && running);
 }
 
-static int frameskip(unsigned *threshold, uint32_t *changes)
+static int board_rate(unsigned *threshold, uint32_t *changes)
 {
-    return pcsx_board_frameskip(threshold, changes);
+    return pcsx_board_frame_rate(threshold, changes);
 }
 
-static void test_frameskip(void)
+static void test_frame_rate(void)
 {
     unsigned threshold;
     uint32_t changes, before;
 
-    /* Off at first; nothing to save */
+    /* Game at first. */
     p4_menu_init();
-    assert(frameskip(&threshold, &before) == 0 && threshold == 50);
+    assert(board_rate(&threshold, &before) == 0 && threshold == 50);
     p4_menu_upkeep();
     assert(!setting_writes);
 
     open();
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
-    assert(item() == ITEM_FRAMESKIP && menu.rows == 5 + AUTO_ROWS + APPROX_ROWS);
-    /* Right: Auto, which brings Threshold; Right again: 1 */
+    assert(item() == ITEM_FRAME_RATE && menu.rows == 5 + AUTO_ROWS + APPROX_ROWS);
+    /* Auto shows its threshold. */
     press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes != before);
-    assert(menu.rows == 6 + AUTO_ROWS + APPROX_ROWS && menu.items[1] == ITEM_THRESHOLD && item() == ITEM_FRAMESKIP);
+    assert(board_rate(&threshold, &changes) == PCSX_FRAME_RATE_AUTO && changes != before);
+    assert(menu.rows == 6 + AUTO_ROWS + APPROX_ROWS && menu.items[1] == ITEM_AUTO_THRESHOLD && item() == ITEM_FRAME_RATE);
     assert(text_at(MENU_WIDE_RIGHT - 8 * 7, MENU_LIST_Y, "< Auto >", P4_UI_COLOR_TEXT));
+    assert(text_at(MENU_TEXT_X, MENU_LIST_Y + 16, "Auto Threshold", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, MENU_LIST_Y + 16, "< 50% >", P4_UI_COLOR_TEXT));
     /* Threshold in 10% steps, 10% to 90%; each step is a change for the core. */
     press(PCSX_SERIAL_DOWN);
-    frameskip(&threshold, &before);
+    board_rate(&threshold, &before);
     press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && threshold == 60
+    assert(board_rate(&threshold, &changes) == PCSX_FRAME_RATE_AUTO && threshold == 60
             && changes != before);
     for (int i = 0; i < 5; i++)
         press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == PCSX_BOARD_FRAMESKIP_AUTO && threshold == 90);
+    assert(board_rate(&threshold, NULL) == PCSX_FRAME_RATE_AUTO && threshold == 90);
     for (int i = 0; i < 10; i++)
         press(PCSX_SERIAL_LEFT);
-    assert(frameskip(&threshold, NULL) == PCSX_BOARD_FRAMESKIP_AUTO && threshold == 10);
+    assert(board_rate(&threshold, NULL) == PCSX_FRAME_RATE_AUTO && threshold == 10);
     press(PCSX_SERIAL_RIGHT);
     press(PCSX_SERIAL_UP);
     press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == 1 && threshold == 20 && menu.rows == 5 + AUTO_ROWS + APPROX_ROWS);
-    assert(text_at(MENU_WIDE_RIGHT - 5 * 7, MENU_LIST_Y, "< 1 >", P4_UI_COLOR_TEXT));
-    /* Up to 9, then Off; Left from Off wraps to 9 */
-    for (int i = 0; i < 8; i++)
+    assert(board_rate(&threshold, NULL) == 60 && threshold == 20 && menu.rows == 5 + AUTO_ROWS + APPROX_ROWS);
+    assert(text_at(MENU_WIDE_RIGHT - 6 * 7, MENU_LIST_Y, "< 60 >", P4_UI_COLOR_TEXT));
+    const int remaining[] = {45, 30, 24, 20, PCSX_FRAME_RATE_GAME};
+    for (unsigned i = 0; i < sizeof(remaining) / sizeof(remaining[0]); i++)
+    {
         press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == 9);
-    press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == 0);
+        assert(board_rate(NULL, NULL) == remaining[i]);
+    }
     press(PCSX_SERIAL_LEFT);
-    assert(frameskip(&threshold, NULL) == 9);
-    /* Auto also without a speaker: Off is followed by Auto. */
+    assert(board_rate(NULL, NULL) == 20);
+    /* Auto also without a speaker. */
     press(PCSX_SERIAL_RIGHT);
     speaker_on = false;
     press(PCSX_SERIAL_RIGHT);
-    assert(frameskip(&threshold, NULL) == PCSX_BOARD_FRAMESKIP_AUTO);
+    assert(board_rate(&threshold, NULL) == PCSX_FRAME_RATE_AUTO);
     speaker_on = true;
     /* Auto stays Auto with the speaker gone or turned off, with no change
        for the core: the frontend reads frame lateness then. */
-    assert(frameskip(&threshold, &before) == PCSX_BOARD_FRAMESKIP_AUTO);
+    assert(board_rate(&threshold, &before) == PCSX_FRAME_RATE_AUTO);
     speaker_on = false;
-    assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes == before);
+    assert(board_rate(&threshold, &changes) == PCSX_FRAME_RATE_AUTO && changes == before);
     speaker_on = true;
     speaker_plays = false;
-    assert(frameskip(&threshold, &changes) == PCSX_BOARD_FRAMESKIP_AUTO && changes == before);
+    assert(board_rate(&threshold, &changes) == PCSX_FRAME_RATE_AUTO && changes == before);
     speaker_plays = true;
     press(PCSX_SERIAL_B);
     p4_menu_close();
@@ -943,34 +947,69 @@ static void test_frameskip(void)
     quiet = false;
     unsigned disturbs0 = disturbs;
     p4_menu_upkeep();
-    assert(setting_writes == 2 && !strcmp(setting_frameskip, "auto")
+    assert(setting_writes == 2 && !strcmp(setting_rate, "auto")
             && !strcmp(setting_threshold, "20") && disturbs == disturbs0 + 1);
     p4_menu_upkeep();
     assert(setting_writes == 2);
-    assert(!strcmp(last_log, "Setting frameskip_threshold=20 saved in 0 ms"));
+    assert(!strcmp(last_log, "Setting frame_rate_threshold=20 saved in 0 ms"));
 
-    /* Read back at boot; bad values give the defaults. */
+    /* Each new key takes precedence over its old counterpart. */
     static const struct
     {
-        const char *frameskip, *threshold;
-        int frames;
-        unsigned threshold_read;
+        const char *rate, *threshold, *old_rate, *old_threshold;
+        int selected;
+        unsigned auto_level, writes;
+        const char *saved_rate, *saved_threshold;
     } boot[] = {
-        {"auto", "20", PCSX_BOARD_FRAMESKIP_AUTO, 20}, {"3", "35", 3, 30}, {"off", "90", 0, 90},
-        {"10", "5", 0, 50}, {"0", "95", 0, 50}, {"2x", "", 0, 50}, {"", "abc", 0, 50},
+        {"", "", "", "", 0, 50, 0, "", ""},
+        {"", "", "off", "90", 0, 90, 2, "game", "90"},
+        {"", "", "auto", "20", -1, 20, 2, "auto", "20"},
+        {"", "", "1", "35", 30, 30, 2, "30", "30"},
+        {"", "", "2", "10", 20, 10, 2, "20", "10"},
+        {"", "70", "9", "30", 20, 70, 1, "20", "70"},
+        {"30", "", "9", "20", 30, 20, 1, "30", "20"},
+        {"24", "60", "9", "10", 24, 60, 0, "24", "60"},
+        {"broken-rate", "95", "9", "10", 0, 50, 0, "broken-rate", "95"},
+        {"", "", "10", "bad", 0, 50, 2, "game", "50"},
     };
     for (unsigned i = 0; i < sizeof(boot) / sizeof(boot[0]); i++)
     {
-        snprintf(setting_frameskip, sizeof(setting_frameskip), "%s", boot[i].frameskip);
-        snprintf(setting_threshold, sizeof(setting_threshold), "%s", boot[i].threshold);
+        strcpy(setting_rate, boot[i].rate);
+        strcpy(setting_threshold, boot[i].threshold);
+        strcpy(legacy_rate, boot[i].old_rate);
+        strcpy(legacy_threshold, boot[i].old_threshold);
+        setting_writes = 0;
         p4_menu_init();
-        assert(frameskip(&threshold, NULL) == boot[i].frames
-                && threshold == boot[i].threshold_read);
+        assert(board_rate(&threshold, NULL) == boot[i].selected && threshold == boot[i].auto_level);
+        quiet = true;
+        p4_menu_upkeep();
+        assert(!setting_writes);
+        quiet = false;
+        p4_menu_upkeep();
+        assert(setting_writes == boot[i].writes && !strcmp(setting_rate, boot[i].saved_rate)
+                && !strcmp(setting_threshold, boot[i].saved_threshold));
+        p4_menu_upkeep();
+        assert(setting_writes == boot[i].writes);
+        if (boot[i].writes)
+        {
+            /* The next boot uses the migrated keys. */
+            strcpy(legacy_rate, "auto");
+            strcpy(legacy_threshold, "40");
+            p4_menu_init();
+            assert(board_rate(&threshold, NULL) == boot[i].selected && threshold == boot[i].auto_level);
+            p4_menu_upkeep();
+            assert(setting_writes == boot[i].writes);
+        }
     }
-    /* What was read counts as saved; the default threshold is not written. */
+    assert(p4_menu_set_frame_rate("45") && board_rate(NULL, NULL) == 45);
+    assert(p4_menu_set_frame_rate_threshold(70));
+    assert(!p4_menu_set_frame_rate_threshold(71) && !p4_menu_set_frame_rate("off"));
+    assert(board_rate(&threshold, NULL) == 45 && threshold == 70);
+    strcpy(setting_rate, "game");
+    strcpy(setting_threshold, "50");
+    legacy_rate[0] = legacy_threshold[0] = '\0';
+    p4_menu_init();
     setting_writes = 0;
-    p4_menu_upkeep();
-    assert(!setting_writes);
 }
 
 /* Mute: below Volume, shown with a speaker; A, Left and Right toggle it and
@@ -1444,7 +1483,7 @@ static void test_game_list(void)
     folder_count = 3;
 
     /* The current game far down the list starts half a page from the top. */
-    game_path = "/sdcard/roms/Hogs/Hogs.cue";
+    strcpy(game_path, "/sdcard/roms/Hogs/Hogs.cue");
     folder_count = 10;
     open();
     assert(menu.game_current == 9);
@@ -1453,15 +1492,15 @@ static void test_game_list(void)
     assert(menu.cursor == 9 && menu.top == 1);
     p4_menu_close();
     /* A game outside a folder has no mark. */
-    game_path = "/sdcard/roms/Loose.cue";
+    strcpy(game_path, "/sdcard/roms/Loose.cue");
     open();
     assert(menu.game_current == -1 && !strcmp(menu.name, "Loose"));
     p4_menu_close();
-    game_path = "";
+    strcpy(game_path, "");
     open();
     assert(!strcmp(menu.name, "No game loaded"));
     p4_menu_close();
-    game_path = "/sdcard/roms/Mr. Driller (USA)/Mr. Driller (USA).cue";
+    strcpy(game_path, "/sdcard/roms/Mr. Driller (USA)/Mr. Driller (USA).cue");
     folder_count = 3;
 }
 
@@ -1636,7 +1675,7 @@ int main(void)
     test_slot_save_load_reset();
     test_state_auto();
     test_settings();
-    test_frameskip();
+    test_frame_rate();
     test_mute();
     test_stalls();
     test_interlace();

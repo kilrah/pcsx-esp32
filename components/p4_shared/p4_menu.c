@@ -131,6 +131,157 @@ static int approx_init(void)
 }
 #endif
 
+static const struct
+{
+    int rate;
+    const char *key, *label;
+} frame_rates[] = {
+    {PCSX_FRAME_RATE_GAME, "game", "Game"},
+    {PCSX_FRAME_RATE_AUTO, "auto", "Auto"},
+    {60, "60", "60"},
+    {45, "45", "45"},
+    {30, "30", "30"},
+    {24, "24", "24"},
+    {20, "20", "20"},
+};
+
+#define FRAME_RATES (sizeof(frame_rates) / sizeof(frame_rates[0]))
+
+static unsigned frame_rate_index(int rate)
+{
+    for (unsigned i = 0; i < FRAME_RATES; i++)
+        if (frame_rates[i].rate == rate)
+            return i;
+    return 0;
+}
+
+const char *p4_menu_frame_rate_name(int rate)
+{
+    return frame_rates[frame_rate_index(rate)].label;
+}
+
+static const char *TAG = "p4_nano";
+
+#define THRESHOLD_MIN 10
+#define THRESHOLD_MAX 90
+#define THRESHOLD_STEP 10
+#define THRESHOLD_DEFAULT 50
+
+/* Frame Rate is changed by the console task and read by the frontend. */
+static atomic_int frame_rate;
+static atomic_uint frame_rate_threshold = THRESHOLD_DEFAULT;
+static atomic_uint frame_rate_changes;
+/* As in the settings file; frontend task only */
+static int rate_saved;
+static unsigned threshold_saved = THRESHOLD_DEFAULT;
+static bool migrate_rate, migrate_threshold;
+
+static bool parse_frame_rate(const char *key, int *rate)
+{
+    for (unsigned i = 0; i < FRAME_RATES; i++)
+        if (!strcmp(key, frame_rates[i].key))
+        {
+            *rate = frame_rates[i].rate;
+            return true;
+        }
+    return false;
+}
+
+static void set_frame_rate(int rate)
+{
+    if (atomic_exchange(&frame_rate, rate) != rate)
+        atomic_fetch_add(&frame_rate_changes, 1);
+}
+
+static void set_frame_rate_threshold(unsigned threshold)
+{
+    if (atomic_exchange(&frame_rate_threshold, threshold) != threshold)
+        atomic_fetch_add(&frame_rate_changes, 1);
+}
+
+static void frame_rate_init(void)
+{
+    char text[P4_SETTINGS_LINE_BYTES], *end;
+
+    migrate_rate = migrate_threshold = false;
+    rate_saved = PCSX_FRAME_RATE_GAME;
+    if (p4_setting_get("frame_rate", text, sizeof(text)))
+        parse_frame_rate(text, &rate_saved);
+    else if (p4_setting_get("frameskip", text, sizeof(text)))
+    {
+        migrate_rate = true;
+        long n = strtol(text, &end, 10);
+        if (!strcmp(text, "auto"))
+            rate_saved = PCSX_FRAME_RATE_AUTO;
+        else if (end != text && !*end && n >= 1 && n <= 9)
+            rate_saved = n == 1 ? 30 : 20;
+    }
+    threshold_saved = THRESHOLD_DEFAULT;
+    bool found = p4_setting_get("frame_rate_threshold", text, sizeof(text));
+    if (!found)
+        found = migrate_threshold = p4_setting_get("frameskip_threshold", text, sizeof(text));
+    if (found)
+    {
+        long n = strtol(text, &end, 10);
+        if (end != text && !*end && n >= THRESHOLD_MIN && n <= THRESHOLD_MAX)
+            threshold_saved = (unsigned)n / THRESHOLD_STEP * THRESHOLD_STEP;
+    }
+    set_frame_rate(rate_saved);
+    set_frame_rate_threshold(threshold_saved);
+}
+
+int pcsx_board_frame_rate(unsigned *threshold, uint32_t *changes)
+{
+    if (threshold)
+        *threshold = atomic_load(&frame_rate_threshold);
+    if (changes)
+        *changes = atomic_load(&frame_rate_changes);
+    return atomic_load(&frame_rate);
+}
+
+/* Choices whose last write failed (frontend task, or with the game held):
+   not written again between frames until they change, but before a
+   restart (force). */
+enum
+{
+    SAVE_FRAME_RATE,
+    SAVE_THRESHOLD,
+#if CONFIG_PCSX_P4_MENU
+    SAVE_STALLS,
+    SAVE_INTERLACE,
+    SAVE_SLOT,
+    SAVE_AUTO_SAVE,
+    SAVE_AUTO_LOAD,
+    SAVE_PAD,
+    SAVE_PAD_OPACITY,
+    SAVE_APPROX,
+    SAVE_FLAT_DIFF,
+#endif
+};
+static unsigned save_failed;
+
+/* Whether choice k is written: changed, or failed before and forced */
+static bool save_due(bool changed, unsigned k, bool force)
+{
+    return changed || (force && save_failed >> k & 1);
+}
+
+/* False when the write failed. */
+static bool save(unsigned k, const char *key, const char *value)
+{
+    int64_t start = esp_timer_get_time();
+
+    if (!p4_setting_set(key, value))
+    {
+        save_failed |= 1u << k;
+        return false;
+    }
+    save_failed &= ~(1u << k);
+    ESP_LOGI(TAG, "Setting %s=%s saved in %u ms", key, value,
+            (unsigned)((esp_timer_get_time() - start + 500) / 1000));
+    return true;
+}
+
 #if CONFIG_PCSX_P4_MENU
 
 #define MENU_TITLE "PCSX ReARMed (RV32 JIT by MK)"
@@ -156,11 +307,6 @@ static int approx_init(void)
 #define MENU_OPEN_KEYS (PCSX_SERIAL_SELECT | PCSX_SERIAL_START)
 #define MENU_GAMES 128
 #define MENU_AUTO_SLOT PCSX_CONTROL_AUTO_SLOT
-#define FRAMESKIP_MAX 9
-#define THRESHOLD_MIN 10
-#define THRESHOLD_MAX 90
-#define THRESHOLD_STEP 10
-#define THRESHOLD_DEFAULT 50
 /* The task that runs the keyboard, the network list and File Transfer */
 #define SCREEN_STACK 6144
 /* How long a stopped game may take to answer a hold */
@@ -187,8 +333,8 @@ enum item
     ITEM_GAME_LIST,
     ITEM_TRANSFER,
     ITEM_SETTINGS,
-    ITEM_FRAMESKIP,
-    ITEM_THRESHOLD,
+    ITEM_FRAME_RATE,
+    ITEM_AUTO_THRESHOLD,
     ITEM_VOLUME,
     ITEM_MUTE,
     ITEM_STALLS,
@@ -230,7 +376,6 @@ enum pending
     PENDING_LOAD
 };
 
-static const char *TAG = "p4_nano";
 static const char *const page_names[] = {"Main", "Settings", "Game List", "Settings > Wi-Fi",
 #if CONFIG_PCSX_P4_USB_BT
     "Settings > Bluetooth",
@@ -238,7 +383,7 @@ static const char *const page_names[] = {"Main", "Settings", "Game List", "Setti
 };
 static const char *const item_names[ITEMS] = {
     "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "File Transfer",
-    "Settings", "Frameskip", "Threshold", "Volume", "Mute", "CPU Stalls", "Interlace",
+    "Settings", "Frame Rate", "Auto Threshold", "Volume", "Mute", "CPU Stalls", "Interlace",
 #if CONFIG_PCSX_GPU_APPROX
     "GPU Approx", "Flat Max Diff",
 #endif
@@ -253,8 +398,8 @@ static const char *const item_names[ITEMS] = {
 #endif
 };
 static const enum page item_pages[ITEMS] = {
-    [ITEM_FRAMESKIP] = PAGE_SETTINGS,
-    [ITEM_THRESHOLD] = PAGE_SETTINGS,
+    [ITEM_FRAME_RATE] = PAGE_SETTINGS,
+    [ITEM_AUTO_THRESHOLD] = PAGE_SETTINGS,
     [ITEM_VOLUME] = PAGE_SETTINGS,
     [ITEM_MUTE] = PAGE_SETTINGS,
     [ITEM_STALLS] = PAGE_SETTINGS,
@@ -287,14 +432,6 @@ static const enum page item_pages[ITEMS] = {
     [ITEM_BT_FORGET_ALL] = PAGE_BT,
 #endif
 };
-/* The frameskip, changed by the console task and read by the frontend task:
-   0 off, PCSX_BOARD_FRAMESKIP_AUTO, or frames skipped after each drawn one */
-static atomic_int frameskip_frames;
-static atomic_uint frameskip_threshold = THRESHOLD_DEFAULT;
-static atomic_uint frameskip_changes;
-/* As in the settings file; frontend task only */
-static int frames_saved;
-static unsigned threshold_saved = THRESHOLD_DEFAULT;
 /* CPU and GTE stall emulation, changed by the console task and read by the
    frontend task; on at first */
 static atomic_bool stalls_on = true;
@@ -483,8 +620,8 @@ static bool item_shown(enum item item)
         return false;
     if (item == ITEM_GAME_LIST)
         return menu.game_count > 0;
-    if (item == ITEM_THRESHOLD)
-        return atomic_load(&frameskip_frames) == PCSX_BOARD_FRAMESKIP_AUTO;
+    if (item == ITEM_AUTO_THRESHOLD)
+        return atomic_load(&frame_rate) == PCSX_FRAME_RATE_AUTO;
     if (item == ITEM_AUTO_SAVE || item == ITEM_AUTO_LOAD)
         return STATE_AUTO;
     if (item == ITEM_VOLUME || item == ITEM_MUTE)
@@ -569,7 +706,7 @@ static bool item_dim(enum item item)
 
 static bool item_value(enum item item, char *value, size_t size)
 {
-    int frames = atomic_load(&frameskip_frames), db;
+    int db;
     bool muted;
 
     if (item == ITEM_SLOT && menu.slot == MENU_AUTO_SLOT)
@@ -580,14 +717,10 @@ static bool item_value(enum item item, char *value, size_t size)
         snprintf(value, size, "< %s >", atomic_load(&state_auto_save) ? "On" : "Off");
     else if (item == ITEM_AUTO_LOAD)
         snprintf(value, size, "< %s >", atomic_load(&state_auto_load) ? "On" : "Off");
-    else if (item == ITEM_FRAMESKIP && frames == PCSX_BOARD_FRAMESKIP_AUTO)
-        snprintf(value, size, "< Auto >");
-    else if (item == ITEM_FRAMESKIP && frames)
-        snprintf(value, size, "< %d >", frames);
-    else if (item == ITEM_FRAMESKIP)
-        snprintf(value, size, "< Off >");
-    else if (item == ITEM_THRESHOLD)
-        snprintf(value, size, "< %u%% >", atomic_load(&frameskip_threshold));
+    else if (item == ITEM_FRAME_RATE)
+        snprintf(value, size, "< %s >", p4_menu_frame_rate_name(atomic_load(&frame_rate)));
+    else if (item == ITEM_AUTO_THRESHOLD)
+        snprintf(value, size, "< %u%% >", atomic_load(&frame_rate_threshold));
     else if (item == ITEM_VOLUME && p4_audio_volume(0, &db))
         snprintf(value, size, "< %d dB >", db);
     else if (item == ITEM_MUTE && p4_audio_mute(-1, &muted))
@@ -1166,37 +1299,20 @@ static void move_cursor(int to)
         reset_marquee();
 }
 
-static void set_frameskip(int frames, unsigned threshold)
+static void step_frame_rate(int step)
 {
-    atomic_store(&frameskip_frames, frames);
-    atomic_store(&frameskip_threshold, threshold);
-    atomic_fetch_add(&frameskip_changes, 1);
-}
-
-/* Off, then Auto, then 1 to 9 */
-static void step_frameskip(int step)
-{
-    int order[FRAMESKIP_MAX + 2], count = 0, index = 0;
-
-    order[count++] = 0;
-    order[count++] = PCSX_BOARD_FRAMESKIP_AUTO;
-    for (int n = 1; n <= FRAMESKIP_MAX; n++)
-        order[count++] = n;
-    for (int i = 0; i < count; i++)
-        if (order[i] == atomic_load(&frameskip_frames))
-            index = i;
-    set_frameskip(order[(index + count + step) % count], atomic_load(&frameskip_threshold));
-    /* Threshold shows only with Auto. */
+    int i = (int)frame_rate_index(atomic_load(&frame_rate));
+    set_frame_rate(frame_rates[(i + (int)FRAME_RATES + step) % FRAME_RATES].rate);
     build_rows();
 }
 
 static void step_threshold(int step)
 {
-    int threshold = (int)atomic_load(&frameskip_threshold) + step * THRESHOLD_STEP;
+    int threshold = (int)atomic_load(&frame_rate_threshold) + step * THRESHOLD_STEP;
 
     threshold = threshold < THRESHOLD_MIN ? THRESHOLD_MIN
             : threshold > THRESHOLD_MAX ? THRESHOLD_MAX : threshold;
-    set_frameskip(atomic_load(&frameskip_frames), (unsigned)threshold);
+    set_frame_rate_threshold((unsigned)threshold);
 }
 
 static void toggle_mute(void)
@@ -1261,9 +1377,9 @@ static void direction(uint16_t buttons)
         p4_audio_volume(right ? 1 : -1, &db);
     else if (menu.items[menu.cursor] == ITEM_MUTE)
         toggle_mute();
-    else if (menu.items[menu.cursor] == ITEM_FRAMESKIP)
-        step_frameskip(right ? 1 : -1);
-    else if (menu.items[menu.cursor] == ITEM_THRESHOLD)
+    else if (menu.items[menu.cursor] == ITEM_FRAME_RATE)
+        step_frame_rate(right ? 1 : -1);
+    else if (menu.items[menu.cursor] == ITEM_AUTO_THRESHOLD)
         step_threshold(right ? 1 : -1);
     else if (menu.items[menu.cursor] == ITEM_STALLS)
         atomic_store(&stalls_on, !atomic_load(&stalls_on));
@@ -2066,23 +2182,7 @@ void p4_menu_init(void)
 {
     char text[8], *end;
 
-    frames_saved = 0;
-    if (p4_setting_get("frameskip", text, sizeof(text)))
-    {
-        long n = strtol(text, &end, 10);
-        if (!strcmp(text, "auto"))
-            frames_saved = PCSX_BOARD_FRAMESKIP_AUTO;
-        else if (end != text && !*end && n >= 1 && n <= FRAMESKIP_MAX)
-            frames_saved = (int)n;
-    }
-    threshold_saved = THRESHOLD_DEFAULT;
-    if (p4_setting_get("frameskip_threshold", text, sizeof(text)))
-    {
-        long n = strtol(text, &end, 10);
-        if (end != text && !*end && n >= THRESHOLD_MIN && n <= THRESHOLD_MAX)
-            threshold_saved = (unsigned)n / THRESHOLD_STEP * THRESHOLD_STEP;
-    }
-    set_frameskip(frames_saved, threshold_saved);
+    frame_rate_init();
     state_auto_init();
     auto_save_saved = atomic_load(&state_auto_save);
     auto_load_saved = atomic_load(&state_auto_load);
@@ -2114,47 +2214,6 @@ void p4_menu_init(void)
 #endif
 }
 
-/* Choices whose last write failed (frontend task, or with the game held):
-   not written again between frames until they change, but before a
-   restart (force). */
-enum
-{
-    SAVE_FRAMESKIP,
-    SAVE_THRESHOLD,
-    SAVE_STALLS,
-    SAVE_INTERLACE,
-    SAVE_SLOT,
-    SAVE_AUTO_SAVE,
-    SAVE_AUTO_LOAD,
-    SAVE_PAD,
-    SAVE_PAD_OPACITY,
-    SAVE_APPROX,
-    SAVE_FLAT_DIFF,
-};
-static unsigned save_failed;
-
-/* Whether choice k is written: changed, or failed before and forced */
-static bool save_due(bool changed, unsigned k, bool force)
-{
-    return changed || (force && save_failed >> k & 1);
-}
-
-/* False when the write failed. */
-static bool save(unsigned k, const char *key, const char *value)
-{
-    int64_t start = esp_timer_get_time();
-
-    if (!p4_setting_set(key, value))
-    {
-        save_failed |= 1u << k;
-        return false;
-    }
-    save_failed &= ~(1u << k);
-    ESP_LOGI(TAG, "Setting %s=%s saved in %u ms", key, value,
-            (unsigned)((esp_timer_get_time() - start + 500) / 1000));
-    return true;
-}
-
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
 /* Saves a changed pad choice; without touch the choices keep their
    defaults, so nothing is saved. */
@@ -2182,111 +2241,6 @@ static bool pad_upkeep(bool force)
     return saved;
 }
 #endif
-
-/* Writes the changed choices, and with force the failed ones; false when
-   a write failed. */
-static bool settings_save(bool force)
-{
-    int frames = atomic_load(&frameskip_frames);
-    unsigned threshold = atomic_load(&frameskip_threshold);
-    bool stalls = atomic_load(&stalls_on);
-    int interlace = atomic_load(&interlace_mode);
-#if CONFIG_PCSX_GPU_APPROX
-    int approx = pcsx_control_gpu_approx(), flat_diff = pcsx_control_gpu_approx_flat();
-#else
-    int approx = 0, approx_saved = 0, flat_diff = 0, flat_diff_saved = 0;
-#endif
-    unsigned slot = atomic_load(&state_slot);
-    bool auto_save = atomic_load(&state_auto_save), auto_load = atomic_load(&state_auto_load);
-    bool saved = true;
-    char text[12];
-
-#if CONFIG_PCSX_P4_VIRTUAL_PAD
-    saved = pad_upkeep(force);
-#endif
-    if (frames == frames_saved && threshold == threshold_saved && stalls == stalls_saved
-            && interlace == interlace_saved && approx == approx_saved
-            && flat_diff == flat_diff_saved && slot == state_slot_saved
-            && auto_save == auto_save_saved && auto_load == auto_load_saved
-            && !(force && save_failed))
-        return saved;
-    pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
-    if (save_due(frames != frames_saved, SAVE_FRAMESKIP, force))
-    {
-        if (frames == PCSX_BOARD_FRAMESKIP_AUTO)
-            snprintf(text, sizeof(text), "auto");
-        else if (frames)
-            snprintf(text, sizeof(text), "%d", frames);
-        else
-            snprintf(text, sizeof(text), "off");
-        saved &= save(SAVE_FRAMESKIP, "frameskip", text);
-        frames_saved = frames;
-    }
-    if (save_due(threshold != threshold_saved, SAVE_THRESHOLD, force))
-    {
-        snprintf(text, sizeof(text), "%u", threshold);
-        saved &= save(SAVE_THRESHOLD, "frameskip_threshold", text);
-        threshold_saved = threshold;
-    }
-    if (save_due(stalls != stalls_saved, SAVE_STALLS, force))
-    {
-        saved &= save(SAVE_STALLS, "stalls", stalls ? "on" : "off");
-        stalls_saved = stalls;
-    }
-    if (save_due(interlace != interlace_saved, SAVE_INTERLACE, force))
-    {
-        saved &= save(SAVE_INTERLACE, "interlace", interlace_keys[interlace]);
-        interlace_saved = interlace;
-    }
-#if CONFIG_PCSX_GPU_APPROX
-    if (save_due(approx != approx_saved, SAVE_APPROX, force))
-    {
-        saved &= save(SAVE_APPROX, "gpu_approx", approx_keys[approx]);
-        approx_saved = approx;
-    }
-    if (save_due(flat_diff != flat_diff_saved, SAVE_FLAT_DIFF, force))
-    {
-        snprintf(text, sizeof(text), "%d", flat_diff);
-        saved &= save(SAVE_FLAT_DIFF, "gpu_flat_diff", text);
-        flat_diff_saved = flat_diff;
-    }
-#endif
-    if (save_due(slot != state_slot_saved, SAVE_SLOT, force))
-    {
-        saved &= save(SAVE_SLOT, "state_slot", slot == MENU_AUTO_SLOT ? "auto" : slot_name(slot));
-        state_slot_saved = slot;
-    }
-    if (save_due(auto_save != auto_save_saved, SAVE_AUTO_SAVE, force))
-    {
-        saved &= save(SAVE_AUTO_SAVE, "state_auto_save", auto_save ? "on" : "off");
-        auto_save_saved = auto_save;
-    }
-    if (save_due(auto_load != auto_load_saved, SAVE_AUTO_LOAD, force))
-    {
-        saved &= save(SAVE_AUTO_LOAD, "state_auto_load", auto_load ? "on" : "off");
-        auto_load_saved = auto_load;
-    }
-    return saved;
-}
-
-void p4_menu_upkeep(void)
-{
-    if (!pcsx_profile_quiet())
-        settings_save(false);
-}
-
-bool p4_menu_settings_save(void)
-{
-    return settings_save(true);
-}
-
-int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
-{
-    *threshold = atomic_load(&frameskip_threshold);
-    if (changes)
-        *changes = atomic_load(&frameskip_changes);
-    return atomic_load(&frameskip_frames);
-}
 
 bool pcsx_board_stalls(void)
 {
@@ -2344,27 +2298,11 @@ void p4_menu_status(void)
 
 void p4_menu_init(void)
 {
+    frame_rate_init();
     state_auto_init();
 #if CONFIG_PCSX_GPU_APPROX
     approx_init();
 #endif
-}
-
-void p4_menu_upkeep(void)
-{
-}
-
-bool p4_menu_settings_save(void)
-{
-    return true;
-}
-
-int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
-{
-    *threshold = 0;
-    if (changes)
-        *changes = 0;
-    return 0;
 }
 
 bool pcsx_board_stalls(void)
@@ -2378,3 +2316,137 @@ enum pcsx_interlace pcsx_board_interlace(void)
 }
 
 #endif
+
+static void refresh_frame_rate(void)
+{
+#if CONFIG_PCSX_P4_MENU
+    if (menu.open && menu.page == PAGE_SETTINGS)
+    {
+        build_rows();
+        redraw();
+    }
+#endif
+}
+
+bool p4_menu_set_frame_rate(const char *key)
+{
+    int rate;
+
+    if (!parse_frame_rate(key, &rate))
+        return false;
+    set_frame_rate(rate);
+    refresh_frame_rate();
+    return true;
+}
+
+bool p4_menu_set_frame_rate_threshold(unsigned threshold)
+{
+    if (threshold < THRESHOLD_MIN || threshold > THRESHOLD_MAX || threshold % THRESHOLD_STEP)
+        return false;
+    set_frame_rate_threshold(threshold);
+    refresh_frame_rate();
+    return true;
+}
+
+/* Writes the changed choices, and with force the failed ones; false when
+   a write failed. */
+static bool settings_save(bool force)
+{
+    int rate = atomic_load(&frame_rate);
+    unsigned threshold = atomic_load(&frame_rate_threshold);
+    bool save_rate = save_due(rate != rate_saved || migrate_rate, SAVE_FRAME_RATE, force);
+    bool save_threshold = save_due(threshold != threshold_saved || migrate_threshold,
+            SAVE_THRESHOLD, force);
+    bool saved = true;
+    char text[12];
+
+#if CONFIG_PCSX_P4_MENU
+    bool stalls = atomic_load(&stalls_on);
+    int interlace = atomic_load(&interlace_mode);
+#if CONFIG_PCSX_GPU_APPROX
+    int approx = pcsx_control_gpu_approx(), flat_diff = pcsx_control_gpu_approx_flat();
+#else
+    int approx = 0, approx_saved = 0, flat_diff = 0, flat_diff_saved = 0;
+#endif
+    unsigned slot = atomic_load(&state_slot);
+    bool auto_save = atomic_load(&state_auto_save), auto_load = atomic_load(&state_auto_load);
+#if CONFIG_PCSX_P4_VIRTUAL_PAD
+    saved = pad_upkeep(force);
+#endif
+    if (!save_rate && !save_threshold && stalls == stalls_saved
+            && interlace == interlace_saved && approx == approx_saved
+            && flat_diff == flat_diff_saved && slot == state_slot_saved
+            && auto_save == auto_save_saved && auto_load == auto_load_saved
+            && !(force && save_failed))
+        return saved;
+#else
+    if (!save_rate && !save_threshold)
+        return true;
+#endif
+    pcsx_profile_disturb(PCSX_PROFILE_COMMAND);
+    if (save_rate)
+    {
+        saved &= save(SAVE_FRAME_RATE, "frame_rate", frame_rates[frame_rate_index(rate)].key);
+        rate_saved = rate;
+        migrate_rate = false;
+    }
+    if (save_threshold)
+    {
+        snprintf(text, sizeof(text), "%u", threshold);
+        saved &= save(SAVE_THRESHOLD, "frame_rate_threshold", text);
+        threshold_saved = threshold;
+        migrate_threshold = false;
+    }
+#if CONFIG_PCSX_P4_MENU
+    if (save_due(stalls != stalls_saved, SAVE_STALLS, force))
+    {
+        saved &= save(SAVE_STALLS, "stalls", stalls ? "on" : "off");
+        stalls_saved = stalls;
+    }
+    if (save_due(interlace != interlace_saved, SAVE_INTERLACE, force))
+    {
+        saved &= save(SAVE_INTERLACE, "interlace", interlace_keys[interlace]);
+        interlace_saved = interlace;
+    }
+#if CONFIG_PCSX_GPU_APPROX
+    if (save_due(approx != approx_saved, SAVE_APPROX, force))
+    {
+        saved &= save(SAVE_APPROX, "gpu_approx", approx_keys[approx]);
+        approx_saved = approx;
+    }
+    if (save_due(flat_diff != flat_diff_saved, SAVE_FLAT_DIFF, force))
+    {
+        snprintf(text, sizeof(text), "%d", flat_diff);
+        saved &= save(SAVE_FLAT_DIFF, "gpu_flat_diff", text);
+        flat_diff_saved = flat_diff;
+    }
+#endif
+    if (save_due(slot != state_slot_saved, SAVE_SLOT, force))
+    {
+        saved &= save(SAVE_SLOT, "state_slot", slot == MENU_AUTO_SLOT ? "auto" : slot_name(slot));
+        state_slot_saved = slot;
+    }
+    if (save_due(auto_save != auto_save_saved, SAVE_AUTO_SAVE, force))
+    {
+        saved &= save(SAVE_AUTO_SAVE, "state_auto_save", auto_save ? "on" : "off");
+        auto_save_saved = auto_save;
+    }
+    if (save_due(auto_load != auto_load_saved, SAVE_AUTO_LOAD, force))
+    {
+        saved &= save(SAVE_AUTO_LOAD, "state_auto_load", auto_load ? "on" : "off");
+        auto_load_saved = auto_load;
+    }
+#endif
+    return saved;
+}
+
+void p4_menu_upkeep(void)
+{
+    if (!pcsx_profile_quiet())
+        settings_save(false);
+}
+
+bool p4_menu_settings_save(void)
+{
+    return settings_save(true);
+}

@@ -19,6 +19,8 @@
 #ifndef P4_SETTINGS_H
 #define P4_SETTINGS_H
 
+#define P4_SETTINGS_LINE_BYTES 256
+
 #include <stdbool.h>
 #include <stddef.h>
 

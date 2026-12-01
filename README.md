@@ -31,19 +31,20 @@
   its submodules.
 - `components/pcsx/rv32rec/`: RV32 dynamic recompiler.
 - `components/pcsx/unai/`, `spu/`, `vram/`, `cspace/`, `mdec/`: P4 fast
-  paths for polygons, sound mixing, VRAM writes, color conversion and MDEC output.
+  paths for polygons, sound mixing, VRAM writes, color conversion and MDEC.
 - `components/pcsx/pie/`: checks of the vector (PIE) code.
 - `main/`: application and libretro frontend.
 - `components/pcsx_platform/`: board interface and profiling.
-- `components/p4_shared/`: code shared by the P4 boards.
+- `components/p4_shared/`: code shared by the P4 boards (menu, overlay,
+  sound, SD card, console, frame output, File Transfer).
 - `components/p4_wifi/`: Wi-Fi through an ESP-Hosted co-processor.
-- `components/p4_dsi/`: MIPI DSI panel output, status bars and the Virtual Pad.
+- `components/p4_dsi/`: MIPI DSI panel output, status bars and the Virtual
+  Pad (P4C5, Waveshare 7B).
 - `components/p4_usb_pad/`: USB gamepads and Bluetooth adapters (P4C5).
 - `boards/`: `espemu`, `p4_nano`, `wt9234`, `osptek_p4c5`, `waveshare_p4_7b`.
 - `tools/`: host tools, run scripts and tests (`tools/tests/`).
 - `docs/`: [architecture](docs/architecture.md),
-  [P4 boards](docs/p4-boards.md),
-  [RV32 dynamic recompiler](docs/rv32rec.md),
+  [P4 boards](docs/p4-boards.md), [RV32 dynamic recompiler](docs/rv32rec.md),
   [profiling](docs/profiling.md) and README images.
 
 ## Build
@@ -123,34 +124,36 @@ tools/run-espemu.sh
 ## Use on the P4 boards
 
 - SD card (FAT):
-  - Games: `/sdcard/roms/Game Name/Game Name.cue` with its BIN files.
-    By default, the first CUE starts; the Game List changes it.
+  - Games: `/sdcard/roms/Game Name/Game Name.cue` with its BIN files. The
+    first CUE starts; the Game List changes it.
   - Save states: `/sdcard/states/ps1/Game Name/`.
   - Memory card 1: `/sdcard/saves/ps1/Game Name/Game Name.mcd`.
   - Settings: `/sdcard/settings.txt`.
-- Menu: Select and Start together, Menu on the Virtual Pad, Home on a gamepad, or
-  `python3 tools/p4-input.py PORT cmd home`.
+- Menu: Select and Start together, Menu on the Virtual Pad, Home on a
+  gamepad, or `python3 tools/p4-input.py PORT cmd home`.
   - Main page: Resume, Slot, Save State, Load State, Reset Game, Game List,
     File Transfer, Settings.
-  - Frameskip: Off, Auto or a fixed skip from 1 to 9.
+  - Settings: Frame Rate, Auto Threshold, Volume, Mute, CPU Stalls,
+    Interlace, GPU Approx, Flat Max Diff, Virtual Pad, Pad Opacity, Auto
+    Save, Auto Load, Wi-Fi, Bluetooth.
+- Frame Rate: Game (default), Auto, or a target of 60, 45, 30, 24 or 20 fps.
 - GPU Approx:
   - Flat (default on the P4 boards): Gouraud polygons whose vertex colors
     differ by at most Flat Max Diff (16 of 255) use one shading color.
-  - Auto, Auto+ and Full use one texel per pixel pair. Auto applies at
-    2x horizontal magnification or more, Auto+ at 1:1 or larger, and
-    Full to all supported textured polygons.
+  - Auto, Auto+ and Full: one texel per pixel pair on supported textured
+    polygons: magnified (Auto), 1:1 or larger (Auto+) or all (Full).
   - Auto+ Flat and Full Flat combine both.
 - File Transfer: the menu shows a web address. The page lists, uploads,
   downloads, renames and deletes SD card files.
-- Console: UART at 2000000 baud, or USB Serial/JTAG on the WT9234-TINY.
-  Common commands:
-  - `status`, `stop`, `resume`, `screenshot`.
-  - `save [0-9|auto]`, `load [0-9|auto]`, `game FOLDER`, `measure WARMUP FRAMES`.
-  - `volume +|-`, `mute on|off`.
-  - `approx`, `flatdiff`.
-- Host tools in `tools/`: `p4-input.py`, `serial-pad`, `p4-state.py`,
-  `p4-file.py`, `p4-screenshot.py`, `p4-measure.py`.
-  See [P4 boards](docs/p4-boards.md).
+- Console: a serial port at 2000000 baud (USB Serial/JTAG on the
+  WT9234-TINY). Common commands:
+  - `status`, `info`, `stop`, `resume`.
+  - `save [0-9|auto]`, `load [0-9|auto]`.
+  - `game FOLDER`, `volume +|-`, `mute on|off`.
+  - `framerate`, `approx`, `flatdiff`, `screenshot`, `measure WARMUP FRAMES`.
+- Host tools in `tools/`: `p4-input.py` (buttons), `serial-pad` (keyboard
+  and gamepad), `p4-state.py`, `p4-file.py`, `p4-screenshot.py` and
+  `p4-measure.py`. See [P4 boards](docs/p4-boards.md).
 
 ## License
 

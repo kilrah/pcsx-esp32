@@ -188,13 +188,11 @@ void *pcsx_board_audio_task(void);
 /* Board upkeep between frames on the frontend task, such as saving
    changed settings. */
 void pcsx_board_frame_end(void);
-/* The frameskip chosen on the board: 0 off, PCSX_BOARD_FRAMESKIP_AUTO (skip
-   while the speaker queue is below threshold percent of its target; with
-   the speaker off, while the frame starts late against the wall clock), or
-   1-9 frames skipped after each drawn one. changes, if given, moves with each
-   change. */
-#define PCSX_BOARD_FRAMESKIP_AUTO (-1)
-int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes);
+/* The board's choice: Game, Auto with a pressure threshold, or a target
+   in frames per second. Changes advances when the choice or threshold changes. */
+#define PCSX_FRAME_RATE_GAME 0
+#define PCSX_FRAME_RATE_AUTO (-1)
+int pcsx_board_frame_rate(unsigned *threshold, uint32_t *changes);
 /* True while CPU and GTE stalls are emulated, as chosen on the board; on at
    first. */
 bool pcsx_board_stalls(void);

@@ -77,9 +77,9 @@ int main(void)
 
     /* CRLF files keep CRLF, also for an added key. */
     put("a=1\r\nvolume=0\r\n");
-    assert(p4_setting_set("volume", "-3") && p4_setting_set("frameskip", "off"));
-    expect("a=1\r\nvolume=-3\r\nframeskip=off\r\n");
-    assert(!strcmp(get("volume"), "-3") && !strcmp(get("frameskip"), "off"));
+    assert(p4_setting_set("volume", "-3") && p4_setting_set("frame_rate", "game"));
+    expect("a=1\r\nvolume=-3\r\nframe_rate=game\r\n");
+    assert(!strcmp(get("volume"), "-3") && !strcmp(get("frame_rate"), "game"));
 
     /* A last line without a line break gets one before an added key. */
     put("a=1");
@@ -107,7 +107,7 @@ int main(void)
     text[255] = '\0';
     put(text);
     assert(p4_setting_set("volume", "-9") && !strcmp(get("volume"), "-9"));
-    char want[300];
+    char want[sizeof(text) + sizeof("\nvolume=-9\n")];
     snprintf(want, sizeof(want), "%s\nvolume=-9\n", text);
     expect(want);
 

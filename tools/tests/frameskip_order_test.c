@@ -30,7 +30,9 @@ struct psx_gpu
     {
         int active, cnt, frame_ready, set;
         int *dirty, *force, *advice;
+        uint32_t last_flip_frame;
     } frameskip;
+    struct { uint32_t *frame_count; } state;
 };
 
 #include "frameskip_core.inc"
@@ -96,8 +98,80 @@ static unsigned twice(unsigned frame)
     return frame % 8 == 3 || frame % 8 == 4 ? 10 : 100;
 }
 
+static struct psx_gpu gpu;
+static struct pcsx_frameskip frameskip;
+static struct pcsx_frameskip_gpu fskip_gpu;
+static unsigned skipped_images;
+enum { RETRO_REGION_NTSC, RETRO_REGION_PAL };
+static unsigned region;
+
+static unsigned retro_get_region(void)
+{
+    return region;
+}
+
+static void pcsx_profile_skipped_add(unsigned n)
+{
+    skipped_images += n;
+}
+
+void __real_GPUwriteStatus(uint32_t data)
+{
+    if ((data >> 24) != 0x05)
+        return;
+    uint32_t now = *gpu.state.frame_count, gap = now - gpu.frameskip.last_flip_frame;
+    if (gpu.frameskip.set && gap)
+        decide_frameskip(&gpu, gap);
+    gpu.frameskip.last_flip_frame = now;
+}
+
+#include "frameskip_wrap.inc"
+
+static void check_target(int rate, unsigned every, unsigned video_rate,
+        unsigned images, unsigned expected)
+{
+    uint32_t frame = 0;
+    int advice = 0;
+
+    memset(&pl_rearmed_cbs, 0, sizeof(pl_rearmed_cbs));
+    gpu = (struct psx_gpu){0};
+    fskip_gpu = (struct pcsx_frameskip_gpu){0};
+    frameskip = (struct pcsx_frameskip){.rate = rate};
+    skipped_images = 0;
+    region = video_rate == 50 ? RETRO_REGION_PAL : RETRO_REGION_NTSC;
+    gpu.state.frame_count = &frame;
+    gpu.frameskip.force = &pl_rearmed_cbs.fskip_force;
+    gpu.frameskip.dirty = &pl_rearmed_cbs.fskip_dirty;
+    gpu.frameskip.advice = &advice;
+    gpu.frameskip.set = -1;
+    frameskip_type = FRAMESKIP_AUTO_THRESHOLD;
+    frameskip_interval = 3;
+    frameskip_counter = frameskip_threshold = retro_audio_buff_occupancy = 0;
+    retro_audio_buff_active = true;
+    for (frame = 1; frame <= 1 + images * every; frame++)
+    {
+        before_execute();
+        if ((frame - 1) % every == 0)
+        {
+            __wrap_GPUwriteStatus(0x05000000);
+            /* A second display write in the same vblank takes no credit. */
+            unsigned credit = frameskip.credit;
+            __wrap_GPUwriteStatus(0x05040000);
+            __wrap_GPUwriteStatus(0x08000000);
+            assert(frameskip.credit == credit);
+        }
+        after_execute();
+    }
+    assert(skipped_images == expected);
+}
+
 int main(void)
 {
+    check_target(30, 1, 60, 24, 12);
+    check_target(45, 1, 60, 24, 6);
+    check_target(24, 2, 60, 25, 5);
+    check_target(45, 2, 60, 24, 0);
+    check_target(30, 1, 50, 25, 10);
     for (unsigned every = 1; every <= 2; every++)
         for (unsigned phase = 0; phase < every; phase++)
         {

@@ -291,7 +291,7 @@ static void test_rows(void)
 {
     static const enum item main_rows[] = {ITEM_RESUME, ITEM_SLOT, ITEM_SAVE, ITEM_LOAD,
         ITEM_RESET, ITEM_GAME_LIST, ITEM_TRANSFER, ITEM_SETTINGS};
-    static const enum item settings_rows[] = {ITEM_FRAMESKIP, ITEM_VOLUME, ITEM_MUTE,
+    static const enum item settings_rows[] = {ITEM_FRAME_RATE, ITEM_VOLUME, ITEM_MUTE,
         ITEM_STALLS, ITEM_INTERLACE, ITEM_WIFI};
     static const enum item wifi_rows[] = {ITEM_WIFI_NETWORK, ITEM_WIFI_PASSWORD,
         ITEM_WIFI_CONNECT, ITEM_WIFI_FORGET};

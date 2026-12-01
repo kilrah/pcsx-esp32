@@ -125,10 +125,8 @@ static void measure_command(const char *args)
         ESP_LOGW(TAG, "Measure busy or invalid");
     else
     {
-        unsigned threshold;
-
-        if (pcsx_board_frameskip(&threshold, NULL))
-            ESP_LOGI(TAG, "Frameskip is off for the range");
+        if (pcsx_board_frame_rate(NULL, NULL) != PCSX_FRAME_RATE_GAME)
+            ESP_LOGI(TAG, "Frame Rate is Game for the range");
         if (!pcsx_board_stalls())
             ESP_LOGI(TAG, "CPU stalls are off");
 #if CONFIG_PCSX_GPU_APPROX
@@ -145,6 +143,34 @@ static void resume(void)
 {
     p4_menu_close();
     pcsx_control_set_running(true);
+}
+
+static void framerate_command(const char *args)
+{
+    if (!strncmp(args, "threshold", 9) && (!args[9] || args[9] == ' '))
+    {
+        unsigned threshold;
+        if (args[9])
+        {
+            args += 10;
+            uint32_t value;
+            if (!parse_count(&args, '\0', &value) || !p4_menu_set_frame_rate_threshold(value))
+            {
+                ESP_LOGW(TAG, "Use framerate threshold [10-90 in steps of 10]");
+                return;
+            }
+        }
+        pcsx_board_frame_rate(&threshold, NULL);
+        ESP_LOGI(TAG, "Auto Threshold: %u%%", threshold);
+        return;
+    }
+
+    if (*args && !p4_menu_set_frame_rate(args))
+    {
+        ESP_LOGW(TAG, "Use framerate [game|auto|60|45|30|24|20]");
+        return;
+    }
+    ESP_LOGI(TAG, "Frame Rate: %s", p4_menu_frame_rate_name(pcsx_board_frame_rate(NULL, NULL)));
 }
 
 static void status(void)
@@ -326,6 +352,8 @@ static void command_line(const char *line)
         rule_command(line[4] ? line + 5 : "");
     else if (strncmp(line, "measure", 7) == 0 && (!line[7] || line[7] == ' '))
         measure_command(line[7] ? line + 8 : line + 7);
+    else if (strncmp(line, "framerate", 9) == 0 && (!line[9] || line[9] == ' '))
+        framerate_command(line[9] ? line + 10 : line + 9);
     else if (strcmp(line, "info") == 0)
         p4_info();
     else if (strncmp(line, "file", 4) == 0 && (!line[4] || line[4] == ' '))

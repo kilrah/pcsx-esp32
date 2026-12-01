@@ -32,8 +32,8 @@ HEADERS = {
         "static inline vprintf_like_t esp_log_set_vprintf(vprintf_like_t f) "
         "{ mock_vprintf = f; return 0; }\n"
         "void mock_log(char level, const char *format, ...);\n"
-        "#define ESP_LOGI(tag, ...) mock_log('I', __VA_ARGS__)\n"
-        "#define ESP_LOGW(tag, ...) mock_log('W', __VA_ARGS__)\n",
+        "#define ESP_LOGI(tag, ...) ((void)(tag), mock_log('I', __VA_ARGS__))\n"
+        "#define ESP_LOGW(tag, ...) ((void)(tag), mock_log('W', __VA_ARGS__))\n",
     "esp_timer.h": "#include <stdint.h>\nint64_t esp_timer_get_time(void);\n",
     "freertos/FreeRTOS.h": "#define portMAX_DELAY 0xffffffffu\n#define pdPASS 1\n"
         "typedef unsigned TickType_t;\n#define pdMS_TO_TICKS(ms) (ms)\n"

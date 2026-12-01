@@ -6,6 +6,7 @@
 
 /* Core compiler macros precede ESP-IDF's guarded definitions. */
 #include "gpu.h"
+#include "plugin_lib.h"
 #if CONFIG_PCSX_GPU_THREAD
 #include "gpu_async.h"
 #endif
@@ -149,9 +150,9 @@ static bool environment(unsigned command, void *data)
         struct retro_variable *variable = data;
         unsigned threshold;
         uint32_t changes;
-        int frames = pcsx_board_frameskip(&threshold, &changes);
+        int rate = pcsx_board_frame_rate(&threshold, &changes);
 
-        variable->value = pcsx_frameskip_option(&frameskip, variable->key, frames, threshold,
+        variable->value = pcsx_frameskip_option(&frameskip, variable->key, rate, threshold,
                 changes, pcsx_profile_quiet());
         if (variable->value)
             return true;
@@ -212,8 +213,8 @@ static bool environment(unsigned command, void *data)
         unsigned threshold;
         uint32_t changes;
 
-        int frames = pcsx_board_frameskip(&threshold, &changes);
-        *(bool *)data = pcsx_frameskip_update(&frameskip, frames, changes, pcsx_profile_quiet())
+        int rate = pcsx_board_frame_rate(&threshold, &changes);
+        *(bool *)data = pcsx_frameskip_update(&frameskip, rate, changes, pcsx_profile_quiet())
                 || pcsx_board_stalls() != stalls || pcsx_board_interlace() != interlace;
         return true;
     }
@@ -265,14 +266,21 @@ static bool environment(unsigned command, void *data)
     }
 }
 
-/* Skipped frames from the core's own decision at each display start
-   (linked with --wrap; the core's calls inside gpulib are not seen). */
+/* Set a target's force flag before gpulib decides at a display start,
+   then count the skipped image that ended. */
 void __real_GPUwriteStatus(uint32_t data);
 void __wrap_GPUwriteStatus(uint32_t data)
 {
     uint32_t last = gpu.frameskip.last_flip_frame;
     bool active = gpu.frameskip.active;
 
+    if (frameskip.rate > 0 && gpu.frameskip.set && (data >> 24) == 0x05)
+    {
+        uint32_t gap = *gpu.state.frame_count - last;
+        if (gap)
+            pl_rearmed_cbs.fskip_force = pcsx_frameskip_target(&frameskip, gap,
+                    retro_get_region() == RETRO_REGION_PAL ? 50 : 60);
+    }
     __real_GPUwriteStatus(data);
     if (pcsx_frameskip_gpu_display(&fskip_gpu, gpu.frameskip.set, active, gpu.frameskip.active,
             last, gpu.frameskip.last_flip_frame))
@@ -304,13 +312,10 @@ void __wrap_gpu_async_flip(struct psx_gpu *gpu,
 #endif
 
 #if CONFIG_PCSX_PACE_GPU
-/* Holds before a frame only with the GPU thread's output, not while
-   frameskip skips or is fixed, and not for Weave of 480 lines */
+/* Requires queued output and no target, skip in progress or 480-line Weave. */
 static bool pace_gate(void)
 {
-    unsigned threshold;
-
-    return pcsx_vout_async() && !gpu.frameskip.active && pcsx_board_frameskip(&threshold, NULL) <= 0
+    return pcsx_vout_async() && !gpu.frameskip.active && pcsx_board_frame_rate(NULL, NULL) <= 0
             && !(gpu_ilace_i480(&gpu) && interlace == PCSX_INTERLACE_WEAVE);
 }
 #endif
@@ -662,6 +667,7 @@ esp_err_t pcsx_frontend_run(const char *path)
             pcsx_pace_reset(&pace);
 #endif
             pcsx_frameskip_gpu_reset(&fskip_gpu);
+            pcsx_frameskip_target_reset(&frameskip);
             pcsx_board_gpu_wait(0, NULL, true);
             output_result = pcsx_profile_start(pcsx_board_profile, pcsx_board_drain_output);
             while (output_result == ESP_OK)
@@ -675,12 +681,13 @@ esp_err_t pcsx_frontend_run(const char *path)
                     pcsx_pacing_restart(&pacing, esp_timer_get_time());
 #endif
                     pcsx_frameskip_gpu_reset(&fskip_gpu);
+                    pcsx_frameskip_target_reset(&frameskip);
 #if CONFIG_PCSX_PACE_GPU
                     pcsx_pace_reset(&pace);
 #endif
                     pcsx_board_gpu_wait(0, NULL, true);
                 }
-                if (audio_status)
+                if (audio_status && frameskip.rate == PCSX_FRAME_RATE_AUTO)
                 {
                     unsigned threshold, occupancy = 100;
 
@@ -700,7 +707,7 @@ esp_err_t pcsx_frontend_run(const char *path)
                     occupancy = pcsx_frameskip_gpu_level(&fskip_gpu, occupancy, signals,
                             pcsx_vout_retired(), esp_timer_get_time(), period_us);
 
-                    pcsx_board_frameskip(&threshold, NULL);
+                    pcsx_board_frame_rate(&threshold, NULL);
                     audio_status(true, occupancy, occupancy < threshold);
                 }
                 uint64_t io_start = pcsx_profile_io_time();
@@ -713,7 +720,7 @@ esp_err_t pcsx_frontend_run(const char *path)
                    the GPU-limit rule see the same slack as without it. */
                 /* the time first: the clamp's span then covers the snapshot's */
                 uint32_t idle_at = esp_timer_get_time(), idle_start = pcsx_threads_gpu_idle_us();
-                /* the gate again: a frameskip or mode change since the rule */
+                /* Check for a rate or mode change since the rule ran. */
                 uint32_t hold = pace_gate() ? pace.hold : 0, held = hold ? pcsx_threads_hold_us(hold) : 0;
                 /* the GPU thread's wait during the hold, for the log */
                 uint32_t idle_mid = pcsx_threads_gpu_idle_us();
@@ -736,8 +743,6 @@ esp_err_t pcsx_frontend_run(const char *path)
                 pcsx_board_gpu_wait(frame_wait, pcsx_threads_gpu_task(), false);
 #if CONFIG_PCSX_PACE_GPU
                 {
-                    /* no hold while frameskip skips or is fixed, without the GPU
-                       thread's output, or for Weave of 480 lines */
                     /* W: the wait in the flip requests; all of retro_run's
                        (frame_wait less the hold, the same counter) for the log */
                     uint32_t flip_wait = flip_end - flip_start;

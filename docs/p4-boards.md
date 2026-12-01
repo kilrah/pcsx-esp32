@@ -206,11 +206,11 @@ esptool --chip esp32p4 -p PORT write-flash \
       for commands came late: its hold less that wait becomes a ceiling,
       which rises by 1/32 of the margin a frame and goes after 16 frames in
       a row without a hold.
-    - No hold while frameskip skips or is fixed, without the GPU thread's
+    - No hold during a skipped image or with a numeric Frame Rate, without the GPU thread's
       video output, or for Weave of 480 lines; a state load, a reset or a
       restart starts over.
     - The hold is timed with a one-shot timer (no tick delay) and counts as
-      GPU wait, so frameskip Auto, the LCD worker rule and the GPU-limit rule
+      GPU wait, so Frame Rate Auto, the LCD worker rule and the GPU-limit rule
       see the same slack as without it.
     - `CONFIG_PCSX_PACE_GPU_TUNE` (measurement) adds the console command
       `pace [margin_us [cap_us]]` (0 keeps a value).
@@ -274,6 +274,8 @@ esptool --chip esp32p4 -p PORT write-flash \
   - `screencrc`: report CRC32 for the captured RGB565 image (`lcd=`) and
     RGB8 game rows 15-224 (`game=`, without PNG filter bytes).
   - `measure WARMUP FRAMES`: measure one frame range; see [Profiling](profiling.md).
+  - `framerate [game|auto|60|45|30|24|20]` shows or changes Frame Rate.
+    `framerate threshold [N]` shows or changes Auto Threshold in steps of 10 from 10 to 90.
   - `rule`: print the requested settings for adaptive rules.
   - `rule prefetch on|off|auto`: pin VRAM prefetch for a measurement or
     restore automatic decisions. The GPU thread applies it at the next
@@ -386,10 +388,15 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     boot, as `game keep FOLDER`, and restarts. A failed auto save shows
     `Auto save failed` for 2 s; the change goes on. LEFT and RIGHT turn a
     page.
-  - Settings: Frameskip Off, Auto or 1-9 frames skipped after each drawn
-    one; Threshold (with Auto, 10-90% in 10% steps, 50% at first): Auto
-    skips a frame while its level is below the threshold, at most 3 in a
-    row. The level is the lowest of:
+  - Frame Rate in Settings
+    - Game is the default. It draws at the game's rate.
+    - Targets are 60, 45, 30, 24 and 20 fps. A steady game frame rate
+      at or below the target is preserved. Skips follow display starts and
+      are limited to three in a row. The first image after a gap of more
+      than five vblanks is drawn.
+    - Auto skips while its level is below Auto Threshold (10-90% in 10%
+      steps, 50% at first), up to three images in a row. Its level is the
+      lowest of the following.
     - With the speaker on, the speaker queue against 100 ms, reduced by 5%
       of its value for each 1% of stretch, down to zero. A lower threshold
       allows more stretch before skipping.
@@ -399,9 +406,8 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
       level that falls as the oldest frame not yet converted ages, and one
       that falls with the last frame's wait for the GPU (0 at one frame
       period). Then no two frames in a row are skipped.
-    - Auto and fixed frameskip follow the game's display-address updates,
-      so some games display only half their frames. Skipping reduces
-      drawing work; emulation work still runs.
+    - Skipping saves drawing work. Emulation continues at the usual
+      video rate.
     Volume in 3 dB steps and Mute On or Off (A or Left/Right; with a speaker).
     CPU Stalls On (default) or Off:
     Off skips CPU and GTE waits and can change game timing. Interlace, for
@@ -440,11 +446,15 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     `state_auto_save=on|off`, `state_auto_load=on|off`. Wi-Fi opens its
     page (with Wi-Fi).
     Changes apply at once.
-    `/sdcard/settings.txt` keeps `frameskip=off|auto|1-9`,
-    `frameskip_threshold=N`, `stalls=on|off` and the menu slot
-    `state_slot=auto|0-9`, saved between frames after the menu closes. Measured ranges run without frameskip; `measure` says
-    so when it is on. Stalls and GPU Approx stay as chosen; `measure` says
-    when stalls are off or GPU Approx is on.
+    `/sdcard/settings.txt` keeps `frame_rate=game|auto|60|45|30|24|20`,
+    `frame_rate_threshold=N`, `stalls=on|off` and the menu slot
+    `state_slot=auto|0-9`. It saves them between frames after the menu
+    closes. If a rate or threshold key is missing, it reads the legacy
+    `frameskip` or `frameskip_threshold` key and saves the new key next
+    time. Legacy Off maps to Game, Auto stays Auto, 1 maps to 30 fps and
+    2-9 map to 20 fps.
+    Measured ranges use Game. Stalls and GPU Approx stay as chosen.
+    `measure` reports when it uses Game, stalls are off or GPU Approx is on.
   - Wi-Fi (`CONFIG_PCSX_P4_WIFI`, on by default; off for WT9234): an
     ESP32-C5 by ESP-Hosted on SDMMC slot 1 (P4 Nano and P4C5). Wi-Fi is
     off at boot. It runs only while the Wi-Fi page or File Transfer is

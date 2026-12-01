@@ -9,31 +9,34 @@
 
 #define STRETCH_WEIGHT 5.0f
 
-const char *pcsx_frameskip_option(struct pcsx_frameskip *state, const char *key, int frames,
+const char *pcsx_frameskip_option(struct pcsx_frameskip *state, const char *key, int rate,
         unsigned threshold, uint32_t changes, bool quiet)
 {
     if (quiet)
-        frames = 0;
+        rate = 0;
     if (!strcmp(key, "pcsx_rearmed_frameskip_type"))
     {
-        /* The core reads the other two right after the type. */
         state->changes = changes;
-        state->frames = frames;
-        return !frames ? "disabled" : frames < 0 ? "auto_threshold" : "fixed_interval";
+        if (state->rate != rate)
+            pcsx_frameskip_target_reset(state);
+        state->rate = rate;
+        return rate == 0 ? "disabled" : "auto_threshold";
     }
     if (!strcmp(key, "pcsx_rearmed_frameskip_threshold"))
+    {
+        /* Only our display-start hook can force a skip for a target. */
+        if (rate > 0)
+            return "0";
         snprintf(state->text, sizeof(state->text), "%u", threshold);
-    else if (!strcmp(key, "pcsx_rearmed_frameskip_interval") && frames > 0)
-        snprintf(state->text, sizeof(state->text), "%d", frames);
-    else
-        return NULL;
-    return state->text;
+        return state->text;
+    }
+    return NULL;
 }
 
-bool pcsx_frameskip_update(const struct pcsx_frameskip *state, int frames, uint32_t changes,
+bool pcsx_frameskip_update(const struct pcsx_frameskip *state, int rate, uint32_t changes,
         bool quiet)
 {
-    return changes != state->changes || (quiet ? 0 : frames) != state->frames;
+    return changes != state->changes || (quiet ? 0 : rate) != state->rate;
 }
 
 unsigned pcsx_frameskip_occupancy(float fill, float stretch)
@@ -46,6 +49,39 @@ unsigned pcsx_frameskip_occupancy(float fill, float stretch)
 
 /* gpulib's FRAMESKIP_MAX_FLIP_DELAY: a longer gap turns frameskip off */
 #define FLIP_DELAY_MAX 5
+#define TARGET_SKIP_MAX 3
+
+void pcsx_frameskip_target_reset(struct pcsx_frameskip *state)
+{
+    state->credit = 0;
+    state->vrate = 0;
+    state->skipped = 0;
+}
+
+bool pcsx_frameskip_target(struct pcsx_frameskip *state, uint32_t gap, unsigned vrate)
+{
+    if (!gap || state->rate <= 0)
+        return false;
+    if (gap > FLIP_DELAY_MAX || vrate != state->vrate)
+    {
+        pcsx_frameskip_target_reset(state);
+        state->vrate = vrate;
+        return false;
+    }
+
+    /* Credit is in units of 1 / vrate of a drawn image. */
+    unsigned credit = state->credit + state->rate * gap;
+    if (credit < vrate && state->skipped < TARGET_SKIP_MAX)
+    {
+        state->credit = credit;
+        state->skipped++;
+        return true;
+    }
+    credit = credit >= vrate ? credit - vrate : 0;
+    state->credit = credit > vrate ? vrate : credit;
+    state->skipped = 0;
+    return false;
+}
 
 bool pcsx_frameskip_skip_ended(int set, bool active, uint32_t last, uint32_t now)
 {

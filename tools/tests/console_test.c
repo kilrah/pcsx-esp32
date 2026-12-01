@@ -100,12 +100,40 @@ bool pcsx_profile_measure(uint32_t warmup, uint32_t frames)
     measure_args[1] = frames;
     return true;
 }
-/* Frameskip as the menu keeps it */
-static int frameskip_frames;
-int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
+static const int rates[] = {0, -1, 60, 45, 30, 24, 20};
+static const char *const rate_keys[] = {"game", "auto", "60", "45", "30", "24", "20"};
+static unsigned rate_index, auto_threshold = 50;
+
+int pcsx_board_frame_rate(unsigned *threshold, uint32_t *changes)
 {
-    *threshold = 50;
-    return frameskip_frames;
+    if (threshold)
+        *threshold = auto_threshold;
+    return rates[rate_index];
+}
+
+const char *p4_menu_frame_rate_name(int rate)
+{
+    assert(rate == rates[rate_index]);
+    return rate_index == 0 ? "Game" : rate_index == 1 ? "Auto" : rate_keys[rate_index];
+}
+
+bool p4_menu_set_frame_rate(const char *key)
+{
+    for (unsigned i = 0; i < sizeof(rates) / sizeof(rates[0]); i++)
+        if (!strcmp(key, rate_keys[i]))
+        {
+            rate_index = i;
+            return true;
+        }
+    return false;
+}
+
+bool p4_menu_set_frame_rate_threshold(unsigned threshold)
+{
+    if (threshold < 10 || threshold > 90 || threshold % 10)
+        return false;
+    auto_threshold = threshold;
+    return true;
 }
 static bool stalls_off;
 bool pcsx_board_stalls(void)
@@ -675,21 +703,49 @@ int main(void)
     assert(measures == 1 && running == -1 && mock_warnings == 3);
     command_line("measure 4294967295 1");
     assert(mock_warnings == 4);
-    /* A range runs without frameskip, and says so. */
+    /* A range uses Game. */
     measure_busy = false;
-    frameskip_frames = 2;
+    rate_index = 4;
     log_size = 0;
     command_line("measure 1 2");
-    assert(measures == 2 && strstr(logs, "I Frameskip is off for the range\n"));
-    frameskip_frames = 0;
+    assert(measures == 2 && strstr(logs, "I Frame Rate is Game for the range\n"));
+    rate_index = 0;
     assert(!strstr(logs, "stalls"));
     /* Stalls stay as chosen in a range; measure says when they are off. */
     stalls_off = true;
     log_size = 0;
     command_line("measure 1 2");
     assert(measures == 3 && strstr(logs, "I CPU stalls are off\n")
-            && !strstr(logs, "Frameskip"));
+            && !strstr(logs, "Frame Rate"));
     stalls_off = false;
+
+    assert(!rate_index && auto_threshold == 50);
+    log_size = 0;
+    command_line("framerate");
+    assert(strstr(logs, "I Frame Rate: Game\n"));
+    const char *choices[] = {"auto", "60", "45", "30", "24", "20", "game"};
+    for (unsigned i = 0; i < sizeof(choices) / sizeof(choices[0]); i++)
+    {
+        char command[24];
+        snprintf(command, sizeof(command), "framerate %s", choices[i]);
+        command_line(command);
+        assert(!strcmp(rate_keys[rate_index], choices[i]));
+    }
+    log_size = 0;
+    command_line("framerate threshold");
+    assert(strstr(logs, "I Auto Threshold: 50%\n"));
+    log_size = 0;
+    command_line("framerate threshold 70");
+    assert(auto_threshold == 70 && strstr(logs, "I Auto Threshold: 70%\n"));
+    const char *invalid_rate[] = {"framerate off", "framerate 59", "framerate 45 30",
+        "framerate threshold 75", "framerate threshold 90 50", "framerate threshold 100",
+        "framerate threshold "};
+    for (unsigned i = 0; i < sizeof(invalid_rate) / sizeof(invalid_rate[0]); i++)
+    {
+        mock_warnings = 0;
+        command_line(invalid_rate[i]);
+        assert(!rate_index && auto_threshold == 70 && mock_warnings == 1);
+    }
 
     /* game, game FOLDER (with spaces) and game -. */
     command_line("game");

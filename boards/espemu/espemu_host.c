@@ -370,12 +370,13 @@ void pcsx_board_frame_end(void)
 {
 }
 
-int pcsx_board_frameskip(unsigned *threshold, uint32_t *changes)
+int pcsx_board_frame_rate(unsigned *threshold, uint32_t *changes)
 {
-    *threshold = 0;
+    if (threshold)
+        *threshold = 0;
     if (changes)
         *changes = 0;
-    return 0;
+    return PCSX_FRAME_RATE_GAME;
 }
 
 bool pcsx_board_stalls(void)

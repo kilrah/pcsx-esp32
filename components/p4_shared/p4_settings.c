@@ -16,7 +16,6 @@
 #endif
 #define SETTINGS_TEMP SETTINGS_PATH ".tmp"
 #define SETTINGS_BACKUP SETTINGS_PATH ".bak"
-#define LINE_BYTES 256
 
 static const char *TAG = "p4_nano";
 
@@ -46,7 +45,7 @@ bool p4_setting_get(const char *key, char *value, size_t size)
     /* Only on a mounted card: some failed mounts leave the path registered. */
     FILE *file = p4_sd_ready() ? fopen(SETTINGS_PATH, "r") : NULL;
     size_t length = strlen(key);
-    char line[LINE_BYTES];
+    char line[P4_SETTINGS_LINE_BYTES];
     bool found = false, long_line;
 
     if (!file)
@@ -88,7 +87,7 @@ static int line_setting(const char *text, const struct p4_setting *settings, int
    keep their text and line ending. */
 static bool copy(FILE *in, FILE *out, const struct p4_setting *settings, int count)
 {
-    char line[LINE_BYTES];
+    char line[P4_SETTINGS_LINE_BYTES];
     bool done[P4_SETTINGS_MAX] = {false}, long_line;
     const char *ending = "\n";
     int last = '\n';
