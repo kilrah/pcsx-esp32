@@ -60,8 +60,8 @@ int pcsx_control_rule_pin(enum pcsx_control_rule rule);
    texel). In FULL and AUTO_PLUS the Gouraud vector passes also light
    each pair once (the pair has one color). The FLAT modes alone or with
    AUTO_PLUS and FULL also draw a Gouraud polygon, textured or not, whose
-   vertex colors differ by at most CONFIG_PCSX_GPU_APPROX_FLAT (of 255) in
-   every channel as the flat polygon of their mean color. Off until set
+   vertex colors differ by at most Flat Max Diff (of 255) in every channel
+   as the flat polygon of their mean color. Off until set
    (the menu sets the saved mode at boot); applies from the next half
    triangle, command or span. */
 enum pcsx_gpu_approx
@@ -77,6 +77,12 @@ enum pcsx_gpu_approx
 };
 void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode);
 enum pcsx_gpu_approx pcsx_control_gpu_approx(void);
+/* Flat Max Diff of the FLAT modes: a Gouraud polygon whose vertex colors
+   differ by at most max_diff (0..255; clamped) in every channel is drawn
+   flat. CONFIG_PCSX_GPU_APPROX_FLAT until set; applies from the next
+   Gouraud polygon command, and in the FLAT modes only. */
+void pcsx_control_set_gpu_approx_flat(int max_diff);
+int pcsx_control_gpu_approx_flat(void);
 /* CONFIG_PCSX_PACE_GPU_TUNE (measurement): the hold's margin and cap (us),
    set by the console, read by the frontend task each frame; 0 keeps a
    value. Starts at main/pcsx_pace.h's constants. */

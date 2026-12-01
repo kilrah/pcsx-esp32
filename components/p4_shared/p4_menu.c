@@ -103,7 +103,11 @@ static int approx_default(void)
 #endif
 }
 
-/* At boot, with or without the menu: the saved mode, else the board's */
+/* Flat Max Diff as in the settings file; frontend task only, in PSRAM */
+static EXT_RAM_BSS_ATTR int flat_diff_saved;
+
+/* At boot, with or without the menu: the saved mode, else the board's, and
+   the saved Flat Max Diff (0..255), else the board's */
 static int approx_init(void)
 {
     int mode = approx_default();
@@ -113,8 +117,16 @@ static int approx_init(void)
         for (int i = 0; i < PCSX_GPU_APPROX_MODES; i++)
             if (!strcmp(key, approx_keys[i]))
                 mode = i;
+    if (p4_setting_get("gpu_flat_diff", key, sizeof(key)))
+    {
+        char *end;
+        long diff = strtol(key, &end, 10);
+        if (end != key && !*end && diff >= 0 && diff <= 255)
+            pcsx_control_set_gpu_approx_flat((int)diff);
+    }
+    flat_diff_saved = pcsx_control_gpu_approx_flat();
     pcsx_control_set_gpu_approx((enum pcsx_gpu_approx)mode);
-    ESP_LOGI("p4_nano", "GPU approx: %s", approx_keys[mode]);
+    ESP_LOGI("p4_nano", "GPU approx: %s, flat max diff %d", approx_keys[mode], flat_diff_saved);
     return mode;
 }
 #endif
@@ -183,6 +195,7 @@ enum item
     ITEM_INTERLACE,
 #if CONFIG_PCSX_GPU_APPROX
     ITEM_APPROX,
+    ITEM_FLAT_DIFF,
 #endif
     ITEM_AUTO_SAVE,
     ITEM_AUTO_LOAD,
@@ -227,7 +240,7 @@ static const char *const item_names[ITEMS] = {
     "Resume", "Slot", "Save State", "Load State", "Reset Game", "Game List", "File Transfer",
     "Settings", "Frameskip", "Threshold", "Volume", "Mute", "CPU Stalls", "Interlace",
 #if CONFIG_PCSX_GPU_APPROX
-    "GPU Approx",
+    "GPU Approx", "Flat Max Diff",
 #endif
     "Auto Save", "Auto Load",
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
@@ -248,6 +261,7 @@ static const enum page item_pages[ITEMS] = {
     [ITEM_INTERLACE] = PAGE_SETTINGS,
 #if CONFIG_PCSX_GPU_APPROX
     [ITEM_APPROX] = PAGE_SETTINGS,
+    [ITEM_FLAT_DIFF] = PAGE_SETTINGS,
 #endif
     [ITEM_AUTO_SAVE] = PAGE_SETTINGS,
     [ITEM_AUTO_LOAD] = PAGE_SETTINGS,
@@ -302,6 +316,26 @@ static const char *const interlace_names[PCSX_INTERLACE_MODES] = {
 static EXT_RAM_BSS_ATTR int approx_saved;
 static const char *const approx_names[PCSX_GPU_APPROX_MODES] = {"Off", "Auto", "Auto+", "Full",
     "Flat", "Auto+ Flat", "Full Flat"};
+/* The menu's Flat Max Diff steps; the console sets any value */
+static const int flat_diff_steps[] = {8, 16, 24, 32, 48, 64};
+
+/* The Flat Max Diff step next to diff, up or down (staying at the ends) */
+static int flat_diff_step(int diff, bool up)
+{
+    int n = sizeof(flat_diff_steps) / sizeof(flat_diff_steps[0]);
+
+    if (up)
+    {
+        for (int i = 0; i < n; i++)
+            if (flat_diff_steps[i] > diff)
+                return flat_diff_steps[i];
+        return flat_diff_steps[n - 1];
+    }
+    for (int i = n - 1; i >= 0; i--)
+        if (flat_diff_steps[i] < diff)
+            return flat_diff_steps[i];
+    return flat_diff_steps[0];
+}
 
 #endif
 /* The menu's state slot (0-9 or MENU_AUTO_SLOT), set by the console task
@@ -522,6 +556,17 @@ static const char *bt_state_name(enum p4_bt_state state)
 }
 
 #endif
+/* A value shown dim: Flat Max Diff outside the Flat modes */
+static bool item_dim(enum item item)
+{
+#if CONFIG_PCSX_GPU_APPROX
+    return item == ITEM_FLAT_DIFF && pcsx_control_gpu_approx() < PCSX_GPU_APPROX_FLAT;
+#else
+    (void)item;
+    return false;
+#endif
+}
+
 static bool item_value(enum item item, char *value, size_t size)
 {
     int frames = atomic_load(&frameskip_frames), db;
@@ -554,6 +599,10 @@ static bool item_value(enum item item, char *value, size_t size)
 #if CONFIG_PCSX_GPU_APPROX
     else if (item == ITEM_APPROX)
         snprintf(value, size, "< %s >", approx_names[pcsx_control_gpu_approx()]);
+    /* dim, with the note, outside the Flat modes (item_dim()) */
+    else if (item == ITEM_FLAT_DIFF)
+        snprintf(value, size, pcsx_control_gpu_approx() >= PCSX_GPU_APPROX_FLAT ? "< %d >" :
+                "< %d > (Flat only)", pcsx_control_gpu_approx_flat());
 #endif
 #if CONFIG_PCSX_P4_VIRTUAL_PAD
     else if (item == ITEM_VIRTUAL_PAD)
@@ -768,7 +817,8 @@ static void compose(uint16_t *pixels)
             int width = p4_ui_text_width(text);
             if (width > chars * P4_FONT_WIDTH)
                 width = chars * P4_FONT_WIDTH;
-            p4_ui_text(pixels, right - width, y, text, chars, P4_UI_COLOR_TEXT);
+            p4_ui_text(pixels, right - width, y, text, chars,
+                    item_dim(menu.items[i]) ? P4_UI_COLOR_DIM : P4_UI_COLOR_TEXT);
         }
     }
     if (games && !menu.rows)
@@ -1223,6 +1273,8 @@ static void direction(uint16_t buttons)
     else if (menu.items[menu.cursor] == ITEM_APPROX)
         pcsx_control_set_gpu_approx((enum pcsx_gpu_approx)((pcsx_control_gpu_approx()
                 + (right ? 1 : PCSX_GPU_APPROX_MODES - 1)) % PCSX_GPU_APPROX_MODES));
+    else if (menu.items[menu.cursor] == ITEM_FLAT_DIFF)
+        pcsx_control_set_gpu_approx_flat(flat_diff_step(pcsx_control_gpu_approx_flat(), right));
 #endif
     else if (menu.items[menu.cursor] == ITEM_AUTO_SAVE)
         atomic_store(&state_auto_save, !atomic_load(&state_auto_save));
@@ -2077,6 +2129,7 @@ enum
     SAVE_PAD,
     SAVE_PAD_OPACITY,
     SAVE_APPROX,
+    SAVE_FLAT_DIFF,
 };
 static unsigned save_failed;
 
@@ -2139,9 +2192,9 @@ static bool settings_save(bool force)
     bool stalls = atomic_load(&stalls_on);
     int interlace = atomic_load(&interlace_mode);
 #if CONFIG_PCSX_GPU_APPROX
-    int approx = pcsx_control_gpu_approx();
+    int approx = pcsx_control_gpu_approx(), flat_diff = pcsx_control_gpu_approx_flat();
 #else
-    int approx = 0, approx_saved = 0;
+    int approx = 0, approx_saved = 0, flat_diff = 0, flat_diff_saved = 0;
 #endif
     unsigned slot = atomic_load(&state_slot);
     bool auto_save = atomic_load(&state_auto_save), auto_load = atomic_load(&state_auto_load);
@@ -2152,7 +2205,8 @@ static bool settings_save(bool force)
     saved = pad_upkeep(force);
 #endif
     if (frames == frames_saved && threshold == threshold_saved && stalls == stalls_saved
-            && interlace == interlace_saved && approx == approx_saved && slot == state_slot_saved
+            && interlace == interlace_saved && approx == approx_saved
+            && flat_diff == flat_diff_saved && slot == state_slot_saved
             && auto_save == auto_save_saved && auto_load == auto_load_saved
             && !(force && save_failed))
         return saved;
@@ -2189,6 +2243,12 @@ static bool settings_save(bool force)
     {
         saved &= save(SAVE_APPROX, "gpu_approx", approx_keys[approx]);
         approx_saved = approx;
+    }
+    if (save_due(flat_diff != flat_diff_saved, SAVE_FLAT_DIFF, force))
+    {
+        snprintf(text, sizeof(text), "%d", flat_diff);
+        saved &= save(SAVE_FLAT_DIFF, "gpu_flat_diff", text);
+        flat_diff_saved = flat_diff;
     }
 #endif
     if (save_due(slot != state_slot_saved, SAVE_SLOT, force))

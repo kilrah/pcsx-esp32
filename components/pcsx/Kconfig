@@ -145,7 +145,7 @@ config PCSX_GPU_APPROX_STEP_PLUS
         textures drawn 1:1 or larger along x).
 
 config PCSX_GPU_APPROX_FLAT
-    int "Largest vertex color spread of GPU Approx Flat (of 255)"
+    int "Flat Max Diff of GPU Approx Flat before a saved choice (of 255)"
     default 16
     range 0 255
     depends on PCSX_GPU_APPROX
@@ -156,7 +156,9 @@ config PCSX_GPU_APPROX_FLAT
         the flat path with the floor mean of the colors. The limit is on the
         input colors only: the mean can be up to about three quarters of it
         from a vertex color, and the drawn pixels can differ more after
-        lighting, dither and the flat path's own edges.
+        lighting, dither and the flat path's own edges. This is the value
+        before a saved choice: the menu item Flat Max Diff and the console
+        command 'flatdiff N' change it.
 
 config PCSX_RV32REC_CODE_KB
     int "RV32 recompiler code cache size (KiB)"

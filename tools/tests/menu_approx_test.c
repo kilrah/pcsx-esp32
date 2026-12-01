@@ -28,6 +28,9 @@ bool p4_setting_get(const char *key, char *value, size_t size)
 
 void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode) { approx_mode = mode; }
 enum pcsx_gpu_approx pcsx_control_gpu_approx(void) { return approx_mode; }
+static int flat_diff = 16;
+void pcsx_control_set_gpu_approx_flat(int max_diff) { flat_diff = max_diff; }
+int pcsx_control_gpu_approx_flat(void) { return flat_diff; }
 
 #include "p4_menu.c"
 

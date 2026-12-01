@@ -227,6 +227,26 @@ static void approx_command(const char *args)
         pcsx_control_set_gpu_approx((enum pcsx_gpu_approx)mode);
     ESP_LOGI(TAG, "GPU approx: %s", approx_keys[pcsx_control_gpu_approx()]);
 }
+
+/* "flatdiff": Flat Max Diff; "flatdiff N": a Gouraud polygon whose vertex
+   colors differ by at most N (0..255) in every channel is drawn flat in
+   the Flat modes (saved with the menu settings) */
+static void flatdiff_command(const char *args)
+{
+    if (args[0])
+    {
+        char *end;
+        long diff = strtol(args, &end, 10);
+        if (end == args || *end || diff < 0 || diff > 255)
+        {
+            ESP_LOGW(TAG, "Use flatdiff [0-255]");
+            return;
+        }
+        pcsx_control_set_gpu_approx_flat((int)diff);
+    }
+    ESP_LOGI(TAG, "Flat max diff: %d%s", pcsx_control_gpu_approx_flat(),
+            pcsx_control_gpu_approx() >= PCSX_GPU_APPROX_FLAT ? "" : " (Flat modes only)");
+}
 #endif
 
 #if CONFIG_PCSX_PACE_GPU_TUNE
@@ -320,6 +340,8 @@ static void command_line(const char *line)
 #if CONFIG_PCSX_GPU_APPROX
     else if (strncmp(line, "approx", 6) == 0 && (!line[6] || line[6] == ' '))
         approx_command(line[6] ? line + 7 : "");
+    else if (strncmp(line, "flatdiff", 8) == 0 && (!line[8] || line[8] == ' '))
+        flatdiff_command(line[8] ? line + 9 : "");
 #endif
 #if CONFIG_PCSX_PACE_GPU_TUNE
     else if (strncmp(line, "pace", 4) == 0 && (!line[4] || line[4] == ' '))

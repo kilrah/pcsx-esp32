@@ -101,7 +101,7 @@ tools/run-espemu.sh
 | `RV32REC_CODE_KB` | Dynamic recompiler code cache (KiB) | - | 8192 | 8192 | 8192 | 8192 |
 | `GPU_APPROX` | GPU Approx in the menu and console | off | on | on | on | on |
 | `GPU_APPROX_DEFAULT` | GPU Approx before a saved choice | - | Flat | Flat | Flat | Flat |
-| `GPU_APPROX_FLAT` | Flat vertex color spread limit (of 255) | - | 16 | 16 | 16 | 16 |
+| `GPU_APPROX_FLAT` | Flat Max Diff before a saved choice (of 255) | - | 16 | 16 | 16 | 16 |
 | `PACE_GPU` | Hold the emulator before a frame while the GPU limits the frame rate | - | off | off | on | off |
 | `FRAME_PACING` | Pace frames to the game's rate | off | on | on | on | on |
 | `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 | -1 | -1 |
@@ -135,7 +135,7 @@ tools/run-espemu.sh
   - Frameskip: Off, Auto or a fixed skip from 1 to 9.
 - GPU Approx:
   - Flat (default on the P4 boards): Gouraud polygons whose vertex colors
-    differ by at most the configured limit (16 of 255) use one shading color.
+    differ by at most Flat Max Diff (16 of 255) use one shading color.
   - Auto, Auto+ and Full use one texel per pixel pair. Auto applies at
     2x horizontal magnification or more, Auto+ at 1:1 or larger, and
     Full to all supported textured polygons.
@@ -147,7 +147,7 @@ tools/run-espemu.sh
   - `status`, `stop`, `resume`, `screenshot`.
   - `save [0-9|auto]`, `load [0-9|auto]`, `game FOLDER`, `measure WARMUP FRAMES`.
   - `volume +|-`, `mute on|off`.
-  - `approx`.
+  - `approx`, `flatdiff`.
 - Host tools in `tools/`: `p4-input.py`, `serial-pad`, `p4-state.py`,
   `p4-file.py`, `p4-screenshot.py`, `p4-measure.py`.
   See [P4 boards](docs/p4-boards.md).

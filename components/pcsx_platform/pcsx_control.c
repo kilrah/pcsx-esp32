@@ -202,6 +202,9 @@ EXT_RAM_BSS_ATTR int pcsx_gpu_approx_light;
 int pcsx_gpu_approx_flat;
 /* the menu's and console's choice; PSRAM, as it is read rarely */
 static EXT_RAM_BSS_ATTR int approx_mode;
+/* Flat Max Diff: the largest channel spread drawn flat in the Flat modes;
+   initialized data, so not in PSRAM (EXT_RAM_BSS_ATTR is zero-filled) */
+static int flat_max_diff = CONFIG_PCSX_GPU_APPROX_FLAT;
 
 /* The menu (frontend task) and the console set the mode: one setter at a
    time, so the four values are those of one mode. */
@@ -221,8 +224,7 @@ void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode)
     __atomic_store_n(&pcsx_gpu_approx_light,
             pairs == PCSX_GPU_APPROX_FULL || pairs == PCSX_GPU_APPROX_AUTO_PLUS, __ATOMIC_RELAXED);
     __atomic_store_n(&pcsx_gpu_approx, step, __ATOMIC_RELAXED);
-    __atomic_store_n(&pcsx_gpu_approx_flat, flat ? CONFIG_PCSX_GPU_APPROX_FLAT + 1 : 0,
-            __ATOMIC_RELAXED);
+    __atomic_store_n(&pcsx_gpu_approx_flat, flat ? flat_max_diff + 1 : 0, __ATOMIC_RELAXED);
     /* the mode shown is the one set last, after its values */
     __atomic_store_n(&approx_mode, mode, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&approx_lock);
@@ -231,6 +233,24 @@ void pcsx_control_set_gpu_approx(enum pcsx_gpu_approx mode)
 enum pcsx_gpu_approx pcsx_control_gpu_approx(void)
 {
     return (enum pcsx_gpu_approx)__atomic_load_n(&approx_mode, __ATOMIC_ACQUIRE);
+}
+
+void pcsx_control_set_gpu_approx_flat(int max_diff)
+{
+    max_diff = max_diff < 0 ? 0 : max_diff > 255 ? 255 : max_diff;
+    portENTER_CRITICAL(&approx_lock);
+    flat_max_diff = max_diff;
+    if (approx_mode >= PCSX_GPU_APPROX_FLAT)
+        __atomic_store_n(&pcsx_gpu_approx_flat, max_diff + 1, __ATOMIC_RELAXED);
+    portEXIT_CRITICAL(&approx_lock);
+}
+
+int pcsx_control_gpu_approx_flat(void)
+{
+    portENTER_CRITICAL(&approx_lock);
+    int max_diff = flat_max_diff;
+    portEXIT_CRITICAL(&approx_lock);
+    return max_diff;
 }
 #endif
 

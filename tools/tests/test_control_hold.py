@@ -32,6 +32,38 @@ HEADERS = {
 
 class ControlHoldTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
+    def test_gpu_approx_flat(self):
+        # GPU Approx modes and Flat Max Diff as the renderer reads them
+        headers = {**HEADERS,
+                   "sdkconfig.h": "#define CONFIG_PCSX_GPU_APPROX 1\n"
+                   "#define CONFIG_PCSX_GPU_APPROX_STEP 512\n"
+                   "#define CONFIG_PCSX_GPU_APPROX_STEP_PLUS 1024\n"
+                   "#define CONFIG_PCSX_GPU_APPROX_FLAT 16\n",
+                   "esp_attr.h": "#define EXT_RAM_BSS_ATTR\n",
+                   "freertos/FreeRTOS.h": HEADERS["freertos/FreeRTOS.h"]
+                   + "typedef int portMUX_TYPE;\n#define portMUX_INITIALIZER_UNLOCKED 0\n"
+                   "#define portENTER_CRITICAL(m) ((void)(m))\n"
+                   "#define portEXIT_CRITICAL(m) ((void)(m))\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in headers.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text("#pragma once\n" + text)
+            binary = root / "control_approx_test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-parameter", "-fsanitize=address,undefined", "-g",
+                "-I" + str(root),
+                "-I" + str(REPO / "components/pcsx_platform"),
+                "-I" + str(REPO / "components/pcsx_platform/include"),
+                str(REPO / "tools/tests/control_approx_test.c"), "-o", str(binary),
+            ], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("control approx OK", result.stdout)
+
+    @unittest.skipUnless(shutil.which("cc"), "Host C compiler required")
     def test_hold(self):
         for sanitizer in ("address,undefined", "thread"):
             with self.subTest(sanitizer=sanitizer), tempfile.TemporaryDirectory() as directory:

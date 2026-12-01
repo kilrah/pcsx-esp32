@@ -296,6 +296,9 @@ esptool --chip esp32p4 -p PORT write-flash \
   - `approx`, `approx off|auto|auto+|full|flat|auto+flat|full+flat` (with
     `CONFIG_PCSX_GPU_APPROX`): print or change GPU Approx, as
     `GPU approx: auto`; saved as the menu choice.
+  - `flatdiff`, `flatdiff N` (0-255, with `CONFIG_PCSX_GPU_APPROX`): print
+    or change Flat Max Diff, as `Flat max diff: 16`; saved as the menu
+    choice.
   - `audio`, `audio on`, `audio off`, `audio stretch wsola|rate|off`: print
     or change the speaker state and the stretch, as `Audio: on, stretch
     wsola`. A change drops queued sound.
@@ -419,11 +422,16 @@ build/serial-pad/serial-pad PORT [--reset] [--slot 0-9] [--baud RATE]
     drawn 1:1 or smaller there stay as they are. Auto+: as Full where a
     texture is drawn 1:1 or larger (`CONFIG_PCSX_GPU_APPROX_STEP_PLUS`
     1024). Flat (alone, or with Auto+ or Full): a Gouraud polygon, untextured
-    or with a lit texture, whose vertex colors differ by at most
-    `CONFIG_PCSX_GPU_APPROX_FLAT` (16 of 255) in every channel takes the
-    flat path with the mean color; the limit is on the input colors, and
-    the pixels covered are those of the flat path;
-    `gpu_approx=off|auto|auto+|full|flat|auto+flat|full+flat`. Virtual Pad
+    or with a lit texture, whose vertex colors differ by at most Flat Max
+    Diff in every channel takes the flat path with the mean color; the
+    limit is on the input colors, and the pixels covered are those of the
+    flat path;
+    `gpu_approx=off|auto|auto+|full|flat|auto+flat|full+flat`. Flat Max
+    Diff 8, 16, 24, 32, 48 or 64 (of 255; the console sets any value 0-255):
+    a Gouraud polygon whose vertex colors differ by at most this in every
+    channel is drawn flat in the Flat modes; shown dim with "(Flat only)" in
+    the other modes; before a saved choice `CONFIG_PCSX_GPU_APPROX_FLAT`
+    (16); `gpu_flat_diff=N`. Virtual Pad
     On or Off (default) and Pad Opacity 25% (default), 50% or 100%, with a
     touch panel (OSPTEK P4C5); `virtual_pad=off|on`,
     `virtual_pad_opacity=25|50|100`. Auto Save On (default) or Off and

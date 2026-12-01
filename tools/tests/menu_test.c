@@ -117,7 +117,7 @@ void pcsx_profile_disturb(enum pcsx_profile_disturbance event)
    the state choices */
 static char setting_frameskip[16], setting_threshold[16], setting_stalls[16],
         setting_interlace[16], setting_slot[16], setting_auto_save[16], setting_auto_load[16],
-        setting_approx[16];
+        setting_approx[16], setting_flat_diff[16];
 static unsigned setting_writes;
 static bool setting_fails;
 
@@ -130,7 +130,8 @@ static char *setting(const char *key)
             : !strcmp(key, "state_slot") ? setting_slot
             : !strcmp(key, "state_auto_save") ? setting_auto_save
             : !strcmp(key, "state_auto_load") ? setting_auto_load
-            : !strcmp(key, "gpu_approx") ? setting_approx : NULL;
+            : !strcmp(key, "gpu_approx") ? setting_approx
+            : !strcmp(key, "gpu_flat_diff") ? setting_flat_diff : NULL;
 }
 
 bool p4_setting_get(const char *key, char *value, size_t size)
@@ -357,15 +358,28 @@ enum pcsx_gpu_approx pcsx_control_gpu_approx(void)
 {
     return approx_mode;
 }
+
+/* and its Flat Max Diff, clamped to 0..255 as there */
+static int flat_diff = 16;
+
+void pcsx_control_set_gpu_approx_flat(int max_diff)
+{
+    flat_diff = max_diff < 0 ? 0 : max_diff > 255 ? 255 : max_diff;
+}
+
+int pcsx_control_gpu_approx_flat(void)
+{
+    return flat_diff;
+}
 #endif
 
 #include "p4_menu.c"
 
 /* Auto Save and Auto Load on the settings page with CONFIG_PCSX_STATE_AUTO */
 #define AUTO_ROWS (STATE_AUTO ? 2 : 0)
-/* GPU Approx after Interlace with CONFIG_PCSX_GPU_APPROX */
+/* GPU Approx and Flat Max Diff after Interlace with CONFIG_PCSX_GPU_APPROX */
 #if CONFIG_PCSX_GPU_APPROX
-#define APPROX_ROWS 1
+#define APPROX_ROWS 2
 #else
 #define APPROX_ROWS 0
 #endif
@@ -727,13 +741,13 @@ static void test_state_auto(void)
     if (STATE_AUTO)
     {
         go_to(ITEM_AUTO_SAVE);
-        int y = MENU_LIST_Y + menu.cursor * 16;
+        int y = MENU_LIST_Y + (menu.cursor - menu.top) * 16;
         assert(text_at(MENU_TEXT_X, y, "Auto Save", P4_UI_COLOR_TEXT));
         assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< On >", P4_UI_COLOR_TEXT));
         press(PCSX_SERIAL_RIGHT);
         assert(text_at(MENU_WIDE_RIGHT - 7 * 7, y, "< Off >", P4_UI_COLOR_TEXT));
         go_to(ITEM_AUTO_LOAD);
-        y = MENU_LIST_Y + menu.cursor * 16;
+        y = MENU_LIST_Y + (menu.cursor - menu.top) * 16;
         assert(text_at(MENU_TEXT_X, y, "Auto Load", P4_UI_COLOR_TEXT));
         assert(text_at(MENU_WIDE_RIGHT - 7 * 7, y, "< Off >", P4_UI_COLOR_TEXT));
         press(PCSX_SERIAL_LEFT);
@@ -1014,7 +1028,7 @@ static void test_stalls(void)
     press(PCSX_SERIAL_A);
     go_to(ITEM_STALLS);
     assert(menu.items[menu.rows - 2 - AUTO_ROWS - APPROX_ROWS] == ITEM_STALLS);
-    int y = MENU_LIST_Y + menu.cursor * 16;
+    int y = MENU_LIST_Y + (menu.cursor - menu.top) * 16;
     assert(text_at(MENU_TEXT_X, y, "CPU Stalls", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< On >", P4_UI_COLOR_TEXT));
     /* Left and Right both toggle. */
@@ -1077,8 +1091,9 @@ static void test_approx(void)
     go_to(ITEM_SETTINGS);
     press(PCSX_SERIAL_A);
     go_to(ITEM_APPROX);
-    assert(menu.items[menu.rows - 1 - AUTO_ROWS] == ITEM_APPROX);
-    int y = MENU_LIST_Y + menu.cursor * 16;
+    assert(menu.items[menu.rows - APPROX_ROWS - AUTO_ROWS] == ITEM_APPROX);
+    assert(menu.items[menu.rows - 1 - AUTO_ROWS] == ITEM_FLAT_DIFF);
+    int y = MENU_LIST_Y + (menu.cursor - menu.top) * 16;
     assert(text_at(MENU_TEXT_X, y, "GPU Approx", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 7 * 7, y, "< Off >", P4_UI_COLOR_TEXT));
     press(PCSX_SERIAL_RIGHT);
@@ -1151,6 +1166,82 @@ static void test_approx(void)
     setting_approx[0] = '\0';
     p4_menu_init();
 }
+
+/* Flat Max Diff: dim with "(Flat only)" outside the Flat modes, steps 8,
+   16, 24, 32, 48 and 64 staying at the ends, the console's values moved to
+   the next step, saved as a number, read back at boot when 0..255 */
+static void test_flat_diff(void)
+{
+    setting_flat_diff[0] = '\0';
+    setting_approx[0] = '\0';
+    flat_diff = 16;
+    p4_menu_init();
+    assert(pcsx_control_gpu_approx_flat() == 16);
+
+    open();
+    go_to(ITEM_SETTINGS);
+    press(PCSX_SERIAL_A);
+    go_to(ITEM_FLAT_DIFF);
+    int y = MENU_LIST_Y + (menu.cursor - menu.top) * 16;
+    assert(text_at(MENU_TEXT_X, y, "Flat Max Diff", P4_UI_COLOR_TEXT));
+    assert(text_at(MENU_WIDE_RIGHT - 18 * 7, y, "< 16 > (Flat only)", P4_UI_COLOR_DIM));
+    press(PCSX_SERIAL_RIGHT);
+    assert(flat_diff == 24);
+    approx_mode = PCSX_GPU_APPROX_FLAT;
+    press(PCSX_SERIAL_RIGHT);
+    assert(flat_diff == 32);
+    assert(text_at(MENU_WIDE_RIGHT - 6 * 7, y, "< 32 >", P4_UI_COLOR_TEXT));
+    static const int up[] = {48, 64, 64};
+    for (unsigned i = 0; i < sizeof(up) / sizeof(up[0]); i++)
+    {
+        press(PCSX_SERIAL_RIGHT);
+        assert(flat_diff == up[i]);
+    }
+    static const int down[] = {48, 32, 24, 16, 8, 8};
+    for (unsigned i = 0; i < sizeof(down) / sizeof(down[0]); i++)
+    {
+        press(PCSX_SERIAL_LEFT);
+        assert(flat_diff == down[i]);
+    }
+    pcsx_control_set_gpu_approx_flat(20);
+    press(PCSX_SERIAL_RIGHT);
+    assert(flat_diff == 24);
+    pcsx_control_set_gpu_approx_flat(20);
+    press(PCSX_SERIAL_LEFT);
+    assert(flat_diff == 16);
+    pcsx_control_set_gpu_approx_flat(200);
+    press(PCSX_SERIAL_LEFT);
+    assert(flat_diff == 64);
+    press(PCSX_SERIAL_B);
+    p4_menu_close();
+
+    setting_writes = 0;
+    assert(p4_menu_settings_save());
+    assert(setting_writes == 2 && !strcmp(setting_flat_diff, "64") && !strcmp(setting_approx, "flat"));
+    p4_menu_upkeep();
+    assert(setting_writes == 2);
+
+    static const struct
+    {
+        const char *text;
+        int diff;
+    } boot[] = {{"24", 24}, {"0", 0}, {"255", 255}, {"256", 7}, {"-1", 7}, {"12x", 7}, {"", 7}};
+    for (unsigned i = 0; i < sizeof(boot) / sizeof(boot[0]); i++)
+    {
+        snprintf(setting_flat_diff, sizeof(setting_flat_diff), "%s", boot[i].text);
+        flat_diff = 7;
+        setting_writes = 0;
+        p4_menu_init();
+        assert(pcsx_control_gpu_approx_flat() == boot[i].diff);
+        p4_menu_upkeep();
+        assert(!setting_writes);
+    }
+    setting_flat_diff[0] = '\0';
+    setting_approx[0] = '\0';
+    flat_diff = 16;
+    approx_mode = PCSX_GPU_APPROX_OFF;
+    p4_menu_init();
+}
 #endif
 
 #if CONFIG_PCSX_GPU_APPROX_DEFAULT_FLAT
@@ -1203,7 +1294,7 @@ static void test_interlace(void)
     press(PCSX_SERIAL_A);
     go_to(ITEM_INTERLACE);
     assert(menu.items[menu.rows - 1 - AUTO_ROWS - APPROX_ROWS] == ITEM_INTERLACE);
-    int y = MENU_LIST_Y + menu.cursor * 16;
+    int y = MENU_LIST_Y + (menu.cursor - menu.top) * 16;
     assert(text_at(MENU_TEXT_X, y, "Interlace", P4_UI_COLOR_TEXT));
     assert(text_at(MENU_WIDE_RIGHT - 11 * 7, y, "< Discard >", P4_UI_COLOR_TEXT));
     press(PCSX_SERIAL_RIGHT);
@@ -1552,8 +1643,10 @@ int main(void)
 #if CONFIG_PCSX_GPU_APPROX_DEFAULT_FLAT
     test_approx_default();
     (void)test_approx;
+    (void)test_flat_diff;
 #elif CONFIG_PCSX_GPU_APPROX
     test_approx();
+    test_flat_diff();
 #endif
     test_game_list();
     test_select_start();
