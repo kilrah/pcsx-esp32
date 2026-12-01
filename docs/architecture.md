@@ -14,7 +14,11 @@
 - `components/p4_usb_pad/` uses `usb` 1.5.0 from the component manager and
   ESP-IDF Bluedroid. The HID descriptor parser in
   `third_party/hid_report_parser/` is MIT.
-- Each P4 board implements `p4_board.h`. `boards/wt9234/` builds the P4
+- Each P4 board implements `p4_board.h`. A board with a MIPI DSI panel uses
+  `components/p4_dsi/`: it sets the panel's native size and its turn to the
+  shown landscape picture (`PCSX_DSI_NATIVE_WIDTH`, `PCSX_DSI_NATIVE_HEIGHT`,
+  `PCSX_DSI_ROTATION`: 0, 90, 180 or 270) and provides `p4_dsi_panel`
+  (timing, initialization, power and backlight) and `p4_dsi_touch_chip`. `boards/wt9234/` builds the P4
   Nano sources with fixed pins and console.
 
 ## Tasks and MDEC decoding

@@ -14,8 +14,9 @@
 #include "p4_font.h"
 #include "p4_virtual_pad.h"
 #include "pcsx_serial_protocol.h"
-#include "p4c5_overlay.h"
-#include "p4c5_pad.h"
+#include "p4_dsi_native.h"
+#include "p4_dsi_overlay.h"
+#include "p4_dsi_pad.h"
 
 #define BUTTON(name) PCSX_SERIAL_##name
 #define FACE_R P4_PAD_FACE_ART_RADIUS
@@ -32,6 +33,26 @@ static const struct p4_pad_rect s_strip_rects[STRIPS] = {
     [STRIP_RIGHT] = {568, 0, 232, 464},
     [STRIP_MENU] = {358, 0, 84, 52},
 };
+/* The pad is laid out for an 800x480 panel. On a larger one the left
+   column keeps to the left edge, the right one to the right edge and MENU
+   to the middle, all of it to the middle rows. */
+#define PAD_W 800
+#define PAD_H 480
+_Static_assert(LCD_WIDTH >= PAD_W && LCD_HEIGHT >= PAD_H, "the pad fits the panel");
+static const unsigned s_strip_dx[STRIPS] = {
+    [STRIP_LEFT] = 0,
+    [STRIP_RIGHT] = LCD_WIDTH - PAD_W,
+    [STRIP_MENU] = (LCD_WIDTH - PAD_W) / 2,
+};
+#define PAD_DY ((LCD_HEIGHT - PAD_H) / 2)
+
+/* A strip's rectangle on the shown panel */
+static struct rect strip_shown(unsigned strip)
+{
+    const struct p4_pad_rect *r = &s_strip_rects[strip];
+
+    return (struct rect){r->x + s_strip_dx[strip], r->y + PAD_DY, r->width, r->height};
+}
 static uint32_t *s_small, *s_strips[STRIPS];
 static uint32_t s_masks[P4_PAD_REGIONS];
 /* The small picture changed since the strips were scaled */
@@ -51,7 +72,7 @@ struct source_part
 };
 static struct source_entry
 {
-    struct p4c5_pad_map map;
+    struct p4_dsi_pad_map map;
     unsigned version;
     struct source_part parts[STRIPS];
 } s_source[SOURCE_ENTRIES];
@@ -181,12 +202,12 @@ static void pad_build(unsigned region, uint32_t mask)
 }
 
 /* The small picture and the strips */
-size_t p4c5_pad_bytes(void)
+size_t p4_dsi_pad_bytes(void)
 {
-    size_t bytes = P4C5_PAD_BYTES((size_t)SMALL_W * SMALL_H * sizeof(uint32_t));
+    size_t bytes = P4_DSI_PAD_BYTES((size_t)SMALL_W * SMALL_H * sizeof(uint32_t));
 
     for (unsigned i = 0; i < STRIPS; i++)
-        bytes += P4C5_PAD_BYTES((size_t)s_strip_rects[i].width * s_strip_rects[i].height
+        bytes += P4_DSI_PAD_BYTES((size_t)s_strip_rects[i].width * s_strip_rects[i].height
                 * sizeof(uint32_t));
     return bytes;
 }
@@ -195,7 +216,7 @@ static esp_err_t pad_prepare(void)
 {
     size_t small = (size_t)SMALL_W * SMALL_H * sizeof(uint32_t);
 
-    s_small = heap_caps_aligned_alloc(P4C5_PAD_ALIGN, P4C5_PAD_BYTES(small),
+    s_small = heap_caps_aligned_alloc(P4_DSI_PAD_ALIGN, P4_DSI_PAD_BYTES(small),
             MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
     if (!s_small)
         return ESP_ERR_NO_MEM;
@@ -204,7 +225,7 @@ static esp_err_t pad_prepare(void)
     for (unsigned i = 0; i < STRIPS; i++)
     {
         size_t bytes = (size_t)s_strip_rects[i].width * s_strip_rects[i].height * sizeof(uint32_t);
-        s_strips[i] = heap_caps_aligned_alloc(P4C5_PAD_ALIGN, P4C5_PAD_BYTES(bytes),
+        s_strips[i] = heap_caps_aligned_alloc(P4_DSI_PAD_ALIGN, P4_DSI_PAD_BYTES(bytes),
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
         if (!s_strips[i])
             return ESP_ERR_NO_MEM;
@@ -282,30 +303,26 @@ static void pad_update(unsigned region, uint32_t mask)
 static esp_err_t pad_blend(uint16_t *frame, unsigned strip, unsigned opacity,
         unsigned x0, unsigned x1, unsigned y0, unsigned y1)
 {
-    const struct p4_pad_rect *r = &s_strip_rects[strip];
-#if CONFIG_PCSX_LCD_ROTATE_180
-    unsigned x = 480 - r->y - r->height, y = r->x;
-#else
-    unsigned x = r->y, y = 800 - r->x - r->width;
-#endif
+    struct rect n = native_rect(strip_shown(strip));
+    unsigned x = n.x, y = n.y;
     unsigned top = y < y0 ? y0 : y;
-    unsigned bottom = y + r->width > y1 ? y1 : y + r->width;
+    unsigned bottom = y + n.h > y1 ? y1 : y + n.h;
     unsigned left = x < x0 ? x0 : x;
-    unsigned right = x + r->height > x1 ? x1 : x + r->height;
+    unsigned right = x + n.w > x1 ? x1 : x + n.w;
 
     if (top >= bottom || left >= right)
         return ESP_OK;
-    const struct p4c5_overlay_crop crop = {
-        s_strips[strip], r->height, r->width, left - x, top - y,
+    const struct p4_dsi_overlay_crop crop = {
+        s_strips[strip], n.w, n.h, left - x, top - y,
     };
-    return p4c5_lcd_blend_crop(frame, &crop, right - left, bottom - top, left, top, opacity);
+    return p4_dsi_lcd_blend_crop(frame, &crop, right - left, bottom - top, left, top, opacity);
 }
 
 static void shutdown_locked(void);
 static esp_err_t draw_locked(uint16_t *frame, unsigned opacity,
         unsigned x0, unsigned x1, unsigned y0, unsigned y1);
 
-void p4c5_pad_init(void)
+void p4_dsi_pad_init(void)
 {
     if (!s_lock)
         s_lock = xSemaphoreCreateMutex();
@@ -335,7 +352,7 @@ static esp_err_t pad_ready(uint32_t state)
 
 /* The parts of entry e for map m: each strip over the game, sampled from the
    small picture at the centers of the shown pixels each source pixel fills */
-static esp_err_t source_build(struct source_entry *e, const struct p4c5_pad_map *m)
+static esp_err_t source_build(struct source_entry *e, const struct p4_dsi_pad_map *m)
 {
     unsigned gx0 = m->out_x, gx1 = m->out_x + m->in_w * m->scale_x / 16;
     unsigned gy0 = m->out_y, gy1 = m->out_y + m->in_h * m->scale_y / 16;
@@ -343,9 +360,9 @@ static esp_err_t source_build(struct source_entry *e, const struct p4c5_pad_map 
     for (unsigned i = 0; i < STRIPS; i++)
     {
         struct source_part *p = &e->parts[i];
-        const struct p4_pad_rect *r = &s_strip_rects[i];
-        unsigned x0 = r->x > gx0 ? r->x : gx0, x1 = r->x + r->width < gx1 ? r->x + r->width : gx1;
-        unsigned y0 = r->y > gy0 ? r->y : gy0, y1 = r->y + r->height < gy1 ? r->y + r->height : gy1;
+        struct rect r = strip_shown(i);
+        unsigned x0 = r.x > gx0 ? r.x : gx0, x1 = r.x + r.w < gx1 ? r.x + r.w : gx1;
+        unsigned y0 = r.y > gy0 ? r.y : gy0, y1 = r.y + r.h < gy1 ? r.y + r.h : gy1;
 
         heap_caps_free(p->pixels);
         *p = (struct source_part){0};
@@ -361,8 +378,8 @@ static esp_err_t source_build(struct source_entry *e, const struct p4c5_pad_map 
             sy1 = m->in_y + m->in_h;
         p->w = sx1 - p->x;
         p->h = sy1 - p->y;
-        p->pixels = heap_caps_aligned_alloc(P4C5_PAD_ALIGN,
-                P4C5_PAD_BYTES((size_t)p->w * p->h * sizeof(uint32_t)),
+        p->pixels = heap_caps_aligned_alloc(P4_DSI_PAD_ALIGN,
+                P4_DSI_PAD_BYTES((size_t)p->w * p->h * sizeof(uint32_t)),
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
         if (!p->pixels)
         {
@@ -374,9 +391,10 @@ static esp_err_t source_build(struct source_entry *e, const struct p4c5_pad_map 
             {
                 unsigned sx = m->out_x + ((p->x + x - m->in_x) * 2 + 1) * m->scale_x / 32;
                 unsigned sy = m->out_y + ((p->y + y - m->in_y) * 2 + 1) * m->scale_y / 32;
-                bool inside = sx >= r->x && sx < r->x + r->width && sy >= r->y &&
-                        sy < r->y + r->height;
-                p->pixels[y * p->w + x] = inside ? s_small[sy / 2 * SMALL_W + sx / 2] : 0;
+                bool inside = sx >= r.x && sx < r.x + r.w && sy >= r.y && sy < r.y + r.h;
+                /* The small picture is in pad pixels */
+                p->pixels[y * p->w + x] = inside ? s_small[(sy - PAD_DY) / 2 * SMALL_W
+                        + (sx - s_strip_dx[i]) / 2] : 0;
             }
     }
     e->map = *m;
@@ -384,8 +402,8 @@ static esp_err_t source_build(struct source_entry *e, const struct p4c5_pad_map 
     return ESP_OK;
 }
 
-esp_err_t p4c5_pad_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
-        const struct p4c5_pad_map *map, uint32_t state, unsigned opacity)
+esp_err_t p4_dsi_pad_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
+        const struct p4_dsi_pad_map *map, uint32_t state, unsigned opacity)
 {
     if (!(state & P4_VIRTUAL_PAD_VISIBLE))
         return ESP_OK;
@@ -411,15 +429,15 @@ esp_err_t p4c5_pad_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_
         const struct source_part *p = &e->parts[i];
         if (!p->w)
             continue;
-        const struct p4c5_overlay_crop crop = {p->pixels, p->w, p->h, 0, 0};
-        result = p4c5_lcd_blend_source(frame, pic_w, pic_h, bytes, &crop, p->w, p->h, p->x, p->y,
+        const struct p4_dsi_overlay_crop crop = {p->pixels, p->w, p->h, 0, 0};
+        result = p4_dsi_lcd_blend_source(frame, pic_w, pic_h, bytes, &crop, p->w, p->h, p->x, p->y,
                 opacity);
     }
     xSemaphoreGive(s_lock);
     return result;
 }
 
-esp_err_t p4c5_pad_draw(uint16_t *frame, uint32_t state, unsigned opacity,
+esp_err_t p4_dsi_pad_draw(uint16_t *frame, uint32_t state, unsigned opacity,
         unsigned x0, unsigned x1, unsigned y0, unsigned y1)
 {
     if (!(state & P4_VIRTUAL_PAD_VISIBLE))
@@ -438,7 +456,7 @@ static esp_err_t draw_locked(uint16_t *frame, unsigned opacity,
 {
     for (unsigned strip = 0; s_dirty && strip < STRIPS; strip++)
     {
-        esp_err_t result = p4c5_lcd_pad_scale(s_small, SMALL_W, SMALL_H, &s_strip_rects[strip],
+        esp_err_t result = p4_dsi_lcd_pad_scale(s_small, SMALL_W, SMALL_H, &s_strip_rects[strip],
                 s_strips[strip]);
         if (result != ESP_OK)
             return result;
@@ -453,12 +471,49 @@ static esp_err_t draw_locked(uint16_t *frame, unsigned opacity,
     return ESP_OK;
 }
 
-unsigned p4c5_pad_opacity(void)
+void p4_dsi_pad_touch(struct p4_touch_contact *contacts, bool visible)
+{
+#if LCD_WIDTH != PAD_W || LCD_HEIGHT != PAD_H
+    /* Hidden, the shown positions stay (the double tap compares them). */
+    if (!visible)
+        return;
+    for (unsigned i = 0; i < P4_TOUCH_CONTACTS; i++)
+    {
+        struct p4_touch_contact *c = &contacts[i];
+        int strip = -1;
+
+        if (!c->down)
+            continue;
+        for (unsigned s = 0; s < STRIPS && strip < 0; s++)
+        {
+            struct rect r = strip_shown(s);
+            if (c->x >= r.x && c->x < r.x + r.w && c->y >= r.y && c->y < r.y + r.h)
+                strip = s;
+        }
+        /* Outside the strips: a pad pixel without a button, away from the
+           D-pad and the face buttons */
+        if (strip < 0)
+        {
+            c->x = PAD_W / 2;
+            c->y = PAD_H / 2;
+            continue;
+        }
+        c->x -= s_strip_dx[strip];
+        c->y -= PAD_DY;
+    }
+#else
+    /* The panel is the pad's: as shown */
+    (void)contacts;
+    (void)visible;
+#endif
+}
+
+unsigned p4_dsi_pad_opacity(void)
 {
     return atomic_load_explicit(&s_opacity, memory_order_relaxed);
 }
 
-void p4c5_pad_set_opacity(unsigned percent, void (*changed)(void))
+void p4_dsi_pad_set_opacity(unsigned percent, void (*changed)(void))
 {
     if (percent != 25 && percent != 50 && percent != 100)
         return;
@@ -467,7 +522,7 @@ void p4c5_pad_set_opacity(unsigned percent, void (*changed)(void))
         changed();
 }
 
-void p4c5_pad_shutdown(void)
+void p4_dsi_pad_shutdown(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     shutdown_locked();

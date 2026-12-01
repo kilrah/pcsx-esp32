@@ -1,0 +1,18 @@
+config PCSX_P4_DSI
+    bool
+    help
+        Selected by boards with a MIPI DSI panel and a touch virtual pad.
+        The board sets PCSX_DSI_NATIVE_WIDTH, PCSX_DSI_NATIVE_HEIGHT and
+        PCSX_DSI_ROTATION and provides p4_dsi_panel and p4_dsi_touch_chip.
+
+menu "PCSX DSI panel"
+    depends on PCSX_P4_DSI
+
+config PCSX_P4_TOUCH_LOG
+    bool "Log touch statistics"
+    default n
+    help
+        Logs touch reads, errors, the longest read, contacts, INT edges and
+        the task stack every 10 s.
+
+endmenu

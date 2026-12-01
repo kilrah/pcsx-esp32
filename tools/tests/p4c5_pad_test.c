@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "p4c5_pad.c"
+#include "p4_dsi_pad.c"
 
 int mock_mutex;
 void mock_before_take(void)
@@ -35,8 +35,8 @@ static unsigned blends, scales;
 struct source_blend { unsigned x, y, w, h; const uint32_t *pixels; };
 static struct source_blend source_blends[8];
 static unsigned source_count;
-esp_err_t p4c5_lcd_blend_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
-        const struct p4c5_overlay_crop *crop, unsigned width, unsigned height, unsigned x,
+esp_err_t p4_dsi_lcd_blend_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
+        const struct p4_dsi_overlay_crop *crop, unsigned width, unsigned height, unsigned x,
         unsigned y, unsigned opacity)
 {
     if (source_count < 8)
@@ -46,7 +46,7 @@ esp_err_t p4c5_lcd_blend_source(uint16_t *frame, unsigned pic_w, unsigned pic_h,
     assert(x + width <= pic_w && y + height <= pic_h && (size_t)pic_w * pic_h * 2 <= bytes);
     return ESP_OK;
 }
-esp_err_t p4c5_lcd_pad_scale(const uint32_t *small, unsigned small_w, unsigned small_h,
+esp_err_t p4_dsi_lcd_pad_scale(const uint32_t *small, unsigned small_w, unsigned small_h,
         const struct p4_pad_rect *r, uint32_t *strip)
 {
     assert(small_w == SMALL_W && small_h == SMALL_H);
@@ -55,7 +55,7 @@ esp_err_t p4c5_lcd_pad_scale(const uint32_t *small, unsigned small_w, unsigned s
     scales++;
     return ESP_OK;
 }
-esp_err_t p4c5_lcd_blend_crop(uint16_t *frame, const struct p4c5_overlay_crop *crop,
+esp_err_t p4_dsi_lcd_blend_crop(uint16_t *frame, const struct p4_dsi_overlay_crop *crop,
         unsigned width, unsigned height, unsigned x, unsigned y, unsigned opacity)
 {
     assert(crop->x + width <= crop->pitch && crop->y + height <= crop->rows);
@@ -92,7 +92,7 @@ int main(void)
     static uint32_t masks[64];
     unsigned checked = 0;
 
-    p4c5_pad_init();
+    p4_dsi_pad_init();
     assert(pad_prepare() == ESP_OK);
     for (unsigned region = 0; region < P4_PAD_REGIONS; region++)
     {
@@ -125,19 +125,19 @@ int main(void)
     /* one blend per strip, whole panel and the 640 x 480 game area of the rotated panel */
     static uint16_t frame[480 * 800];
     blends = scales = 0;
-    assert(p4c5_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE, 25, 0, 480, 0, 800) == ESP_OK);
+    assert(p4_dsi_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE, 25, 0, 480, 0, 800) == ESP_OK);
     assert(blends == STRIPS && scales == STRIPS);
     blends = scales = 0;
-    assert(p4c5_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE, 25, 0, 480, 80, 720) == ESP_OK);
+    assert(p4_dsi_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE, 25, 0, 480, 80, 720) == ESP_OK);
     assert(blends == STRIPS && scales == 0);
-    assert(p4c5_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE | BUTTON(START), 25, 0, 480, 80, 720) == ESP_OK);
+    assert(p4_dsi_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE | BUTTON(START), 25, 0, 480, 80, 720) == ESP_OK);
     assert(scales == STRIPS);
     /* A 320x240 source shown 2x at x 80: each strip over the game at the
        source size, sampled from the small picture; kept until the pad changes */
     static uint16_t source[320 * 240];
-    const struct p4c5_pad_map map = {0, 0, 320, 240, 80, 0, 32, 32};
+    const struct p4_dsi_pad_map map = {0, 0, 320, 240, 80, 0, 32, 32};
     source_count = 0;
-    assert(p4c5_pad_source(source, 320, 240, sizeof(source), &map, P4_VIRTUAL_PAD_VISIBLE, 25)
+    assert(p4_dsi_pad_source(source, 320, 240, sizeof(source), &map, P4_VIRTUAL_PAD_VISIBLE, 25)
             == ESP_OK);
     assert(source_count == STRIPS);
     /* left: shown x 80..216, y 0..454 -> source 0..68, 0..227; right: 568..720 ->
@@ -151,15 +151,15 @@ int main(void)
             assert(source_blends[0].pixels[y * 68 + x] == s_small[y * SMALL_W + 40 + x]);
     const uint32_t *kept = source_blends[0].pixels;
     source_count = 0;
-    assert(p4c5_pad_source(source, 320, 240, sizeof(source), &map, P4_VIRTUAL_PAD_VISIBLE, 25)
+    assert(p4_dsi_pad_source(source, 320, 240, sizeof(source), &map, P4_VIRTUAL_PAD_VISIBLE, 25)
             == ESP_OK);
     assert(source_count == STRIPS && source_blends[0].pixels == kept);
     /* A press makes them again */
     source_count = 0;
-    assert(p4c5_pad_source(source, 320, 240, sizeof(source), &map,
+    assert(p4_dsi_pad_source(source, 320, 240, sizeof(source), &map,
             P4_VIRTUAL_PAD_VISIBLE | BUTTON(SELECT), 25) == ESP_OK);
     assert(source_count == STRIPS);
-    p4c5_pad_shutdown();
+    p4_dsi_pad_shutdown();
     for (unsigned i = 0; i < STRIPS; i++)
         assert(!s_strips[i]);
     assert(!s_small);

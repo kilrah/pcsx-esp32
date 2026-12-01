@@ -14,7 +14,9 @@ REPO = Path(__file__).resolve().parents[2]
 
 HEADERS = dict(NANO_HEADERS)
 HEADERS.update({
-    "sdkconfig.h": "#define CONFIG_PCSX_P4_OSD 1\n#define CONFIG_PCSX_GPU_THREAD_VOUT 1\n",
+    "sdkconfig.h": "#define CONFIG_PCSX_P4_OSD 1\n#define CONFIG_PCSX_GPU_THREAD_VOUT 1\n"
+        "",
+    "driver/i2c_master.h": "typedef struct i2c_dev *i2c_master_dev_handle_t;\n",
     "esp_cache.h": "#include <stddef.h>\n#define ESP_CACHE_MSYNC_FLAG_DIR_C2M 1\n"
         "#define ESP_CACHE_MSYNC_FLAG_DIR_M2C 2\n#define ESP_CACHE_MSYNC_FLAG_INVALIDATE 4\n"
         "static inline int esp_cache_msync(void *p, size_t n, int f) { return 0; }\n",
@@ -91,6 +93,7 @@ HEADERS["freertos/task.h"] = ("typedef void *TaskHandle_t;\n"
 HEADERS["driver/ppa.h"] = HEADERS["driver/ppa.h"].replace(
     "#define PPA_SRM_ROTATION_ANGLE_0 0\n",
     "#define PPA_SRM_ROTATION_ANGLE_0 0\n#define PPA_SRM_ROTATION_ANGLE_90 1\n"
+    "#define PPA_SRM_ROTATION_ANGLE_180 2\n"
     "#define PPA_SRM_ROTATION_ANGLE_270 3\n#define PPA_BLEND_COLOR_MODE_ARGB8888 1\n"
     "#define PPA_ALPHA_NO_CHANGE 0\n#define PPA_ALPHA_SCALE 2\n").replace(
     "uint32_t fg_alpha_fix_val;", "uint32_t fg_alpha_fix_val; float fg_alpha_scale_ratio;")
@@ -103,8 +106,17 @@ HEADERS["esp_heap_caps.h"] += ("static inline void *heap_caps_aligned_alloc(size
 class P4c5LcdTest(unittest.TestCase):
     def test_geometry_buffers_strips_and_captures(self):
         # Also without the status bars
-        for rotate, osd in ((False, True), (True, True), (False, False), (True, False)):
-            with self.subTest(rotate_180=rotate, osd=osd), \
+        # The P4C5 (480x800 turned by 90, or 270 with LCD_ROTATE_180) and a
+        # landscape 800x480 panel at 0 and 180 with the same shown picture
+        # and the Waveshare 7B (1024x600 at 0 or 180), and a timing of
+        # another size, refused at init
+        cases = [(rotation, osd, wide, 0) for rotation in (90, 270, 0, 180)
+                 for osd in (True, False) for wide in (False, True)
+                 if not wide or rotation in (0, 180)]
+        cases.append((90, True, False, 2))
+        for rotation, osd, wide, short in cases:
+            rotate = rotation == 270
+            with self.subTest(rotation=rotation, osd=osd, wide=wide, timing_rows_short=short), \
                     tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 headers = dict(HEADERS)
@@ -116,11 +128,18 @@ class P4c5LcdTest(unittest.TestCase):
                     (root / name).write_text("#pragma once\n" + text)
                 binary = root / "p4c5_lcd_test"
                 flags = ["-DCONFIG_PCSX_LCD_ROTATE_180=1"] if rotate else []
+                turned = rotation in (90, 270)
+                size = (480, 800) if turned else (1024, 600) if wide else (800, 480)
+                flags += ["-DTIMING_ROWS_SHORT=%d" % short,
+                          "-DCONFIG_PCSX_DSI_ROTATION=%d" % rotation,
+                          "-DCONFIG_PCSX_DSI_NATIVE_WIDTH=%d" % size[0],
+                          "-DCONFIG_PCSX_DSI_NATIVE_HEIGHT=%d" % size[1]]
                 build = subprocess.run([
                     shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-parameter", "-Wno-unused-function",
                     "-fsanitize=address,undefined", "-g", *flags, "-I" + str(root),
-                    "-I" + str(REPO / "boards/osptek_p4c5"),
+                    "-I" + str(REPO / "components/p4_dsi"),
+                    "-I" + str(REPO / "components/p4_dsi/include"),
                     "-I" + str(REPO / "components/p4_shared"),
                     "-I" + str(REPO / "components/p4_shared/include"),
                     "-I" + str(REPO / "components/pcsx_platform/include"),
@@ -129,13 +148,15 @@ class P4c5LcdTest(unittest.TestCase):
                     str(REPO / "components/p4_shared/p4_ui.c"),
                     str(REPO / "components/p4_shared/p4_font.c"),
                     str(REPO / "components/p4_shared/p4_virtual_pad.c"),
-                    str(REPO / "boards/osptek_p4c5/p4c5_pad.c"), "-o", str(binary),
+                    str(REPO / "components/p4_dsi/p4_dsi_pad.c"), "-o", str(binary),
                 ], capture_output=True, text=True)
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
                 result = subprocess.run([str(binary)], capture_output=True, text=True,
                                         timeout=120)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("PASS", result.stdout)
+                if wide and rotation == 0 and osd:
+                    print(result.stdout.splitlines()[0])
 
 
 if __name__ == "__main__":

@@ -10,10 +10,12 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 
-# For virtual_pad_console_test.c: the console, the menu and the P4C5 touch
-# driver on the host.
+# For virtual_pad_console_test.c: the console, the menu and the DSI touch
+# task with the P4C5 touch chip on the host.
 HEADERS = {
     "sdkconfig.h": "#define CONFIG_PCSX_P4_MENU 1\n#define CONFIG_PCSX_P4_VIRTUAL_PAD 1\n"
+        "#define CONFIG_PCSX_DSI_NATIVE_WIDTH 480\n#define CONFIG_PCSX_DSI_NATIVE_HEIGHT 800\n"
+        "#ifndef CONFIG_PCSX_DSI_ROTATION\n#define CONFIG_PCSX_DSI_ROTATION 90\n#endif\n"
         "#define CONFIG_ESP_CONSOLE_UART 1\n"
         "#define CONFIG_ESP_CONSOLE_UART_NUM 0\n#define CONFIG_ESP_CONSOLE_SECONDARY_NONE 1\n",
     "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_FAIL -1\n"
@@ -148,7 +150,8 @@ class VirtualPadTest(unittest.TestCase):
             binary = root / "virtual_pad_console_test"
             build = subprocess.run([
                 shutil.which("cc"), *FLAGS, "-I" + str(root), *extra,
-                "-I" + str(REPO / "boards/osptek_p4c5"),
+                "-I" + str(REPO / "components/p4_dsi"),
+                "-I" + str(REPO / "components/p4_dsi/include"),
                 "-I" + str(REPO / "components/p4_shared"),
                 "-I" + str(REPO / "components/p4_shared/include"),
                 "-I" + str(REPO / "components/pcsx_platform/include"),
@@ -156,7 +159,9 @@ class VirtualPadTest(unittest.TestCase):
                 str(REPO / "tools/tests/p4c5_touch_poll.c"),
                 *[str(REPO / path) for path in (
                     "boards/osptek_p4c5/p4c5_board.c",
-                    "boards/osptek_p4c5/p4c5_pad.c",
+                    "boards/osptek_p4c5/p4c5_touch.c",
+                    "components/p4_dsi/p4_dsi_board.c",
+                    "components/p4_dsi/p4_dsi_pad.c",
                     "components/p4_shared/p4_menu.c",
                     "components/p4_shared/p4_ui.c",
                     "components/p4_shared/p4_font.c",
@@ -179,7 +184,9 @@ class VirtualPadTest(unittest.TestCase):
                 build = subprocess.run([
                     shutil.which("cc"), *FLAGS, "-I" + str(root),
                     "-DCONFIG_PCSX_LCD_ROTATE_180=" + rotate,
-                    "-I" + str(REPO / "boards/osptek_p4c5"),
+                    "-DCONFIG_PCSX_DSI_ROTATION=" + ("270" if rotate == "1" else "90"),
+                    "-I" + str(REPO / "components/p4_dsi"),
+                    "-I" + str(REPO / "components/p4_dsi/include"),
                     "-I" + str(REPO / "components/p4_shared/include"),
                     "-I" + str(REPO / "components/pcsx_platform/include"),
                     str(REPO / "tools/tests/p4c5_pad_test.c"),

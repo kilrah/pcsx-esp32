@@ -2,9 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* boards/osptek_p4c5/p4c5_touch.c with one pass of its task per call */
+/* components/p4_dsi/p4_dsi_touch.c with one pass of its task per call */
 
-#include "p4c5_touch.c"
+#include "p4_dsi_touch.c"
 
 void xTaskDelayUntil(TickType_t *wake, TickType_t period)
 {

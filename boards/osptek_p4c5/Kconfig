@@ -7,6 +7,21 @@ config PCSX_P4C5
     select PCSX_PROFILE_NO_DISC
     select PCSX_PROFILE_NO_JSON
     select PCSX_P4_VIRTUAL_PAD
+    select PCSX_P4_DSI
+
+# The panel is 480x800 and shown as 800x480.
+config PCSX_DSI_NATIVE_WIDTH
+    int
+    default 480
+
+config PCSX_DSI_NATIVE_HEIGHT
+    int
+    default 800
+
+config PCSX_DSI_ROTATION
+    int
+    default 270 if PCSX_LCD_ROTATE_180
+    default 90
 
 config PCSX_LCD_BGR
     bool "Use BGR color order"
@@ -15,12 +30,5 @@ config PCSX_LCD_BGR
 config PCSX_LCD_ROTATE_180
     bool "Rotate the LCD by 180 degrees"
     default n
-
-config PCSX_P4C5_TOUCH_LOG
-    bool "Log touch statistics"
-    default n
-    help
-        Logs touch reads, errors, the longest read, contacts, INT edges and
-        the task stack every 10 s.
 
 endmenu

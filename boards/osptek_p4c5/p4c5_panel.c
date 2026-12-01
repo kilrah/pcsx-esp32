@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-#include "p4c5_panel.h"
+#include "p4_dsi_panel.h"
 
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -51,7 +51,7 @@ static void panel_shutdown(void)
         gpio_set_level(PANEL_PIN_RESET, 0);
 }
 
-const struct p4c5_dsi_panel p4c5_dsi_panel = {
+const struct p4_dsi_panel p4_dsi_panel = {
     .name = "OSPTEK YDP430BT009 ST7102",
     .lane_mbps = 820,
     .clock_mhz = 37.8f,

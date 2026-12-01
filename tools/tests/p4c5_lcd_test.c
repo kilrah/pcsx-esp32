@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-/* boards/osptek_p4c5/p4c5_lcd.c with the PPA and the DPI panel modeled:
+/* components/p4_dsi/p4_dsi_lcd.c with the PPA and the DPI panel modeled:
    where each frame size lands in the native buffer at 90 or 270 degrees,
    that no write reaches a buffer scanout can still read, the status strips
    and the turned-back captures; the virtual pad and the menu layers over
@@ -12,7 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "p4c5_lcd.c"
+#include "p4_dsi_lcd.c"
+/* The native panel: 480x800 turned by 90 or 270, or 800x480 at 0 or 180 */
+#define NW NATIVE_WIDTH
+#define NH NATIVE_HEIGHT
+#define TURNED (ROTATION == 90 || ROTATION == 270)
 #include "p4_lcd_workers.c"
 #include "p4_frames.c"
 #include "pcsx_serial_protocol.h"
@@ -22,8 +26,13 @@
 static esp_err_t panel_power(void) { return ESP_OK; }
 static esp_err_t panel_backlight(bool on) { return ESP_OK; }
 static void panel_shutdown(void) {}
-const struct p4c5_dsi_panel p4c5_dsi_panel = {
+/* TIMING_ROWS_SHORT: a timing that does not match the Kconfig size */
+#ifndef TIMING_ROWS_SHORT
+#define TIMING_ROWS_SHORT 0
+#endif
+const struct p4_dsi_panel p4_dsi_panel = {
     .name = "test", .lane_mbps = 820, .clock_mhz = 37.8f,
+    .timing = { .h_size = NATIVE_WIDTH, .v_size = NATIVE_HEIGHT - TIMING_ROWS_SHORT },
     .power = panel_power, .backlight = panel_backlight, .shutdown = panel_shutdown,
 };
 
@@ -236,7 +245,7 @@ int xPortGetCoreID(void)
 BaseType_t xTaskCreatePinnedToCore(void (*f)(void *), const char *n, uint32_t s, void *a,
         unsigned p, TaskHandle_t *h, int c)
 {
-    if (!strcmp(n, "p4c5_ppa"))
+    if (!strcmp(n, "p4_dsi_ppa"))
     {
         int caller = core;
 
@@ -279,9 +288,10 @@ int ppa_do_scale_rotate_mirror(ppa_client_handle_t client, const ppa_srm_oper_co
     if (client == &pad_client)
     {
         if (config->mode != PPA_TRANS_MODE_BLOCKING || config->scale_x != 2.0f ||
-                P4C5_PAD_BYTES(config->out.pic_w * config->out.pic_h * 4) != config->out.buffer_size ||
-                config->out.buffer_size % P4C5_PAD_ALIGN ||
-                config->in.block_w * 2 != config->out.pic_h || config->in.block_h * 2 != config->out.pic_w)
+                P4_DSI_PAD_BYTES(config->out.pic_w * config->out.pic_h * 4) != config->out.buffer_size ||
+                config->out.buffer_size % P4_DSI_PAD_ALIGN ||
+                config->in.block_w * 2 != (TURNED ? config->out.pic_h : config->out.pic_w) ||
+                config->in.block_h * 2 != (TURNED ? config->out.pic_w : config->out.pic_h))
             FAIL("pad scale %ux%u -> %ux%u", (unsigned)config->in.block_w, (unsigned)config->in.block_h,
                     (unsigned)config->out.pic_w, (unsigned)config->out.pic_h);
         /* 2x nearest, turned as the frame scale: shown x runs up the strip at 90 */
@@ -291,8 +301,14 @@ int ppa_do_scale_rotate_mirror(ppa_client_handle_t client, const ppa_srm_oper_co
         for (unsigned row = 0; row < h; row++)
             for (unsigned col = 0; col < w; col++)
             {
-                unsigned sx = config->rotation_angle == PPA_SRM_ROTATION_ANGLE_90 ? h - 1 - row : row;
-                unsigned sy = config->rotation_angle == PPA_SRM_ROTATION_ANGLE_90 ? col : w - 1 - col;
+                unsigned sx, sy;
+                switch (config->rotation_angle)
+                {
+                case PPA_SRM_ROTATION_ANGLE_90: sx = h - 1 - row; sy = col; break;
+                case PPA_SRM_ROTATION_ANGLE_270: sx = row; sy = w - 1 - col; break;
+                case PPA_SRM_ROTATION_ANGLE_180: sx = w - 1 - col; sy = h - 1 - row; break;
+                default: sx = col; sy = row; break;
+                }
                 out[row * w + col] = in[(config->in.block_offset_y + sy / 2) * config->in.pic_w
                         + config->in.block_offset_x + sx / 2];
             }
@@ -302,17 +318,18 @@ int ppa_do_scale_rotate_mirror(ppa_client_handle_t client, const ppa_srm_oper_co
     if (srm_running)
         FAIL("two scales at once");
     check_write(config->out.buffer, "scale");
-    if (config->out.pic_w != 480 || config->out.pic_h != 800)
+    if (config->out.pic_w != NW || config->out.pic_h != NH)
         FAIL("scale output picture %ux%u", (unsigned)config->out.pic_w,
                 (unsigned)config->out.pic_h);
     uint16_t value = ((const uint16_t *)config->in.buffer)[config->in.block_offset_y
             * config->in.pic_w + config->in.block_offset_x];
-    unsigned w = (unsigned)(config->in.block_h * config->scale_y + 0.5f);
-    unsigned h = (unsigned)(config->in.block_w * config->scale_x + 0.5f);
+    unsigned shown_w = (unsigned)(config->in.block_w * config->scale_x + 0.5f);
+    unsigned shown_h = (unsigned)(config->in.block_h * config->scale_y + 0.5f);
+    unsigned w = TURNED ? shown_h : shown_w, h = TURNED ? shown_w : shown_h;
     uint16_t *out = config->out.buffer;
     for (unsigned y = 0; y < h; y++)
         for (unsigned x = 0; x < w; x++)
-            out[(config->out.block_offset_y + y) * 480 + config->out.block_offset_x + x] = value;
+            out[(config->out.block_offset_y + y) * NW + config->out.block_offset_x + x] = value;
     srm_input = config->in.buffer;
     srm = *config;
     last_srm = &srm;
@@ -459,7 +476,7 @@ int ppa_do_fill(ppa_client_handle_t client, const ppa_fill_oper_config_t *config
 int esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t p, int x0, int y0, int x1, int y1,
         const void *data)
 {
-    if (x0 || y0 || x1 != 480 || y1 != 800)
+    if (x0 || y0 || x1 != NW || y1 != NH)
         FAIL("partial draw");
     int index = buffer_of(data);
 
@@ -485,7 +502,7 @@ int esp_lcd_dpi_panel_get_frame_buffer(esp_lcd_panel_handle_t p, uint32_t n, voi
         void **fb1, void **fb2)
 {
     for (int i = 0; i < 3; i++)
-        fbs[i] = aligned_alloc(128, 480 * 800 * 2);
+        fbs[i] = aligned_alloc(128, NW * NH * 2);
     *fb0 = fbs[0];
     *fb1 = fbs[1];
     *fb2 = fbs[2];
@@ -518,14 +535,14 @@ bool p4_osd_update(uint32_t sent)
 
 void p4_osd_draw(uint16_t *top, uint16_t *bottom)
 {
-    for (unsigned i = 0; i < 30 * 800; i++)
+    for (unsigned i = 0; i < 30 * LCD_WIDTH; i++)
     {
         top[i] = i;
         bottom[i] = 30000 + i;
     }
 }
 
-static uint8_t sent_pixels[800 * 480 * 2];
+static uint8_t sent_pixels[LCD_WIDTH * LCD_HEIGHT * 2];
 static unsigned sent_w, sent_h;
 static bool sent_rows;
 size_t heap_fail_from = SIZE_MAX;
@@ -577,24 +594,24 @@ static unsigned touch_disables;
    and call back right after a snapshot) */
 static int show_after_reads;
 
-uint32_t p4c5_touch_read(void)
+uint32_t p4_dsi_touch_read(void)
 {
     uint32_t state = touch_state;
 
     if (show_after_reads && !--show_after_reads)
     {
         touch_state |= P4_VIRTUAL_PAD_VISIBLE;
-        p4c5_lcd_pad_changed();
+        p4_dsi_lcd_pad_changed();
     }
     return state;
 }
 
-bool p4c5_touch_available(void)
+bool p4_dsi_touch_available(void)
 {
     return true;
 }
 
-void p4c5_touch_set_enabled(bool enabled)
+void p4_dsi_touch_set_enabled(bool enabled)
 {
     if (enabled)
         touch_state |= P4_VIRTUAL_PAD_VISIBLE;
@@ -613,10 +630,14 @@ esp_err_t p4_cache_settle(void *addr, size_t size) { return ESP_OK; }
 /* The native rectangle of a shown one, written out for each rotation. */
 static struct rect expect_native(unsigned x, unsigned y, unsigned w, unsigned h)
 {
-#if CONFIG_PCSX_LCD_ROTATE_180
-    return (struct rect){480 - y - h, x, h, w};
+#if ROTATION == 270
+    return (struct rect){NW - y - h, x, h, w};
+#elif ROTATION == 90
+    return (struct rect){y, NH - x - w, h, w};
+#elif ROTATION == 180
+    return (struct rect){NW - x - w, NH - y - h, w, h};
 #else
-    return (struct rect){y, 800 - x - w, h, w};
+    return (struct rect){x, y, w, h};
 #endif
 }
 
@@ -655,14 +676,13 @@ static void check_srm(unsigned w, unsigned h, unsigned in_x, unsigned in_w, unsi
     if (c->out.block_offset_x != n.x || c->out.block_offset_y != n.y)
         FAIL("%ux%u output at %u,%u, not %u,%u", w, h, (unsigned)c->out.block_offset_x,
                 (unsigned)c->out.block_offset_y, n.x, n.y);
-    /* Rotated, the shown height runs across the native buffer. */
-    if (n.x + shown_h > 480 || n.y + shown_w > 800 || n.w != shown_h || n.h != shown_w)
-        FAIL("%ux%u output %u+%u %u+%u outside the buffer", w, h, n.x, shown_h, n.y, shown_w);
-#if CONFIG_PCSX_LCD_ROTATE_180
-    if (c->rotation_angle != PPA_SRM_ROTATION_ANGLE_270)
-#else
-    if (c->rotation_angle != PPA_SRM_ROTATION_ANGLE_90)
-#endif
+    /* Turned, the shown height runs across the native buffer. */
+    if (n.x + n.w > NW || n.y + n.h > NH || n.w != (TURNED ? shown_h : shown_w)
+            || n.h != (TURNED ? shown_w : shown_h))
+        FAIL("%ux%u output %u+%u %u+%u outside the buffer", w, h, n.x, n.w, n.y, n.h);
+    static const int angles[] = {PPA_SRM_ROTATION_ANGLE_0,
+        PPA_SRM_ROTATION_ANGLE_90, PPA_SRM_ROTATION_ANGLE_180, PPA_SRM_ROTATION_ANGLE_270};
+    if (c->rotation_angle != angles[ROTATION / 90])
         FAIL("rotation");
 }
 
@@ -695,7 +715,7 @@ static void check_geometry(void)
 
     if (corner.x != expect.x || corner.y != expect.y)
         FAIL("corner");
-    if (whole.x || whole.y || whole.w != 480 || whole.h != 800)
+    if (whole.x || whole.y || whole.w != NW || whole.h != NH)
         FAIL("whole panel %u,%u %ux%u", whole.x, whole.y, whole.w, whole.h);
 }
 
@@ -764,26 +784,27 @@ static void check_osd(void)
     osd_changed = true;
     blend_count = 0;
     frame(320, 240);
-    if (osd_width_seen != 800 || osd_scale_seen != 2)
+    if (osd_width_seen != LCD_WIDTH || osd_scale_seen != 2)
         FAIL("osd init %u %u", osd_width_seen, osd_scale_seen);
     if (blend_count != 2)
         FAIL("%d blends", blend_count);
     for (int bar = 0; bar < 2; bar++)
     {
-        struct rect strip = expect_native(0, bar ? 450 : 0, 800, 30);
-        const uint16_t *pixels = strips + (size_t)bar * 30 * 800;
+        struct rect strip = expect_native(0, bar ? LCD_HEIGHT - 30 : 0, LCD_WIDTH, 30);
+        const uint16_t *pixels = strips + (size_t)bar * 30 * LCD_WIDTH;
 
-        if (blends[bar].in_fg.block_offset_x != strip.x || blends[bar].in_fg.block_offset_y
-                || blends[bar].in_fg.block_w != 30 || blends[bar].in_fg.block_h != 800
-                || blends[bar].in_bg.pic_w != 30 || blends[bar].in_bg.pic_h != 800)
+        if (blends[bar].in_fg.block_offset_x != strip.x
+                || blends[bar].in_fg.block_offset_y != strip.y
+                || blends[bar].in_fg.block_w != strip.w || blends[bar].in_fg.block_h != strip.h
+                || blends[bar].in_bg.pic_w != strip.w || blends[bar].in_bg.pic_h != strip.h)
             FAIL("bar %d blend block", bar);
         for (unsigned y = 0; y < 30; y++)
-            for (unsigned x = 0; x < 800; x++)
+            for (unsigned x = 0; x < LCD_WIDTH; x++)
             {
-                struct rect p = expect_native(x, (bar ? 450 : 0) + y, 1, 1);
-                uint16_t want = (bar ? 30000 : 0) + y * 800 + x;
+                struct rect p = expect_native(x, (bar ? LCD_HEIGHT - 30 : 0) + y, 1, 1);
+                uint16_t want = (bar ? 30000 : 0) + y * LCD_WIDTH + x;
 
-                if (pixels[p.y * 30 + p.x - strip.x] != want)
+                if (pixels[(p.y - strip.y) * strip.w + p.x - strip.x] != want)
                     FAIL("bar %d pixel %u,%u", bar, x, y);
             }
     }
@@ -811,26 +832,27 @@ static void check_capture(void)
 
     if (last_submitted != selected)
         FAIL("capture buffer %d is not the selected %d", last_submitted, selected);
-    for (unsigned i = 0; i < 480 * 800; i++)
+    for (unsigned i = 0; i < NW * NH; i++)
         shown[i] = i * 7;
     /* A copy; then, without a free block of a whole picture, in place */
     for (int pass = 0; pass < 2; pass++)
     {
-        heap_fail_from = pass ? 800 * 480 * 2 : SIZE_MAX;
+        heap_fail_from = pass ? LCD_BYTES : SIZE_MAX;
         rows_halfway = pass ? frame_while_held : NULL;
         memset(sent_pixels, 0, sizeof(sent_pixels));
         esp_err_t result = p4_lcd_screenshot(false);
         heap_fail_from = SIZE_MAX;
         rows_halfway = NULL;
-        if (result != ESP_OK || sent_w != 800 || sent_h != 480 || sent_rows != (pass == 1))
+        if (result != ESP_OK || sent_w != LCD_WIDTH || sent_h != LCD_HEIGHT
+                || sent_rows != (pass == 1))
             FAIL("screenshot pass %d: %d", pass, result);
         const uint16_t *pixels = (const uint16_t *)sent_pixels;
-        for (unsigned y = 0; y < 480; y++)
-            for (unsigned x = 0; x < 800; x++)
+        for (unsigned y = 0; y < LCD_HEIGHT; y++)
+            for (unsigned x = 0; x < LCD_WIDTH; x++)
             {
                 struct rect p = expect_native(x, y, 1, 1);
 
-                if (pixels[y * 800 + x] != (uint16_t)((p.y * 480 + p.x) * 7))
+                if (pixels[y * LCD_WIDTH + x] != (uint16_t)((p.y * NW + p.x) * 7))
                     FAIL("capture pixel %u,%u (pass %d)", x, y, pass);
             }
     }
@@ -844,7 +866,7 @@ static void check_capture(void)
 static uint16_t shown_pixel(int index, unsigned x, unsigned y)
 {
     struct rect p = expect_native(x, y, 1, 1);
-    return fbs[index][p.y * 480 + p.x];
+    return fbs[index][p.y * NW + p.x];
 }
 
 /* Three frames: one into each buffer */
@@ -915,11 +937,11 @@ static void check_pad_game(void)
     same_buffers("released");
 
     uint16_t edge = shown_pixel(last_submitted, EDGE_X, ARM_Y);
-    p4c5_pad_set_opacity(50, p4c5_lcd_pad_changed);
+    p4_dsi_pad_set_opacity(50, p4_dsi_lcd_pad_changed);
     frames3();
     if (shown_pixel(last_submitted, EDGE_X, ARM_Y) == edge)
         FAIL("opacity not shown");
-    p4c5_pad_set_opacity(25, p4c5_lcd_pad_changed);
+    p4_dsi_pad_set_opacity(25, p4_dsi_lcd_pad_changed);
     frames3();
     same_buffers("opacity back");
 
@@ -942,7 +964,7 @@ static void check_pad_game(void)
     /* A pad change without a game frame waits for the next frame. */
     int before = srm_count;
     touch_state |= PCSX_SERIAL_UP;
-    p4c5_lcd_pad_changed();
+    p4_dsi_lcd_pad_changed();
     serve();
     if (srm_count != before)
         FAIL("game picture scaled for a pad change");
@@ -1006,7 +1028,7 @@ static void check_pad_menu(void)
     /* A pad change: drawn again from the kept background */
     int before = srm_count;
     touch_state |= PCSX_SERIAL_LEFT;
-    p4c5_lcd_pad_changed();
+    p4_dsi_lcd_pad_changed();
     serve();
     /* The scale ends; the next pass presents it. */
     advance();
@@ -1017,7 +1039,7 @@ static void check_pad_menu(void)
         FAIL("pressed arm not shown in the menu");
     /* Hidden from the menu: drawn from the picture */
     touch_state = 0;
-    p4c5_lcd_pad_changed();
+    p4_dsi_lcd_pad_changed();
     serve();
     /* The scale ends; the next pass presents it. */
     advance();
@@ -1128,7 +1150,7 @@ static void check_menu_races(void)
 
     /* Hidden again, then shown while the picture scales */
     touch_state = 0;
-    p4c5_lcd_pad_changed();
+    p4_dsi_lcd_pad_changed();
     serve();
     advance();
     serve();
@@ -1137,7 +1159,7 @@ static void check_menu_races(void)
     if (p4_lcd_menu_present(picture) != ESP_OK)
         FAIL("menu present");
     touch_state = P4_VIRTUAL_PAD_VISIBLE;
-    p4c5_lcd_pad_changed();
+    p4_dsi_lcd_pad_changed();
     serve();
     if (shown_pixel(last_submitted, ARM_X + 2, ARM_Y) != 0x7bef)
         FAIL("pad drawn over the scaling menu picture");
@@ -1151,7 +1173,7 @@ static void check_menu_races(void)
     int submitted = last_submitted;
     unsigned disables = touch_disables;
     fail_on = layer_native;
-    p4c5_lcd_pad_changed();
+    p4_dsi_lcd_pad_changed();
     serve();
     advance();
     serve();
@@ -1397,9 +1419,198 @@ static void check_timeout(void)
     free(picture);
 }
 
+#if LCD_WIDTH != 800
+/* A 1024x600 panel at 0 or 180 (the Waveshare 7B): games in the 4:3 area
+   800x600 at x 112, the height scaled as the width (600 is not a multiple
+   of 240); per frame size as sizes[]. */
+static const struct
+{
+    unsigned w, h, in_x, in_w, out_x, sx, in_y, in_h, out_y, sy;
+} wide_sizes[] = {
+    {320, 240, 0, 320, 112, 40, 0, 240, 0, 40}, {256, 240, 0, 256, 112, 50, 0, 240, 0, 40},
+    {640, 480, 0, 640, 112, 20, 0, 480, 0, 20}, {368, 240, 1, 365, 113, 35, 0, 240, 0, 40},
+    {320, 224, 0, 320, 112, 40, 0, 223, 0, 43}, {512, 480, 0, 512, 112, 25, 0, 480, 0, 20},
+    {320, 256, 0, 320, 112, 40, 2, 252, 1, 38},
+};
+
+static void check_wide(void)
+{
+    for (unsigned i = 0; i < sizeof(wide_sizes) / sizeof(wide_sizes[0]); i++)
+    {
+        int before = srm_count;
+
+        frame(wide_sizes[i].w, wide_sizes[i].h);
+        if (srm_count != before + 1)
+            FAIL("%ux%u not scaled", wide_sizes[i].w, wide_sizes[i].h);
+        check_srm(wide_sizes[i].w, wide_sizes[i].h, wide_sizes[i].in_x, wide_sizes[i].in_w,
+                wide_sizes[i].out_x, wide_sizes[i].sx, wide_sizes[i].in_y, wide_sizes[i].in_h,
+                wide_sizes[i].out_y, wide_sizes[i].sy);
+    }
+    /* The menu at 512x300 (UI scale 2) fills the panel at 2x */
+    uint16_t *picture = calloc(512 * 300, 2);
+    p4_ui_set_size(512, 300);
+    if (p4_lcd_menu_present(picture) != ESP_OK)
+        FAIL("menu present");
+    serve();
+    check_srm(512, 300, 0, 512, 0, 32, 0, 300, 0, 32);
+    p4_lcd_menu_close(picture);
+    serve();
+    free(picture);
+}
+
+/* The pad laid out for 800x480: left column at the left edge, right column
+   at the right edge, MENU in the middle, all in the middle rows; touches
+   map back to pad pixels. */
+#define DX_RIGHT (LCD_WIDTH - 800)
+#define DX_MENU ((LCD_WIDTH - 800) / 2)
+#define DY ((LCD_HEIGHT - 480) / 2)
+static void check_wide_pad(void)
+{
+    touch_state = P4_VIRTUAL_PAD_VISIBLE;
+    frame_pixels[0] = 0x4208;
+    frames3();
+    frames3();
+    if (!shown_pixel(last_submitted, EDGE_X, ARM_Y + DY)
+            || !shown_pixel(last_submitted, 359 + DX_MENU, 1 + DY)
+            || !shown_pixel(last_submitted, 799 + DX_RIGHT, 151 + DY))
+        FAIL("pad parts not at their places: %04x %04x %04x",
+                shown_pixel(last_submitted, EDGE_X, ARM_Y + DY),
+                shown_pixel(last_submitted, 359 + DX_MENU, 1 + DY),
+                shown_pixel(last_submitted, 799 + DX_RIGHT, 151 + DY));
+    /* Above the pad in the borders (under the bars' rows) */
+    if (shown_pixel(last_submitted, EDGE_X, DY - 1) || shown_pixel(last_submitted, 1023, DY - 1))
+        FAIL("pad drawn outside its places: %04x %04x", shown_pixel(last_submitted, EDGE_X, DY - 1),
+                shown_pixel(last_submitted, 1023, DY - 1));
+    touch_state = 0;
+    frames3();
+    struct p4_touch_contact c[P4_TOUCH_CONTACTS] = {
+        {10, 300 + DY, true}, {700 + DX_RIGHT, 300 + DY, true}, {400 + DX_MENU, 20 + DY, true},
+        {5, 2, true}, {1023, 599, true}, {400, 20 + DY, true}, {624, 20 + DY, true},
+    };
+    struct p4_touch_contact raw[P4_TOUCH_CONTACTS];
+    memcpy(raw, c, sizeof(c));
+    /* Hidden: the shown positions stay, for the double tap */
+    p4_dsi_pad_touch(c, false);
+    if (memcmp(raw, c, sizeof(c)))
+        FAIL("touch moved while hidden");
+    p4_dsi_pad_touch(c, true);
+    if (c[0].x != 10 || c[0].y != 300 || c[1].x != 700 || c[1].y != 300 || c[2].x != 400
+            || c[2].y != 20 || c[5].down == false || c[7].down)
+        FAIL("touch to pad pixels");
+    /* Above the pad, the bottom corner and beside MENU: no button */
+    for (int i = 3; i < 7; i++)
+    {
+        struct p4_virtual_pad pad;
+        struct p4_touch_contact one[P4_TOUCH_CONTACTS] = {{0}};
+
+        p4_virtual_pad_enable(&pad, true);
+        /* Enabling blocks touches until all are released */
+        p4_virtual_pad_update(&pad, one, 990);
+        one[0] = c[i];
+        p4_virtual_pad_update(&pad, one, 1000);
+        if (pad.buttons)
+            FAIL("touch %d at %u,%u pressed 0x%x", i, raw[i].x, raw[i].y, (unsigned)pad.buttons);
+    }
+    /* MENU itself still presses */
+    {
+        struct p4_virtual_pad pad;
+        struct p4_touch_contact one[P4_TOUCH_CONTACTS] = {{0}};
+        p4_virtual_pad_enable(&pad, true);
+        p4_virtual_pad_update(&pad, one, 990);
+        one[0] = c[2];
+        p4_virtual_pad_update(&pad, one, 1000);
+        if (!(pad.buttons & P4_VIRTUAL_PAD_MENU))
+            FAIL("MENU not pressed");
+    }
+}
+
+/* The menu with the pad on a large panel: the layer is turned band by band
+   (LAYER_ROWS shown rows), over the pad; each UI pixel covers 2x2 shown
+   pixels, also across band edges. */
+static void check_wide_menu(void)
+{
+    size_t pixels = 512 * 300;
+    uint16_t *picture = calloc(pixels, 2), *saved = calloc(pixels, 2), *background;
+    static const struct { unsigned x, y; uint32_t argb; uint16_t rgb; } marks[] = {
+        /* below and above the status bars (30 shown rows each) */
+        {0, 15, 0xffff0000u, 0xf800}, {511, 284, 0xff00ff00u, 0x07e0},
+        {100, 29, 0xff0000ffu, 0x001f}, {101, 30, 0xffff0000u, 0xf800},
+        {300, 149, 0xff00ff00u, 0x07e0}, {300, 150, 0xff0000ffu, 0x001f},
+    };
+
+    p4_ui_set_size(512, 300);
+    touch_state = 0;
+    if (p4_lcd_menu_open(saved) != ESP_OK)
+        FAIL("menu open");
+    touch_state = P4_VIRTUAL_PAD_VISIBLE;
+    uint32_t *layer = p4_lcd_menu_layer(&background);
+    if (!layer || !background)
+        FAIL("no menu layers");
+    for (size_t i = 0; i < pixels; i++)
+    {
+        background[i] = 0xffff;
+        picture[i] = 0x7bef;
+        layer[i] = 0;
+    }
+    for (unsigned i = 0; i < sizeof(marks) / sizeof(marks[0]); i++)
+        layer[marks[i].y * 512 + marks[i].x] = marks[i].argb;
+    blend_orders = 0;
+    if (p4_lcd_menu_present(picture) != ESP_OK)
+        FAIL("menu present");
+    serve();
+    if (srm_input != background_cached)
+        FAIL("menu: scaled the picture, not the background");
+    for (unsigned i = 0; i < sizeof(marks) / sizeof(marks[0]); i++)
+        for (unsigned d = 0; d < 4; d++)
+        {
+            unsigned x = marks[i].x * 2 + d % 2, y = marks[i].y * 2 + d / 2;
+            if (shown_pixel(last_submitted, x, y) != marks[i].rgb)
+                FAIL("layer mark %u at %u,%u: %04x", i, x, y, shown_pixel(last_submitted, x, y));
+        }
+    /* Transparent layer: the background shows (the middle has no pad) */
+    if (shown_pixel(last_submitted, 512, 400) != 0xffff)
+        FAIL("background under the layer: %04x", shown_pixel(last_submitted, 512, 400));
+    unsigned layer_blends = 0;
+    for (unsigned i = 0; i < blend_orders; i++)
+        layer_blends += blend_order[i] == layer_native;
+    if (layer_blends != LCD_HEIGHT / LAYER_ROWS)
+        FAIL("%u layer band blends", layer_blends);
+    p4_lcd_menu_close(saved);
+    serve();
+    if (srm_input != saved || shown_pixel(last_submitted, 0, 30) == 0xf800)
+        FAIL("closed menu shows the layer");
+    touch_state = 0;
+    frames3();
+    free(picture);
+    free(saved);
+}
+
+/* PSRAM of the DSI output at most, after the first menu with the pad */
+static void print_budget(void)
+{
+    size_t ui = 512 * 300 * 2, dpi = 3 * (size_t)LCD_BYTES;
+    size_t sources = SOURCES * source_alloc_bytes();
+    size_t osd = 2 * (size_t)30 * LCD_WIDTH * 2 * 2;
+    /* The layer, background and their copies, the picture copy, and the
+       layer band */
+    size_t menu = ui * 2 + ui + ui + ui * 2 + ui + (size_t)LCD_WIDTH * LAYER_ROWS * 4;
+    size_t pad = p4_dsi_pad_bytes();
+    printf("PSRAM: DPI %zu KiB, sources %zu KiB, bars %zu KiB, menu layers %zu KiB, pad %zu KiB "
+            "(+ parts at the source size), total %zu KiB\n", dpi / 1024, sources / 1024, osd / 1024,
+            menu / 1024, pad / 1024, (dpi + sources + osd + menu + pad) / 1024);
+}
+#endif
+
 int main(void)
 {
     frame_pixels = calloc(640 * 512, 2);
+#if TIMING_ROWS_SHORT
+    /* Refused before the panel is powered or a buffer is written */
+    if (p4_lcd_init() != ESP_ERR_INVALID_ARG || fbs[0])
+        FAIL("init with a timing of another size");
+    puts("PASS");
+    return 0;
+#endif
     /* Called on CPU0: both PPA clients are set up on CPU1. */
     if (p4_lcd_init() != ESP_OK)
         FAIL("init");
@@ -1411,6 +1622,18 @@ int main(void)
     w1 = &lcd_task_handle;
     if (next != 1 || scanned != 0)
         FAIL("start state");
+#if LCD_WIDTH != 800
+    print_budget();
+    check_wide();
+    check_buffers();
+#if CONFIG_PCSX_P4_OSD
+    check_osd();
+#endif
+    check_capture();
+    check_wide_pad();
+    check_wide_menu();
+    check_timeout();
+#else
     check_geometry();
     check_menu();
     check_buffers();
@@ -1425,6 +1648,7 @@ int main(void)
     check_blend_hang();
     check_field();
     check_timeout();
+#endif
     puts("PASS");
     return 0;
 }

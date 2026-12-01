@@ -8,6 +8,8 @@
   - P4 Nano: 320x240 SPI LCD, speaker, SD card.
   - WT9234-TINY: P4 Nano board code without Wi-Fi.
   - OSPTEK P4C5: 800x480 MIPI DSI LCD, touch panel, USB port.
+  - Waveshare ESP32-P4-WIFI6-Touch-LCD-7B: 1024x600 MIPI DSI LCD, touch
+    panel. Experimental; the hardware is untested.
 - Features on the P4 boards:
   - RV32 dynamic recompiler on CPU0, GPU renderer (UNAI) on CPU1.
   - HLE BIOS; no BIOS file is needed.
@@ -35,8 +37,9 @@
 - `components/pcsx_platform/`: board interface and profiling.
 - `components/p4_shared/`: code shared by the P4 boards.
 - `components/p4_wifi/`: Wi-Fi through an ESP-Hosted co-processor.
+- `components/p4_dsi/`: MIPI DSI panel output, status bars and the Virtual Pad.
 - `components/p4_usb_pad/`: USB gamepads and Bluetooth adapters (P4C5).
-- `boards/`: `espemu`, `p4_nano`, `wt9234`, `osptek_p4c5`.
+- `boards/`: `espemu`, `p4_nano`, `wt9234`, `osptek_p4c5`, `waveshare_p4_7b`.
 - `tools/`: host tools, run scripts and tests (`tools/tests/`).
 - `docs/`: [architecture](docs/architecture.md),
   [P4 boards](docs/p4-boards.md),
@@ -62,9 +65,11 @@ git submodule update --init -- \
 | P4 Nano | `p4_nano` | `idf.py -B build-p4 -D PCSX_BOARD=p4_nano build` |
 | WT9234-TINY | `wt9234` | `idf.py -B build-wt9234 -D PCSX_BOARD=wt9234 build` |
 | OSPTEK P4C5 | `osptek_p4c5` | `idf.py -B build-p4c5 -D PCSX_BOARD=osptek_p4c5 build` |
+| Waveshare 7B | `waveshare_p4_7b` | `idf.py -B build-7b -D PCSX_BOARD=waveshare_p4_7b build` |
 
 - Flash with `idf.py -B BUILD_DIR -p PORT flash`.
 - Board notes: [OSPTEK P4C5](boards/osptek_p4c5/README.md),
+  [Waveshare 7B](boards/waveshare_p4_7b/README.md),
   [P4 boards](docs/p4-boards.md).
 
 ### ESP-EMU
@@ -90,30 +95,30 @@ tools/run-espemu.sh
 - Set in menuconfig (`idf.py -B BUILD_DIR menuconfig`).
 - `-`: not in that build.
 
-| Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano | WT9234-TINY | P4C5 |
-| --- | --- | --- | --- | --- | --- |
-| `RV32REC` | RV32 dynamic recompiler | - | on | on | on |
-| `RV32REC_CODE_KB` | Dynamic recompiler code cache (KiB) | - | 8192 | 8192 | 8192 |
-| `GPU_APPROX` | GPU Approx in the menu and console | off | on | on | on |
-| `GPU_APPROX_DEFAULT` | GPU Approx before a saved choice | - | Flat | Flat | Flat |
-| `GPU_APPROX_FLAT` | Flat vertex color spread limit (of 255) | - | 16 | 16 | 16 |
-| `PACE_GPU` | Hold the emulator before a frame while the GPU limits the frame rate | - | off | off | on |
-| `FRAME_PACING` | Pace frames to the game's rate | off | on | on | on |
-| `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 | -1 |
-| `STATE_AUTO` | Auto state save and load | on | on | on | on |
-| `P4_MENU` | Full-screen menu | - | on | on | on |
-| `P4_OSD` | Status overlay | - | on | on | on |
-| `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty | empty | empty |
-| `P4_AUDIO` | Speaker sound | - | on | on | on |
-| `P4_AUDIO_VOLUME_DB` | Volume at first boot (dB) | - | -18 | -18 | -18 |
-| `P4_AUDIO_HIGH_PASS` | Speaker high-pass filter | - | off | off | 300 Hz |
-| `P4_AUDIO_STRETCH` | Sound when the game cannot keep up | - | wsola | wsola | wsola |
-| `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 | 4 | -1 |
-| `P4_WIFI` | Wi-Fi in the menu | - | on | - | on |
-| `P4_USB_PAD` | USB gamepads | - | - | - | on |
-| `P4_USB_BT` | USB Bluetooth adapters | - | - | - | on |
-| `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 | 80 | - |
-| `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on | on | off |
+| Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano | WT9234-TINY | P4C5 | Waveshare 7B |
+| --- | --- | --- | --- | --- | --- | --- |
+| `RV32REC` | RV32 dynamic recompiler | - | on | on | on | on |
+| `RV32REC_CODE_KB` | Dynamic recompiler code cache (KiB) | - | 8192 | 8192 | 8192 | 8192 |
+| `GPU_APPROX` | GPU Approx in the menu and console | off | on | on | on | on |
+| `GPU_APPROX_DEFAULT` | GPU Approx before a saved choice | - | Flat | Flat | Flat | Flat |
+| `GPU_APPROX_FLAT` | Flat vertex color spread limit (of 255) | - | 16 | 16 | 16 | 16 |
+| `PACE_GPU` | Hold the emulator before a frame while the GPU limits the frame rate | - | off | off | on | off |
+| `FRAME_PACING` | Pace frames to the game's rate | off | on | on | on | on |
+| `STATE_LOAD_SLOT` | State slot to load at boot (-1: none) | -1 | -1 | -1 | -1 | -1 |
+| `STATE_AUTO` | Auto state save and load | on | on | on | on | on |
+| `P4_MENU` | Full-screen menu | - | on | on | on | on |
+| `P4_OSD` | Status overlay | - | on | on | on | on |
+| `P4_GAME_DIR` | Game folder in `/sdcard/roms` | - | empty | empty | empty | empty |
+| `P4_AUDIO` | Speaker sound | - | on | on | on | on |
+| `P4_AUDIO_VOLUME_DB` | Volume at first boot (dB) | - | -18 | -18 | -18 | -18 |
+| `P4_AUDIO_HIGH_PASS` | Speaker high-pass filter | - | off | off | 300 Hz | off |
+| `P4_AUDIO_STRETCH` | Sound when the game cannot keep up | - | wsola | wsola | wsola | wsola |
+| `SD_LDO_CHAN` | LDO channel for SD power (-1: none) | - | 4 | 4 | -1 | 4 |
+| `P4_WIFI` | Wi-Fi in the menu | - | on | - | on | off |
+| `P4_USB_PAD` | USB gamepads | - | - | - | on | - |
+| `P4_USB_BT` | USB Bluetooth adapters | - | - | - | on | - |
+| `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 | 80 | - | - |
+| `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on | on | off | off |
 
 ## Use on the P4 boards
 

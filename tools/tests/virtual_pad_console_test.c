@@ -27,9 +27,9 @@ int64_t esp_timer_get_time(void)
 #include "p4_console.c"
 #include "p4_i2c.h"
 #include "p4_ui.h"
-#include "p4c5_overlay.h"
-#include "p4c5_pad.h"
-#include "p4c5_touch.h"
+#include "p4_dsi_overlay.h"
+#include "p4_dsi_pad.h"
+#include "p4_dsi_touch.h"
 
 void touch_poll(void);
 void touch_exit(void);
@@ -234,24 +234,24 @@ int p4_audio_stretch(const char *name)
 
 /* The LCD side of the pad */
 static unsigned pad_changes;
-void p4c5_lcd_pad_changed(void)
+void p4_dsi_lcd_pad_changed(void)
 {
     pad_changes++;
 }
-esp_err_t p4c5_lcd_blend_crop(uint16_t *frame, const struct p4c5_overlay_crop *crop,
+esp_err_t p4_dsi_lcd_blend_crop(uint16_t *frame, const struct p4_dsi_overlay_crop *crop,
         unsigned width, unsigned height, unsigned x, unsigned y, unsigned opacity)
 {
     return ESP_OK;
 }
-esp_err_t p4c5_lcd_blend_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
-        const struct p4c5_overlay_crop *crop, unsigned width, unsigned height, unsigned x,
+esp_err_t p4_dsi_lcd_blend_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
+        const struct p4_dsi_overlay_crop *crop, unsigned width, unsigned height, unsigned x,
         unsigned y, unsigned opacity)
 {
     assert(crop->x + width <= crop->pitch && crop->y + height <= crop->rows);
     assert(x + width <= pic_w && y + height <= pic_h && (size_t)pic_w * pic_h * 2 <= bytes);
     return ESP_OK;
 }
-esp_err_t p4c5_lcd_pad_scale(const uint32_t *small, unsigned small_w, unsigned small_h,
+esp_err_t p4_dsi_lcd_pad_scale(const uint32_t *small, unsigned small_w, unsigned small_h,
         const struct p4_pad_rect *r, uint32_t *strip)
 {
     return ESP_OK;
@@ -758,21 +758,21 @@ static void check_settings(void)
     assert(setting_writes == 3 && !strcmp(setting_pad, "off"));
 }
 
-/* The first draw allocates p4c5_pad_bytes() (each picture rounded up to
+/* The first draw allocates p4_dsi_pad_bytes() (each picture rounded up to
    128 B); a failed allocation frees the pictures already made. */
 static void check_pad_bytes(void)
 {
     static uint16_t frame[480 * 800];
 
-    assert(p4c5_pad_bytes() == 1224448);
+    assert(p4_dsi_pad_bytes() == 1224448);
     art_bytes = 0;
-    assert(p4c5_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE, 25, 0, 480, 0, 800) == ESP_OK);
-    assert(art_bytes == p4c5_pad_bytes() && art_live == 4);
-    p4c5_pad_shutdown();
+    assert(p4_dsi_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE, 25, 0, 480, 0, 800) == ESP_OK);
+    assert(art_bytes == p4_dsi_pad_bytes() && art_live == 4);
+    p4_dsi_pad_shutdown();
     assert(art_live == 0);
     art_bytes = 0;
-    art_limit = p4c5_pad_bytes() - 1;
-    assert(p4c5_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE, 25, 0, 480, 0, 800) == ESP_ERR_NO_MEM);
+    art_limit = p4_dsi_pad_bytes() - 1;
+    assert(p4_dsi_pad_draw(frame, P4_VIRTUAL_PAD_VISIBLE, 25, 0, 480, 0, 800) == ESP_ERR_NO_MEM);
     assert(art_live == 0);
     art_limit = SIZE_MAX;
 }
@@ -850,7 +850,7 @@ static void check_usb_pad(void)
 int main(void)
 {
     p4_ui_set_size(400, 240);
-    p4c5_pad_init();
+    p4_dsi_pad_init();
     pcsx_serial_parser_init(&parser);
     check_unavailable();
     check_init();
@@ -866,7 +866,7 @@ int main(void)
     check_usb_pad();
 #endif
     touch_exit();
-    p4c5_touch_shutdown();
+    p4_dsi_touch_shutdown();
     assert(!p4_board_virtual_pad_available() && bus_users == 0);
     puts("VIRTUAL_PAD_CONSOLE PASS: touch-only menu, repeat, serial expiry, requests, "
             "cancel at open and close, settings, unavailable panel");

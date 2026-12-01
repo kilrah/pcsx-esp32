@@ -12,10 +12,11 @@
 #include "p4_screen.h"
 #include "p4_ui.h"
 #include "p4_virtual_pad.h"
-#include "p4c5_overlay.h"
-#include "p4c5_pad.h"
-#include "p4c5_panel.h"
-#include "p4c5_touch.h"
+#include "p4_dsi_overlay.h"
+#include "p4_dsi_pad.h"
+#include "p4_dsi_native.h"
+#include "p4_dsi_panel.h"
+#include "p4_dsi_touch.h"
 #include "pcsx_board.h"
 #include "pcsx_profile.h"
 
@@ -43,13 +44,6 @@
 #include "freertos/idf_additions.h"
 #include "sdkconfig.h"
 
-/* The panel is 480x800 and shown as 800x480: frames are rotated into its
-   buffers. */
-#define NATIVE_WIDTH 480
-#define NATIVE_HEIGHT 800
-#define LCD_WIDTH 800
-#define LCD_HEIGHT 480
-#define LCD_BYTES (NATIVE_WIDTH * NATIVE_HEIGHT * 2)
 /* The DPI frame buffers: one scanned, one written, one for the last
    finished refresh before it is written again. */
 #define LCD_BUFFERS 3
@@ -98,12 +92,7 @@ struct geometry
     uint16_t scale_x, scale_y;
 };
 
-struct rect
-{
-    unsigned x, y, w, h;
-};
-
-static const char *TAG = "p4c5_lcd";
+static const char *TAG = "p4_dsi_lcd";
 static esp_lcd_dsi_bus_handle_t dsi;
 static esp_lcd_panel_io_handle_t panel_io;
 static esp_lcd_panel_handle_t panel;
@@ -160,6 +149,15 @@ static unsigned pad_drawn;
    turned to the native buffer at the panel size. The console task writes
    the copies while it holds the scale token and the next buffer is free. */
 static uint32_t *menu_layer, *layer_native;
+/* Panels larger than 800x480 keep the layer copy at the UI size and turn it
+   into the native buffer one band of LAYER_ROWS shown rows at a time, at
+   each blend: a whole native copy would take 2.3 MiB at 1024x600. */
+#define LAYER_BANDED (LCD_WIDTH * LCD_HEIGHT > 800 * 480)
+#define LAYER_ROWS 60
+#if LAYER_BANDED
+_Static_assert(LCD_HEIGHT % LAYER_ROWS == 0, "whole bands");
+static uint32_t *layer_ui;
+#endif
 static uint16_t *menu_background, *background_cached, *picture_cached;
 static bool layers_failed, layer_cached, picture_valid;
 /* The next scale is a menu background, to get the menu layer above the pad.
@@ -230,17 +228,6 @@ struct screenshot
 
 /* The caller owns the request until the LCD task signals completion. */
 static struct screenshot *capture_request;
-
-/* A shown rectangle in native buffer pixels: shown (x, y) is native
-   (y, 799 - x) at 90 degrees, (479 - y, x) at 270. */
-static struct rect native_rect(struct rect shown)
-{
-#if CONFIG_PCSX_LCD_ROTATE_180
-    return (struct rect){NATIVE_WIDTH - shown.y - shown.h, shown.x, shown.h, shown.w};
-#else
-    return (struct rect){shown.y, NATIVE_HEIGHT - shown.x - shown.w, shown.h, shown.w};
-#endif
-}
 
 /* The native pixel index of shown pixel (x, y). */
 static size_t native_index(unsigned x, unsigned y)
@@ -334,7 +321,7 @@ static bool source_blend_done(ppa_client_handle_t client, ppa_event_data_t *even
    client; ready and done are its handover and done signals. */
 static esp_err_t blend_into(ppa_client_handle_t client, SemaphoreHandle_t ready,
         SemaphoreHandle_t done, uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
-        const struct p4c5_overlay_crop *crop, unsigned width, unsigned height, unsigned x,
+        const struct p4_dsi_overlay_crop *crop, unsigned width, unsigned height, unsigned x,
         unsigned y, unsigned opacity)
 {
     if (!opacity || opacity > 100)
@@ -387,24 +374,25 @@ static esp_err_t blend_into(ppa_client_handle_t client, SemaphoreHandle_t ready,
     return ESP_OK;
 }
 
-esp_err_t p4c5_lcd_blend_crop(uint16_t *frame, const struct p4c5_overlay_crop *crop,
+esp_err_t p4_dsi_lcd_blend_crop(uint16_t *frame, const struct p4_dsi_overlay_crop *crop,
         unsigned width, unsigned height, unsigned x, unsigned y, unsigned opacity)
 {
     return blend_into(blend, blend_ready, blended, frame, NATIVE_WIDTH, NATIVE_HEIGHT, LCD_BYTES,
             crop, width, height, x, y, opacity);
 }
 
-esp_err_t p4c5_lcd_blend_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
-        const struct p4c5_overlay_crop *crop, unsigned width, unsigned height, unsigned x,
+esp_err_t p4_dsi_lcd_blend_source(uint16_t *frame, unsigned pic_w, unsigned pic_h, size_t bytes,
+        const struct p4_dsi_overlay_crop *crop, unsigned width, unsigned height, unsigned x,
         unsigned y, unsigned opacity)
 {
     return blend_into(source_blend, source_ready, source_blended, frame, pic_w, pic_h, bytes,
             crop, width, height, x, y, opacity);
 }
 
-esp_err_t p4c5_lcd_pad_scale(const uint32_t *small, unsigned small_w, unsigned small_h,
+esp_err_t p4_dsi_lcd_pad_scale(const uint32_t *small, unsigned small_w, unsigned small_h,
         const struct p4_pad_rect *r, uint32_t *strip)
 {
+    struct rect native = native_rect((struct rect){r->x, r->y, r->width, r->height});
     const ppa_srm_oper_config_t config = {
         .in = {
             .buffer = small,
@@ -415,16 +403,12 @@ esp_err_t p4c5_lcd_pad_scale(const uint32_t *small, unsigned small_w, unsigned s
         },
         .out = {
             .buffer = strip,
-            .buffer_size = P4C5_PAD_BYTES((size_t)r->width * r->height * sizeof(uint32_t)),
-            .pic_w = r->height, .pic_h = r->width,
+            .buffer_size = P4_DSI_PAD_BYTES((size_t)r->width * r->height * sizeof(uint32_t)),
+            .pic_w = native.w, .pic_h = native.h,
             .srm_cm = PPA_SRM_COLOR_MODE_ARGB8888,
         },
         /* As the frame scale */
-#if CONFIG_PCSX_LCD_ROTATE_180
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_270,
-#else
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
-#endif
+        .rotation_angle = PPA_ROTATION,
         .scale_x = 2.0f,
         .scale_y = 2.0f,
         .mode = PPA_TRANS_MODE_BLOCKING,
@@ -440,35 +424,29 @@ static struct rect bar_rect(int bar)
     return (struct rect){0, bar ? LCD_HEIGHT - bar_rows : 0, LCD_WIDTH, bar_rows};
 }
 
-/* Turns the drawn bars into native strips, each bar_rows wide and 800 tall. */
+/* Turns the drawn bars into native strips (the bar's native rectangle, rows
+   of it top first). */
 static void rotate_bars(void)
 {
     for (int bar = 0; bar < 2; bar++)
     {
         struct rect shown = bar_rect(bar), strip = native_rect(shown);
         const uint16_t *from = bars + (size_t)bar * bar_rows * LCD_WIDTH;
-        uint16_t *to = strips + (size_t)bar * bar_rows * NATIVE_HEIGHT;
+        uint16_t *to = strips + (size_t)bar * bar_rows * LCD_WIDTH;
 
-        (void)strip;
-        /* Shown (x, y) is native column y and row NATIVE_HEIGHT - 1 - x, or
-           column NATIVE_WIDTH - 1 - y and row x when turned by 180. */
         for (unsigned y = 0; y < bar_rows; y++)
         {
             const uint16_t *src = from + (size_t)y * LCD_WIDTH;
-#if CONFIG_PCSX_LCD_ROTATE_180
-            uint16_t *dst = to + (bar_rows - 1 - y);
 
-            for (unsigned x = 0; x < LCD_WIDTH; x++, dst += bar_rows)
-                *dst = src[x];
-#else
-            uint16_t *dst = to + (size_t)(LCD_WIDTH - 1) * bar_rows + y;
+            for (unsigned x = 0; x < LCD_WIDTH; x++)
+            {
+                struct rect n = native_rect((struct rect){x, shown.y + y, 1, 1});
 
-            for (unsigned x = 0; x < LCD_WIDTH; x++, dst -= bar_rows)
-                *dst = src[x];
-#endif
+                to[(size_t)(n.y - strip.y) * strip.w + n.x - strip.x] = src[x];
+            }
         }
     }
-    esp_cache_msync(strips, 2 * bar_rows * NATIVE_HEIGHT * 2,
+    esp_cache_msync(strips, 2 * bar_rows * LCD_WIDTH * 2,
             ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 }
 
@@ -491,8 +469,8 @@ static int start_blends(int index, int *wanted)
     {
         struct rect strip = native_rect(bar_rect(bar));
 
-        if (game.x <= strip.x && game.x + game.w >= strip.x + strip.w && game.y == 0
-                && game.h == NATIVE_HEIGHT)
+        if (game.x <= strip.x && game.x + game.w >= strip.x + strip.w && game.y <= strip.y
+                && game.y + game.h >= strip.y + strip.h)
             continue;
         /* Black, or the same text: no older text shows through. */
         if (border_version[index] == 0 || border_version[index] == bars_version)
@@ -501,9 +479,11 @@ static int start_blends(int index, int *wanted)
            strip's columns, else all. The CPU writes whole cache lines: drop
            old copies first. */
         bool columns_in_game = game.x <= strip.x && game.x + game.w >= strip.x + strip.w;
+        unsigned strip_end = strip.y + strip.h;
         struct { size_t from, to; } spans[2] = {
-            {0, columns_in_game ? game.y : NATIVE_HEIGHT},
-            {columns_in_game ? game.y + game.h : NATIVE_HEIGHT, NATIVE_HEIGHT},
+            {strip.y, columns_in_game ? MIN(MAX(game.y, strip.y), strip_end) : strip_end},
+            {columns_in_game ? MIN(MAX(game.y + game.h, strip.y), strip_end) : strip_end,
+                strip_end},
         };
         for (int i = 0; i < 2; i++)
         {
@@ -512,7 +492,7 @@ static int start_blends(int index, int *wanted)
             if (to > from)
                 esp_cache_msync((uint8_t *)frame + from, to - from, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
         }
-        for (unsigned y = 0; y < NATIVE_HEIGHT; y++)
+        for (unsigned y = strip.y; y < strip_end; y++)
         {
             uint16_t *row = frame + (size_t)y * NATIVE_WIDTH;
 
@@ -540,7 +520,7 @@ static int start_blends(int index, int *wanted)
     {
         struct rect strip = native_rect(bar_rect(bar));
         /* Border parts that hold this text (and the pad under it) keep it:
-           blending again would darken them. Strips run the whole height. */
+           blending again would darken them. */
         unsigned first = 0, rows = strip.h, left = 0, columns = strip.w;
         if (border_version[index] == bars_version)
         {
@@ -561,7 +541,7 @@ static int start_blends(int index, int *wanted)
         ++*wanted;
         const ppa_blend_oper_config_t config = {
             .in_bg = {
-                .buffer = strips + (size_t)bar * bar_rows * NATIVE_HEIGHT,
+                .buffer = strips + (size_t)bar * bar_rows * LCD_WIDTH,
                 .pic_w = strip.w,
                 .pic_h = strip.h,
                 .block_w = columns,
@@ -675,14 +655,20 @@ static esp_err_t clear_field_edges(int index)
     return result;
 }
 
-/* The game picture of buffer index in native pixels */
-static struct rect game_rect(int index)
+/* The game picture of buffer index in shown pixels */
+static struct rect shown_game(int index)
 {
     const struct geometry *geometry = &drawn[index];
 
-    return native_rect((struct rect){geometry->out_x, geometry->out_y,
+    return (struct rect){geometry->out_x, geometry->out_y,
             geometry->in_w * geometry->scale_x / SCALE_ONE,
-            geometry->in_h * geometry->scale_y / SCALE_ONE});
+            geometry->in_h * geometry->scale_y / SCALE_ONE};
+}
+
+/* The game picture of buffer index in native pixels */
+static struct rect game_rect(int index)
+{
+    return native_rect(shown_game(index));
 }
 
 /* Clears buffer index outside its game picture. */
@@ -717,10 +703,14 @@ static void clear_borders(int index)
    layer gets no pad: a pad change since then draws the menu again. A
    failed pad blend turns the pad off. False: the buffer is not to be shown
    (the menu layer failed). */
+#if LAYER_BANDED
+static void layer_band(unsigned y0, struct rect band);
+#endif
+
 static bool pad_compose(int index)
 {
-    uint32_t state = p4c5_touch_read();
-    unsigned opacity = p4c5_pad_opacity();
+    uint32_t state = p4_dsi_touch_read();
+    unsigned opacity = p4_dsi_pad_opacity();
     bool visible = (state & P4_VIRTUAL_PAD_VISIBLE) && (!menu_buffer[index] || layered[index]);
     struct rect game = game_rect(index);
     bool reuse = visible && pad_borders[index] && pad_state[index] == state &&
@@ -738,25 +728,31 @@ static bool pad_compose(int index)
     {
         esp_err_t result = ESP_OK;
         if (!pad_in_source[index])
-            result = p4c5_pad_draw(buffers[index], state, opacity,
+            result = p4_dsi_pad_draw(buffers[index], state, opacity,
                     reuse ? game.x : 0, reuse ? game.x + game.w : NATIVE_WIDTH,
                     reuse ? game.y : 0, reuse ? game.y + game.h : NATIVE_HEIGHT);
-        /* The game part came with the scale: the borders only, after a change */
+        /* The game part came with the scale: the borders beside it only
+           (shown left and right), after a change */
         else if (!reuse)
         {
-            result = p4c5_pad_draw(buffers[index], state, opacity, 0, NATIVE_WIDTH, 0, game.y);
-            if (result == ESP_OK)
-                result = p4c5_pad_draw(buffers[index], state, opacity, 0, NATIVE_WIDTH,
-                        game.y + game.h, NATIVE_HEIGHT);
+            struct rect shown = shown_game(index);
+            struct rect sides[2] = {
+                native_rect((struct rect){0, 0, shown.x, LCD_HEIGHT}),
+                native_rect((struct rect){shown.x + shown.w, 0, LCD_WIDTH - shown.x - shown.w,
+                        LCD_HEIGHT}),
+            };
+            for (int i = 0; i < 2 && result == ESP_OK; i++)
+                result = p4_dsi_pad_draw(buffers[index], state, opacity, sides[i].x,
+                        sides[i].x + sides[i].w, sides[i].y, sides[i].y + sides[i].h);
         }
         if (atomic_load(&output_failed))
             return false;
         if (result != ESP_OK)
         {
             pad_opacity[index] = 0;
-            p4c5_touch_set_enabled(false);
+            p4_dsi_touch_set_enabled(false);
             ESP_LOGW(TAG, "Virtual pad disabled: %s; needs %u KiB, PSRAM free %u KiB, "
-                    "largest %u KiB", esp_err_to_name(result), (unsigned)(p4c5_pad_bytes() / 1024),
+                    "largest %u KiB", esp_err_to_name(result), (unsigned)(p4_dsi_pad_bytes() / 1024),
                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                     (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
         }
@@ -768,16 +764,29 @@ static bool pad_compose(int index)
     }
     if (layered[index])
     {
-        const struct p4c5_overlay_crop crop = {layer_native, NATIVE_WIDTH, NATIVE_HEIGHT, 0, 0};
-        esp_err_t result = p4c5_lcd_blend_crop(buffers[index], &crop, NATIVE_WIDTH,
+#if LAYER_BANDED
+        esp_err_t result = ESP_OK;
+        for (unsigned y0 = 0; y0 < LCD_HEIGHT && result == ESP_OK; y0 += LAYER_ROWS)
+        {
+            struct rect band = native_rect((struct rect){0, y0, LCD_WIDTH, LAYER_ROWS});
+            const struct p4_dsi_overlay_crop crop = {layer_native, band.w, band.h, 0, 0};
+
+            layer_band(y0, band);
+            result = p4_dsi_lcd_blend_crop(buffers[index], &crop, band.w, band.h, band.x,
+                    band.y, 100);
+        }
+#else
+        const struct p4_dsi_overlay_crop crop = {layer_native, NATIVE_WIDTH, NATIVE_HEIGHT, 0, 0};
+        esp_err_t result = p4_dsi_lcd_blend_crop(buffers[index], &crop, NATIVE_WIDTH,
                 NATIVE_HEIGHT, 0, 0, 100);
+#endif
         if (result != ESP_OK && !atomic_load(&output_failed))
         {
             /* Not started: show the menu again from its picture. */
             ESP_LOGE(TAG, "Menu layer blend failed: %s; virtual pad off",
                     esp_err_to_name(result));
             atomic_store(&layer_broken, true);
-            p4c5_touch_set_enabled(false);
+            p4_dsi_touch_set_enabled(false);
             return false;
         }
     }
@@ -802,7 +811,7 @@ static void menu_redraw(void)
     if (picture_valid)
     {
         bool under = layer_cached && !atomic_load(&layer_broken)
-                && (p4c5_touch_read() & P4_VIRTUAL_PAD_VISIBLE);
+                && (p4_dsi_touch_read() & P4_VIRTUAL_PAD_VISIBLE);
         scale_layered = under;
         result = start_scale(under ? background_cached : picture_cached, p4_ui_width(),
                 p4_ui_height(), p4_ui_width() * 2, MENU_SOURCE, NO_FRAME, 0);
@@ -815,14 +824,14 @@ static void menu_redraw(void)
         pad_drawn = revision;
 }
 
-void p4c5_lcd_pad_changed(void)
+void p4_dsi_lcd_pad_changed(void)
 {
     atomic_fetch_add(&pad_revision, 1);
     p4_lcd_workers_wake();
 }
 
-/* Copies the shown picture of buffer index into pixels, 800x480 rows top
-   first. */
+/* Copies the shown picture of buffer index into pixels, LCD_WIDTH x
+   LCD_HEIGHT rows top first. */
 static void copy_shown(uint8_t *pixels, int index)
 {
     const uint16_t *frame = buffers[index];
@@ -964,11 +973,7 @@ void p4_lcd_panel(struct pcsx_panel *info)
     *info = (struct pcsx_panel){
         .width = LCD_WIDTH,
         .height = LCD_HEIGHT,
-#if CONFIG_PCSX_LCD_ROTATE_180
-        .rotation = 270,
-#else
-        .rotation = 90,
-#endif
+        .rotation = ROTATION,
         .format = PCSX_PANEL_RGB565,
         .align = LCD_ALIGN,
         .scanout = true,
@@ -1049,16 +1054,18 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
 
     /* Games fill the 4:3 area of the panel, menu pictures the whole panel.
        The width scales in 1/16 steps, allowing cropped edges or side
-       borders; 240 lines take a whole number of panel rows. */
+       borders; 240 lines take a whole number of panel rows where the area
+       height is a multiple of 240, else the height scales as the width. */
     struct pcsx_panel info;
     unsigned area_x = 0, area_y = 0, area_w = LCD_WIDTH, area_h = LCD_HEIGHT;
     p4_lcd_panel(&info);
     if (!menu_picture)
         pcsx_panel_game_area(&info, &area_x, &area_y, &area_w, &area_h);
-    unsigned rows = area_h / 240 ? area_h / 240 : 1;
+    bool whole_rows = area_h % 240 == 0;
+    unsigned rows = whole_rows && area_h / 240 ? area_h / 240 : 1;
     fit(width, area_w, true, &geometry.in_x, &geometry.in_w, &geometry.out_x,
             &geometry.scale_x);
-    fit(height, area_h / rows, false, &geometry.in_y, &geometry.in_h, &geometry.out_y,
+    fit(height, area_h / rows, !whole_rows, &geometry.in_y, &geometry.in_h, &geometry.out_y,
             &geometry.scale_y);
     geometry.out_x += area_x;
     geometry.out_y = geometry.out_y * rows + area_y;
@@ -1103,18 +1110,18 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
     /* The pad over the game is blended into a converted source frame at its
        size, then scaled with it; the LCD task draws only the borders. */
     pad_in_source[index] = false;
-    uint32_t pad = p4c5_touch_read();
+    uint32_t pad = p4_dsi_touch_read();
     if (result == ESP_OK && source_index >= 0 && (pad & P4_VIRTUAL_PAD_VISIBLE))
     {
-        const struct p4c5_pad_map map = {scaled.in_x, scaled.in_y, scaled.in_w, scaled.in_h,
+        const struct p4_dsi_pad_map map = {scaled.in_x, scaled.in_y, scaled.in_w, scaled.in_h,
             scaled.out_x, scaled.out_y, scaled.scale_x, scaled.scale_y};
-        esp_err_t blended_pad = p4c5_pad_source((uint16_t *)pixels, pitch / 2, height,
-                source_alloc_bytes(), &map, pad, p4c5_pad_opacity());
+        esp_err_t blended_pad = p4_dsi_pad_source((uint16_t *)pixels, pitch / 2, height,
+                source_alloc_bytes(), &map, pad, p4_dsi_pad_opacity());
         if (blended_pad == ESP_OK)
             pad_in_source[index] = true;
         else if (!atomic_load(&output_failed))
         {
-            p4c5_touch_set_enabled(false);
+            p4_dsi_touch_set_enabled(false);
             ESP_LOGW(TAG, "Virtual pad disabled: %s", esp_err_to_name(blended_pad));
         }
     }
@@ -1142,11 +1149,7 @@ static esp_err_t start_scale(const void *pixels, unsigned width, unsigned height
             .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
         },
         /* Counterclockwise: shown x runs up the native buffer at 90. */
-#if CONFIG_PCSX_LCD_ROTATE_180
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_270,
-#else
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
-#endif
+        .rotation_angle = PPA_ROTATION,
         .scale_x = (float)geometry.scale_x / SCALE_ONE,
         .scale_y = (float)geometry.scale_y / SCALE_ONE,
         .mode = PPA_TRANS_MODE_NON_BLOCKING,
@@ -1303,7 +1306,7 @@ void p4_lcd_frame_submit(int index, unsigned width, unsigned height, size_t pitc
     xTaskNotifyGive(output_task);
 }
 
-/* Copies the shown picture as presented into pixels (800x480). With pixels
+/* Copies the shown picture as presented into pixels (shown size). With pixels
    NULL it holds the shown buffer instead (held): no present until
    release_held(). */
 static esp_err_t capture_into(uint8_t *pixels)
@@ -1398,25 +1401,38 @@ uint32_t *p4_lcd_menu_layer(uint16_t **background)
     size_t bytes = (size_t)p4_ui_width() * p4_ui_height() * 2;
 
     *background = NULL;
-    if (!p4c5_touch_available() || layers_failed)
+    if (!p4_dsi_touch_available() || layers_failed)
         return NULL;
     /* Allocated once the pad shows; kept after that. */
-    if (!menu_layer && !(p4c5_touch_read() & P4_VIRTUAL_PAD_VISIBLE))
+    if (!menu_layer && !(p4_dsi_touch_read() & P4_VIRTUAL_PAD_VISIBLE))
         return NULL;
     if (!menu_layer)
     {
         menu_layer = heap_caps_malloc(bytes * 2, MALLOC_CAP_SPIRAM);
         menu_background = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
         background_cached = heap_caps_aligned_calloc(LCD_ALIGN, 1, bytes, MALLOC_CAP_SPIRAM);
+#if LAYER_BANDED
+        layer_native = heap_caps_aligned_calloc(LCD_ALIGN, 1, (size_t)LCD_WIDTH * LAYER_ROWS * 4,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        layer_ui = heap_caps_malloc(bytes * 2, MALLOC_CAP_SPIRAM);
+        bool layer_ui_ready = layer_ui != NULL;
+#else
         layer_native = heap_caps_aligned_calloc(LCD_ALIGN, 1, LCD_BYTES * 2,
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-        if (!menu_layer || !menu_background || !background_cached || !layer_native)
+        bool layer_ui_ready = true;
+#endif
+        if (!menu_layer || !menu_background || !background_cached || !layer_native
+                || !layer_ui_ready)
         {
             /* The menu then covers the pad: the pad turns off. */
             heap_caps_free(menu_layer);
             heap_caps_free(menu_background);
             heap_caps_free(background_cached);
             heap_caps_free(layer_native);
+#if LAYER_BANDED
+            heap_caps_free(layer_ui);
+            layer_ui = NULL;
+#endif
             menu_layer = layer_native = NULL;
             menu_background = background_cached = NULL;
             layers_failed = true;
@@ -1424,7 +1440,7 @@ uint32_t *p4_lcd_menu_layer(uint16_t **background)
                     "largest %u KiB",
                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                     (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
-            p4c5_touch_set_enabled(false);
+            p4_dsi_touch_set_enabled(false);
             return NULL;
         }
     }
@@ -1432,6 +1448,30 @@ uint32_t *p4_lcd_menu_layer(uint16_t **background)
     return menu_layer;
 }
 
+#if LAYER_BANDED
+/* The copy at the UI size; each blend turns it band by band. */
+static void turn_layer(void)
+{
+    memcpy(layer_ui, menu_layer, (size_t)p4_ui_width() * p4_ui_height() * 4);
+}
+
+/* The shown rows [y0, y0 + LAYER_ROWS) of the layer in the native band
+   buffer, as band (its native rectangle) */
+static void layer_band(unsigned y0, struct rect band)
+{
+    unsigned width = p4_ui_width(), height = p4_ui_height(), scale = ui_scale();
+
+    for (unsigned y = y0; y < y0 + LAYER_ROWS; y++)
+        for (unsigned x = 0; x < LCD_WIDTH; x++)
+        {
+            struct rect n = native_rect((struct rect){x, y, 1, 1});
+            unsigned ux = x / scale, uy = y / scale;
+
+            layer_native[(size_t)(n.y - band.y) * band.w + n.x - band.x] =
+                    ux < width && uy < height ? layer_ui[uy * width + ux] : 0;
+        }
+}
+#else
 /* The menu layer at the UI scale, turned into the native buffer */
 static void turn_layer(void)
 {
@@ -1447,6 +1487,7 @@ static void turn_layer(void)
                     layer_native[native_index(x * scale + dx, y * scale + dy)] = color;
         }
 }
+#endif
 
 /* Shows a menu picture; with layers, keeps copies for pad redraws and,
    while the pad shows, scales the background to get the layer above it. */
@@ -1494,7 +1535,7 @@ static esp_err_t menu_show(const uint16_t *picture, bool layers)
        again by the LCD task. */
     pad_drawn = atomic_load(&pad_revision);
     scale_layered = layer_cached && !atomic_load(&layer_broken)
-            && (p4c5_touch_read() & P4_VIRTUAL_PAD_VISIBLE);
+            && (p4_dsi_touch_read() & P4_VIRTUAL_PAD_VISIBLE);
     while ((result = start_scale(scale_layered ? background_cached : picture, p4_ui_width(),
             p4_ui_height(), p4_ui_width() * 2, MENU_SOURCE, NO_FRAME, 0)) == ESP_ERR_NOT_FOUND)
     {
@@ -1582,7 +1623,7 @@ static esp_err_t dsi_init(void)
         .num_data_lanes = 2,
         /* IDF selects the PHY reference clock for the chip revision. */
         .phy_clk_src = 0,
-        .lane_bit_rate_mbps = p4c5_dsi_panel.lane_mbps,
+        .lane_bit_rate_mbps = p4_dsi_panel.lane_mbps,
     };
     const esp_lcd_dbi_io_config_t io = {
         .virtual_channel = 0,
@@ -1592,16 +1633,25 @@ static esp_err_t dsi_init(void)
     const esp_lcd_dpi_panel_config_t dpi = {
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
-        .dpi_clock_freq_mhz = p4c5_dsi_panel.clock_mhz,
+        .dpi_clock_freq_mhz = p4_dsi_panel.clock_mhz,
         .in_color_format = LCD_COLOR_FMT_RGB565,
         .out_color_format = LCD_COLOR_FMT_RGB565,
         .num_fbs = LCD_BUFFERS,
-        .video_timing = p4c5_dsi_panel.timing,
+        .video_timing = p4_dsi_panel.timing,
     };
     const esp_lcd_dpi_panel_event_callbacks_t callbacks = {
         .on_frame_buf_complete = refresh_done,
     };
-    esp_err_t result = p4c5_dsi_panel.power();
+    /* The driver sizes its buffers from the timing; this file from the
+       board's Kconfig size: they must agree. */
+    if (p4_dsi_panel.timing.h_size != NATIVE_WIDTH || p4_dsi_panel.timing.v_size != NATIVE_HEIGHT)
+    {
+        ESP_LOGE(TAG, "Panel timing %ux%u is not the native %ux%u",
+                (unsigned)p4_dsi_panel.timing.h_size, (unsigned)p4_dsi_panel.timing.v_size,
+                NATIVE_WIDTH, NATIVE_HEIGHT);
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t result = p4_dsi_panel.power();
 
     if (result == ESP_OK)
         result = esp_ldo_acquire_channel(&power, &dsi_power);
@@ -1609,9 +1659,9 @@ static esp_err_t dsi_init(void)
         result = esp_lcd_new_dsi_bus(&bus, &dsi);
     if (result == ESP_OK)
         result = esp_lcd_new_panel_io_dbi(dsi, &io, &panel_io);
-    for (size_t i = 0; result == ESP_OK && i < p4c5_dsi_panel.command_count; i++)
+    for (size_t i = 0; result == ESP_OK && i < p4_dsi_panel.command_count; i++)
     {
-        const struct dsi_init_command *command = &p4c5_dsi_panel.commands[i];
+        const struct dsi_init_command *command = &p4_dsi_panel.commands[i];
 
         result = esp_lcd_panel_io_tx_param(panel_io, command->command, command->data,
                 command->size);
@@ -1635,7 +1685,7 @@ static esp_err_t dsi_init(void)
     if (result == ESP_OK)
         result = esp_lcd_panel_init(panel);
     if (result == ESP_OK)
-        result = p4c5_dsi_panel.backlight(true);
+        result = p4_dsi_panel.backlight(true);
     return result;
 }
 
@@ -1643,7 +1693,7 @@ static esp_err_t dsi_init(void)
    interrupts go to the core that does it. */
 static esp_err_t accelerators_init(void)
 {
-    p4c5_pad_init();
+    p4_dsi_pad_init();
     const ppa_client_config_t ppa_config = {
         .oper_type = PPA_OPERATION_SRM,
     };
@@ -1720,7 +1770,7 @@ static esp_err_t accelerators_start(void)
 
     if (!init.done)
         return ESP_ERR_NO_MEM;
-    if (xTaskCreatePinnedToCore(accelerators_task, "p4c5_ppa", 4096, &init, 4, NULL, 1)
+    if (xTaskCreatePinnedToCore(accelerators_task, "p4_dsi_ppa", 4096, &init, 4, NULL, 1)
             == pdPASS)
         xSemaphoreTake(init.done, portMAX_DELAY);
     vSemaphoreDelete(init.done);
@@ -1748,7 +1798,7 @@ esp_err_t p4_lcd_init(void)
 #if CONFIG_PCSX_P4_OSD
     bar_rows = P4_OSD_ROWS * ui_scale();
     bars = heap_caps_calloc(2, (size_t)bar_rows * LCD_WIDTH * 2, MALLOC_CAP_SPIRAM);
-    strips = heap_caps_aligned_calloc(LCD_ALIGN, 2, (size_t)bar_rows * NATIVE_HEIGHT * 2,
+    strips = heap_caps_aligned_calloc(LCD_ALIGN, 2, (size_t)bar_rows * LCD_WIDTH * 2,
             MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
     if (!bars || !strips)
         return ESP_ERR_NO_MEM;
@@ -1787,8 +1837,8 @@ esp_err_t p4_lcd_init(void)
         return ESP_ERR_NO_MEM;
 #endif
 
-    ESP_LOGI(TAG, "%s %ux%u (native %ux%u), DSI 2 lanes %u Mbps, PPA scaling", p4c5_dsi_panel.name,
-            LCD_WIDTH, LCD_HEIGHT, NATIVE_WIDTH, NATIVE_HEIGHT, p4c5_dsi_panel.lane_mbps);
+    ESP_LOGI(TAG, "%s %ux%u (native %ux%u), DSI 2 lanes %u Mbps, PPA scaling", p4_dsi_panel.name,
+            LCD_WIDTH, LCD_HEIGHT, NATIVE_WIDTH, NATIVE_HEIGHT, p4_dsi_panel.lane_mbps);
     unsigned source_w, source_h;
     source_size(&source_w, &source_h);
     ESP_LOGI(TAG, "Frame sources: %d x %ux%u, PSRAM free %zu KiB", SOURCES, source_w, source_h,

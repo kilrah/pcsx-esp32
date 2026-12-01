@@ -4,8 +4,9 @@
 cmake_minimum_required(VERSION 3.16)
 
 set(IDF_TARGET "esp32p4" CACHE STRING "ESP-IDF target")
-set(PCSX_BOARD "espemu" CACHE STRING "Board backend: espemu, p4_nano, wt9234 or osptek_p4c5")
-set_property(CACHE PCSX_BOARD PROPERTY STRINGS espemu p4_nano wt9234 osptek_p4c5)
+set(PCSX_BOARD "espemu" CACHE STRING
+    "Board backend: espemu, p4_nano, wt9234, osptek_p4c5 or waveshare_p4_7b")
+set_property(CACHE PCSX_BOARD PROPERTY STRINGS espemu p4_nano wt9234 osptek_p4c5 waveshare_p4_7b)
 if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/boards/${PCSX_BOARD}/CMakeLists.txt")
     message(FATAL_ERROR "Unknown PCSX_BOARD: ${PCSX_BOARD}")
 endif()

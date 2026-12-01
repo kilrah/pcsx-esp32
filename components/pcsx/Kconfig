@@ -57,13 +57,13 @@ config PCSX_SPU_MIX_LONG_CHECK
 
 config PCSX_IRAM_MORE_HOT
     bool
-    default y if !PCSX_P4C5
+    default y if !PCSX_P4_DSI
     depends on IDF_TARGET_ESP32P4
     help
         Five more hot GPU, GTE and SPU functions (about 7 KB) and the HLE
-        BIOS data (about 4 KB) stay in internal RAM. Off on the OSPTEK P4C5:
-        with Wi-Fi, the 800x480 LCD and touch, its static internal data does
-        not fit below the 512 KB L2 cache.
+        BIOS data (about 4 KB) stay in internal RAM. Off on the DSI panel
+        boards: on the OSPTEK P4C5, with Wi-Fi, the 800x480 LCD and touch,
+        its static internal data does not fit below the 512 KB L2 cache.
 
 config PCSX_UNAI_PIE_LONG_CHECK
     bool "Long check of the vector polygon spans"

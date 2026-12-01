@@ -1,0 +1,13 @@
+# Waveshare ESP32-P4-WIFI6-Touch-LCD-7B defaults, after sdkconfig.p4.defaults.
+# Experimental: built, not run on the board.
+# Chip revision v3.x (Waveshare's rev3_x profile).
+CONFIG_ESP32P4_REV_MIN_300=y
+# PSRAM at 200 MHz as in Waveshare's examples for this board.
+# CONFIG_SPIRAM_SPEED_250M is not set
+CONFIG_SPIRAM_SPEED_200M=y
+# ESP32-C6 Wi-Fi co-processor on SDMMC slot 1. Its factory firmware is
+# ESP-Hosted 1.4; the menu's Wi-Fi needs a 2.x slave, so it is off.
+CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
+# CONFIG_PCSX_P4_WIFI is not set
+# TLS buffers in PSRAM
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y

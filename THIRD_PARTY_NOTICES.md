@@ -113,6 +113,14 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - `boards/osptek_p4c5/p4c5_init.h`: 18 panel initialization entries under
   CC BY 4.0, Copyright (c) 2026 OSPTEK 鱼鹰光电; see
   `boards/osptek_p4c5/LICENSE.osptek-display` (P4C5).
+- `boards/waveshare_p4_7b/ws7b_panel.c`: the EK79007 initialization entries
+  of Espressif's `esp_lcd_ek79007` 2.0.2 (esp-iot-solution
+  `bd85f52467353dae3bd5f551054795287b0042a4`), Copyright 2023-2024 Espressif
+  Systems (Shanghai) CO LTD, Apache-2.0; see
+  `boards/waveshare_p4_7b/LICENSE.esp_lcd_ek79007`. The link timing and pins
+  follow Waveshare's board description in
+  [waveshare_boards](https://github.com/waveshareteam/waveshare_boards)
+  (Apache-2.0) (Waveshare 7B).
 
 ## ESP-IDF, registry packages and toolchain
 
