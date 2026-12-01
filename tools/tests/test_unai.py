@@ -120,57 +120,6 @@ class UnaiTest(unittest.TestCase):
                                         timeout=120)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
 
-    def run_pairs(self, stride=(), mutant=None):
-        with tempfile.TemporaryDirectory() as directory:
-            unai = Path(directory) / "unai"
-            shutil.copytree(REPO / "components/pcsx/unai", unai)
-            if mutant:
-                text = (unai / "unai_poly.c").read_text()
-                self.assertEqual(text.count(mutant[0]), 1, mutant[0])
-                (unai / "unai_poly.c").write_text(text.replace(*mutant))
-            binary = Path(directory) / "unai_g8_pairs_test"
-            build = subprocess.run([
-                shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1",
-                "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-                "-DPCSX_GPU_APPROX", *stride, "-I" + str(unai),
-                str(REPO / "tools/tests/unai_g8_pairs_test.c"), str(unai / "unai_poly.c"),
-                "-o", str(binary),
-            ], capture_output=True, text=True)
-            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-            return subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
-
-    def test_8bpp_lit_pairs(self):
-        # GPU Approx: flat-lit 8 bpp rows take one texel per pixel pair where
-        # the texel step allows, each pixel with its own dither
-        for stride in ((), ("-DPCSX_VRAM_STRIDE=1056",)):
-            with self.subTest(stride=stride):
-                run = self.run_pairs(stride)
-                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertIn("PASS", run.stdout)
-        mutants = {
-            "pairs stepped by one pixel": (
-                "LIT8P_PAIR(p, s_); \\\n\tdst += 2; u += 2 * u_inc; v += 2 * v_inc;",
-                "LIT8P_PAIR(p, s_); \\\n\tdst += 2; u += u_inc; v += v_inc;"),
-            "texel step ignored": ("int pairs = pair_step && (pair_step == -1 ||",
-                                   "int pairs = pair_step && (1 ||"),
-            "second pixel with the first dither": (
-                "b = ((key[i] & 7) - 4) * 16;", "b = ((key[i] >> 3) - 4) * 16;"),
-            "pairs at x & 3 of 2 with the first pair": (
-                "\t\tq0 = pt[1];\n\t\tq1 = pt[0];\n", ""),
-            "mask bit of the second pixel dropped": ("((s) & 0x8000) * 0x10001u)",
-                                                     "((s) & 0x8000))"),
-            "dither pairs of the first row for all": ("const int16_t *dl = dither[yi];",
-                                                      "const int16_t *dl = dither[y & 3];"),
-            "pairs of the first two pixels only": ("b = lit8_pair(dl[2], dl[3]);",
-                                                   "b = lit8_pair(dl[0], dl[1]);"),
-            "tables kept over a change of form": (
-                "if (lit8.bgr != ~0u || lit8.pbgr != bgr) {", "if (lit8.pbgr != bgr) {"),
-            "rows per dither value kept over the pairs": ("\t\t\tlit8.bgr = ~0u;\n", ""),
-        }
-        for name, mutant in mutants.items():
-            with self.subTest(mutant=name):
-                self.assertNotEqual(self.run_pairs(mutant=mutant).returncode, 0)
-
     def test_polygon_spans_match_renderer_with_vector_pass(self):
         # The renderer comparison with the C model of unai_poly_esp_pie.S in
         # use: spans over their CLUT or texels, texture windows, transparent
@@ -498,6 +447,158 @@ class UnaiTest(unittest.TestCase):
             with self.subTest(fast=fast, stride=stride):
                 self.assertEqual(self.run_rows(stride, fast=fast), reference)
 
+    def run_program(self, test, stride=1024, mutant=None, fast=True, extra=()):
+        with tempfile.TemporaryDirectory() as directory:
+            run = self.run_renderer(Path(directory), test, stride, mutant, fast, extra)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("hash=", run.stdout)
+        return run.stdout
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_flat_blend_matches_core(self):
+        # Flat blended spans through the renderer as the core loop, with and
+        # without the accurate blending option (mode 0 then stays in the core)
+        for extra in ((), ("-DGPU_UNAI_USE_ACCURATE_BLENDING",)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_program("unai_flat_blend_test", extra=extra),
+                                 self.run_program("unai_flat_blend_test", fast=False, extra=extra))
+        extra = ("-DGPU_UNAI_USE_ACCURATE_BLENDING",)
+        mutant = ("unai/unai_poly.h", "#define UNAI_POLY_BLEND0 0", "#define UNAI_POLY_BLEND0 1")
+        self.assertNotEqual(self.run_program("unai_flat_blend_test", mutant=mutant, extra=extra),
+                            self.run_program("unai_flat_blend_test", fast=False, extra=extra))
+
+    def run_pairs(self, stride=(), mutant=None):
+        with tempfile.TemporaryDirectory() as directory:
+            unai = Path(directory) / "unai"
+            shutil.copytree(REPO / "components/pcsx/unai", unai)
+            if mutant:
+                text = (unai / "unai_poly.c").read_text()
+                self.assertEqual(text.count(mutant[0]), 1, mutant[0])
+                (unai / "unai_poly.c").write_text(text.replace(*mutant))
+            binary = Path(directory) / "unai_g8_pairs_test"
+            build = subprocess.run([
+                shutil.which("cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
+                "-DPCSX_GPU_APPROX", *stride, "-I" + str(unai),
+                str(REPO / "tools/tests/unai_g8_pairs_test.c"), str(unai / "unai_poly.c"),
+                "-o", str(binary),
+            ], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            return subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
+
+    def test_8bpp_lit_pairs(self):
+        # GPU Approx: flat-lit 8 bpp rows take one texel per pixel pair where
+        # the texel step allows, each pixel with its own dither
+        for stride in ((), ("-DPCSX_VRAM_STRIDE=1056",)):
+            with self.subTest(stride=stride):
+                run = self.run_pairs(stride)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("PASS", run.stdout)
+        mutants = {
+            "pairs stepped by one pixel": (
+                "LIT8P_PAIR(p, s_); \\\n\tdst += 2; u += 2 * u_inc; v += 2 * v_inc;",
+                "LIT8P_PAIR(p, s_); \\\n\tdst += 2; u += u_inc; v += v_inc;"),
+            "texel step ignored": ("int pairs = pair_step && (pair_step == -1 ||",
+                                   "int pairs = pair_step && (1 ||"),
+            "second pixel with the first dither": (
+                "b = ((key[i] & 7) - 4) * 16;", "b = ((key[i] >> 3) - 4) * 16;"),
+            "pairs at x & 3 of 2 with the first pair": (
+                "\t\tq0 = pt[1];\n\t\tq1 = pt[0];\n", ""),
+            "mask bit of the second pixel dropped": ("((s) & 0x8000) * 0x10001u)",
+                                                     "((s) & 0x8000))"),
+            "dither pairs of the first row for all": ("const int16_t *dl = dither[yi];",
+                                                      "const int16_t *dl = dither[y & 3];"),
+            "pairs of the first two pixels only": ("b = lit8_pair(dl[2], dl[3]);",
+                                                   "b = lit8_pair(dl[0], dl[1]);"),
+            "tables kept over a change of form": (
+                "if (lit8.bgr != ~0u || lit8.pbgr != bgr) {", "if (lit8.pbgr != bgr) {"),
+            "rows per dither value kept over the pairs": ("\t\t\tlit8.bgr = ~0u;\n", ""),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.run_pairs(mutant=mutant).returncode, 0)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_8bpp_lit_rows(self):
+        # Flat-lit 8 bpp rows as the core loop: a quad over its CLUT row,
+        # small and large halves with new lights
+        for stride in (1024, 1056):
+            with self.subTest(stride=stride):
+                self.assertEqual(self.run_program("unai_g8_rows_test", stride),
+                                 self.run_program("unai_g8_rows_test", stride, fast=False))
+        reference = self.run_program("unai_g8_rows_test", fast=False)
+        mutants = {
+            "dither rows": ("unai/unai_poly.c", "int32_t acc = (d - 4) * 16;",
+                            "int32_t acc = (d - 4) * 8;"),
+            "tables kept over a new light": ("unai/unai_poly.c", "\t\t\tlit8.valid = 0;\n", ""),
+            "dither rows of the first row for all": ("unai/unai_poly.c",
+                "const int16_t *dl = dither[(y + i * (int32_t)step) & 3];",
+                "const int16_t *dl = dither[y & 3];"),
+            "component fields": ("unai/unai_poly.c", "(uint16_t)(clamp5(acc >> 7) << (c * 5));",
+                                 "(uint16_t)(clamp5(acc >> 7) << (c * 4));"),
+            "mask bit dropped": ("unai/unai_poly.c", "(p)[64 + (((s) >> 10) & 31)] | ((s) & 0x8000))",
+                                 "(p)[64 + (((s) >> 10) & 31)])"),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.run_program("unai_g8_rows_test", mutant=mutant), reference)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_blended_rows_after_clut_write(self):
+        # A half in the core loop that writes the CLUT: the blended rows after
+        # it check their table again
+        for stride in (1024, 1056):
+            with self.subTest(stride=stride):
+                self.assertEqual(self.run_program("unai_lb_clut_test", stride),
+                                 self.run_program("unai_lb_clut_test", stride, fast=False))
+        mutant = ("plugins/gpu_unai/gpu_raster_polygon.h",
+                  "\t\t\t\t\tunai_poly_checked = 0;\n\t\t\t\t}\n\t\t\t}", "\t\t\t\t}\n\t\t\t}")
+        self.assertNotEqual(self.run_program("unai_lb_clut_test", mutant=mutant),
+                            self.run_program("unai_lb_clut_test", fast=False))
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_blended_rows_modes(self):
+        # Blending modes 0 and 2 through the rows as the core loop, with and
+        # without the accurate blending option
+        for extra in ((), ("-DGPU_UNAI_USE_ACCURATE_BLENDING",)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_program("unai_lb_blend_test", extra=extra),
+                                 self.run_program("unai_lb_blend_test", fast=False, extra=extra))
+        reference = self.run_program("unai_lb_blend_test", fast=False)
+        mutants = {
+            "blending modes 0 and 2 swapped": ("plugins/gpu_unai/gpu_raster_polygon.h",
+                "gpuPolySpanFn<0x223> ? 0 :", "gpuPolySpanFn<0x223> ? 2 :"),
+            "blending mode 2 without clamp": ("unai/unai_poly.c",
+                "((diff - borrows) & (borrows - (borrows >> 5)))", "(diff - borrows)"),
+            "mode 0 rows with accurate blending": ("plugins/gpu_unai/gpu_raster_polygon.h",
+                "#ifndef GPU_UNAI_USE_ACCURATE_BLENDING\n\t\t\t\tgpuPolySpanDriver == gpuPolySpanFn<0x223>",
+                "#if 1\n\t\t\t\tgpuPolySpanDriver == gpuPolySpanFn<0x223>"),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                extra = ("-DGPU_UNAI_USE_ACCURATE_BLENDING",) if "accurate" in name else ()
+                self.assertNotEqual(
+                    self.run_program("unai_lb_blend_test", mutant=mutant, extra=extra),
+                    self.run_program("unai_lb_blend_test", fast=False, extra=extra)
+                    if extra else reference)
+
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
+    def test_port_rows_accurate_blending(self):
+        # With GPU_UNAI_USE_ACCURATE_BLENDING the port leaves blending mode 0
+        # to the core loop: random polygons draw as the core loops draw them
+        extra = ("-DGPU_UNAI_USE_ACCURATE_BLENDING",)
+
+        def rows(fast, mutant=None):
+            with tempfile.TemporaryDirectory() as directory:
+                run = self.run_renderer(Path(directory), "unai_rows_test", 1024, mutant, fast,
+                                        extra)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            return run.stdout
+        reference = rows(False)
+        self.assertEqual(rows(True), reference)
+        mutant = ("unai/unai_poly.h", "#define UNAI_POLY_BLEND0 0", "#define UNAI_POLY_BLEND0 1")
+        self.assertNotEqual(rows(True, mutant), reference)
+
     @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler required")
     def test_port_rows_mutants(self):
         mutants = {
@@ -511,21 +612,19 @@ class UnaiTest(unittest.TestCase):
             "rows over their CLUT": ("plugins/gpu_unai/gpu_raster_polygon.h",
                 "} else if ((crow < ya || crow >= ya + loop1) &&", "} else if ("),
             "blended rows over their CLUT": ("plugins/gpu_unai/gpu_raster_polygon.h",
-                "\t\t\t\tif ((crow < ya || crow >= ya + loop1) &&\n\t\t\t\t    unai_poly_4bpp_lb_rows(",
-                "\t\t\t\tif (1 &&\n\t\t\t\t    unai_poly_4bpp_lb_rows("),
+                "\t\t\t\tif (crow < ya || crow >= ya + loop1) {\n\t\t\t\t\tif (unai_poly_4bpp_lb_rows(",
+                "\t\t\t\tif (1) {\n\t\t\t\t\tif (unai_poly_4bpp_lb_rows("),
             "blending modes swapped": ("plugins/gpu_unai/gpu_raster_polygon.h",
                 "PolySpanPort<0x22b> ? 1 :", "PolySpanPort<0x22b> ? 3 :"),
+            "blending modes 0 and 2 swapped": ("plugins/gpu_unai/gpu_raster_polygon.h",
+                "gpuPolySpanFn<0x223> ? 0 :", "gpuPolySpanFn<0x223> ? 2 :"),
+            "blending mode 2 without clamp": ("unai/unai_poly.c",
+                "((diff - borrows) & (borrows - (borrows >> 5)))", "(diff - borrows)"),
             "Gouraud odd first row": ("plugins/gpu_unai/gpu_raster_polygon.h",
                 "\t\t\t\tif ((ya ^ lp) & 1) {", "\t\t\t\tif (0) {"),
             "Gouraud steps not scaled": ("plugins/gpu_unai/gpu_raster_polygon.h",
                 "sg3 = dg3 * rstep", "sg3 = dg3"),
         }
-        path = REPO / "components/pcsx/core/plugins/gpu_unai/gpu_raster_polygon.h"
-        source = path.read_text()
-        clut_forms = (mutants['blended rows over their CLUT'], ('plugins/gpu_unai/gpu_raster_polygon.h', '\t\t\t\tif (crow < ya || crow >= ya + loop1) {\n\t\t\t\t\tif (unai_poly_4bpp_lb_rows(', '\t\t\t\tif (1) {\n\t\t\t\t\tif (unai_poly_4bpp_lb_rows('))
-        matches = [form for form in clut_forms if source.count(form[1]) == 1]
-        self.assertEqual(len(matches), 1)
-        mutants['blended rows over their CLUT'] = matches[0]
         reference = self.run_rows(1024, fast=False)
         for name, mutant in mutants.items():
             with self.subTest(mutant=name), tempfile.TemporaryDirectory() as directory:

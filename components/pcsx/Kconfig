@@ -87,8 +87,8 @@ config PCSX_GPU_APPROX
     depends on IDF_TARGET_ESP32P4
     help
         Adds the menu item GPU Approx (saved) and the console command
-        'approx off|auto|auto+|full|flat|auto+flat|full+flat'. Full: flat-lit 4 bpp polygon rows and
-        Gouraud 4 bpp vector passes take one texel per pixel pair (half
+        'approx off|auto|auto+|full|flat|auto+flat|full+flat'. Full: flat-lit 4 bpp and 8 bpp polygon
+        rows and Gouraud 4 bpp vector passes take one texel per pixel pair (half
         horizontal texture resolution); the Gouraud passes also take one
         lighting and dither value per pair (each pair one color). Auto: the
         texel per pair only in triangles whose texture is magnified along
