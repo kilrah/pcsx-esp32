@@ -160,7 +160,7 @@ config PCSX_GPU_APPROX_FLAT
 
 config PCSX_RV32REC_CODE_KB
     int "RV32 recompiler code cache size (KiB)"
-    default 13312
+    default 8192
     range 512 16384
     depends on PCSX_RV32REC
     help

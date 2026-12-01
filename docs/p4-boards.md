@@ -9,9 +9,8 @@
   - An explicit `SDKCONFIG_DEFAULTS` list must hold `sdkconfig.p4.defaults`
     after `sdkconfig.defaults`; older lists without it lose the P4 settings
     (PSRAM, L2 cache, console, partitions, Wi-Fi, recompiler).
-  - The board files keep the board values: a 13312 KiB recompiler code
-    cache on the P4 Nano and WT9234-TINY, 10240 KiB on the OSPTEK P4C5, the
-    WT9234-TINY console on USB Serial/JTAG.
+  - The board files keep the board values, such as the WT9234-TINY console
+    on USB Serial/JTAG.
   - Defaults apply to a new `sdkconfig` only; an existing
     `<build dir>/sdkconfig` keeps its values.
 

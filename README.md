@@ -93,7 +93,7 @@ tools/run-espemu.sh
 | Option (`CONFIG_PCSX_...`) | What it does | ESP-EMU | P4 Nano | WT9234-TINY | P4C5 |
 | --- | --- | --- | --- | --- | --- |
 | `RV32REC` | RV32 dynamic recompiler | - | on | on | on |
-| `RV32REC_CODE_KB` | Dynamic recompiler code cache (KiB) | - | 13312 | 13312 | 10240 |
+| `RV32REC_CODE_KB` | Dynamic recompiler code cache (KiB) | - | 8192 | 8192 | 8192 |
 | `GPU_APPROX` | GPU Approx in the menu and console | off | on | on | on |
 | `GPU_APPROX_DEFAULT` | GPU Approx before a saved choice | - | Flat | Flat | Flat |
 | `GPU_APPROX_FLAT` | Flat vertex color spread limit (of 255) | - | 16 | 16 | 16 |

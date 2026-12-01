@@ -1,6 +1,4 @@
 # OSPTEK P4C5 defaults, after sdkconfig.p4.defaults.
-# Leave PSRAM for cached menu layers and virtual controls.
-CONFIG_PCSX_RV32REC_CODE_KB=10240
 # The speaker plays little below 250 Hz and distorts on lower notes.
 CONFIG_PCSX_P4_AUDIO_HIGH_PASS=y
 CONFIG_PCSX_P4_AUDIO_HIGH_PASS_HZ=300
