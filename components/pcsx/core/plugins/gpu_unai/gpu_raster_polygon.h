@@ -761,15 +761,44 @@ void gpuDrawPolyFT(const PtrUnion packet, const PP gpuPolySpanDriverIn, u32 is_q
 				      gpu_unai.DitherLut16))
 					continue;
 			}
-			// Rows for flat-lit 4 bpp halves with blending mode 1 or 3
-			if ((gpuPolySpanDriver == PolySpanPort<0x22b> || gpuPolySpanDriver == PolySpanPort<0x23b>)
-			    && !pi && !IL) {
+			// Rows for blended flat-lit 4 bpp halves (modes 0 and 2: spans in
+			// the core loop; mode 0 as gpuBlendingGeneric<0>() without the
+			// accurate blending option)
+			int lb_mode =
+#ifndef GPU_UNAI_USE_ACCURATE_BLENDING
+				gpuPolySpanDriver == gpuPolySpanFn<0x223> ? 0 :
+#endif
+				gpuPolySpanDriver == PolySpanPort<0x22b> ? 1 :
+				gpuPolySpanDriver == gpuPolySpanFn<0x233> ? 2 :
+				gpuPolySpanDriver == PolySpanPort<0x23b> ? 3 : -1;
+			if (lb_mode >= 0 && !pi && !IL) {
 				s32 crow = gpu_unai.clut_y;
 				struct unai_poly_rows r = { (uint16_t *)PixelBase, ya, loop1, x3, dx3, x4, dx4,
 					u3, du3, v3, dv3, xmin, xmax, (uint32_t)li };
-				if ((crow < ya || crow >= ya + loop1) &&
-				    unai_poly_4bpp_lb_rows(&r, (const unai_poly_inn *)&gpu_unai.inn,
-				      gpu_unai.DitherLut16, gpuPolySpanDriver == PolySpanPort<0x22b> ? 1 : 3))
+				if (crow < ya || crow >= ya + loop1) {
+					if (unai_poly_4bpp_lb_rows(&r, (const unai_poly_inn *)&gpu_unai.inn,
+					      gpu_unai.DitherLut16, lb_mode))
+						continue;
+				} else if (!(lb_mode & 1)) {
+					// The core loop may write the CLUT: later halves check
+					// the table again
+					unai_poly_checked = 0;
+				}
+			}
+			// Rows for flat-lit 8 bpp halves: they read the texels and CLUT
+			// at each pixel as the core loop
+			if (gpuPolySpanDriver == gpuPolySpanFn<0x241> && !pi && !IL) {
+				struct unai_poly_rows r = { (uint16_t *)PixelBase, ya, loop1, x3, dx3, x4, dx4,
+					u3, du3, v3, dv3, xmin, xmax, (uint32_t)li };
+#ifdef PCSX_GPU_APPROX
+				if (__atomic_load_n(&pcsx_gpu_approx, __ATOMIC_RELAXED)) {
+					if (unai_poly_8bpp_lp_rows(&r, (const unai_poly_inn *)&gpu_unai.inn,
+					      gpu_unai.DitherLut16))
+						continue;
+				} else
+#endif
+				if (unai_poly_8bpp_ld_rows(&r, (const unai_poly_inn *)&gpu_unai.inn,
+				      gpu_unai.DitherLut16))
 					continue;
 			}
 #endif
