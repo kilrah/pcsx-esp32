@@ -25,6 +25,34 @@
 | ![In-game menu on the OSPTEK P4C5](docs/images/menu.png) | ![Virtual Pad at 100% opacity](docs/images/virtual-pad.png) |
 | Menu | Virtual Pad (100% opacity) |
 
+## Performance
+
+- OSPTEK P4C5, RV32 dynamic recompiler, GPU Approx Flat, Frame Rate Game.
+- Speed is emulated time as a percentage of real time. Task times are per
+  emulated frame.
+
+| Game | Scene | Speed | Emulator (CPU0) | GPU thread (CPU1) |
+| --- | --- | ---: | ---: | ---: |
+| Tekken 3 | Fight | 98.1-98.9% | 12.1-12.6 ms | 16.7-16.9 ms |
+| Gran Turismo 2 (Arcade) | Race, 30 fps game | 99.7-100% | 12.1-12.2 ms | 10.0-10.1 ms |
+| Tony Hawk's Pro Skater 2 | Skating | 99.7-99.8% | 9.5-9.6 ms | 12.3-12.4 ms |
+| Mr. Driller | Title, 2D | 99.9-100% | 3.2-3.9 ms | 6.2-6.3 ms |
+
+- P4 Nano and WT9234-TINY ran the same scenes at 99.6-100% speed.
+
+| | |
+| --- | --- |
+| ![Tekken 3](docs/images/tekken3.png) | ![Gran Turismo 2](docs/images/gran-turismo-2.png) |
+| Tekken 3 | Gran Turismo 2 (Arcade) |
+| ![Tony Hawk's Pro Skater 2](docs/images/thps2.png) | ![Mr. Driller](docs/images/mr-driller.png) |
+| Tony Hawk's Pro Skater 2 | Mr. Driller |
+
+- Game screenshots:
+  - Tekken 3: © Bandai Namco Entertainment Inc.
+  - Gran Turismo 2: © Sony Interactive Entertainment Inc.
+  - Tony Hawk's Pro Skater 2: © Activision Publishing, Inc.
+  - Mr. Driller: © Bandai Namco Entertainment Inc.
+
 ## Layout
 
 - `components/pcsx/core/`: upstream PCSX ReARMed (subtree); `deps/` holds
@@ -120,6 +148,39 @@ tools/run-espemu.sh
 | `P4_USB_BT` | USB Bluetooth adapters | - | - | - | on | - |
 | `LCD_SPI_MHZ` | LCD SPI clock (MHz) | - | 80 | 80 | - | - |
 | `LCD_ROTATE_180` | Rotate the LCD by 180 degrees | - | on | on | off | off |
+
+
+## Adding a board
+
+- Start from the closest board:
+  - SPI LCD (ST7789): reuse the P4 Nano code, as `boards/wt9234/` does.
+  - MIPI DSI LCD: copy `boards/waveshare_p4_7b/` (uses `components/p4_dsi/`).
+- Files:
+  - `boards/BOARD/CMakeLists.txt`: the board component.
+  - `boards/BOARD/Kconfig`: board symbol and panel values.
+  - `sdkconfig.BOARD.defaults`: board settings, applied after
+    `sdkconfig.p4.defaults`.
+  - Add `BOARD` to `PCSX_BOARD` in the top `CMakeLists.txt`.
+- Option names below drop `CONFIG_PCSX_` unless written in full.
+- Board functions: `p4_board_sd_power()` and `p4_board_interlace_modes()`.
+- SPI panel options: `LCD_SPI_MHZ`, `LCD_PIN_DC`, `LCD_PIN_RESET`,
+  `LCD_BGR`, `LCD_INVERT_COLORS`, `LCD_ROTATE_180`.
+- DSI panel:
+  - `DSI_NATIVE_WIDTH`, `DSI_NATIVE_HEIGHT`: panel size in scan
+    order.
+  - `DSI_ROTATION`: 0 for a landscape panel, 90 for a portrait panel
+    shown as landscape (P4C5). Add 180 with `LCD_ROTATE_180`.
+  - `p4_dsi_panel`: lanes, clock, timing, init commands, power and
+    backlight.
+  - `p4_dsi_touch_chip`: touch I2C address, reset, probe and read. Select
+    `P4_VIRTUAL_PAD` for the Virtual Pad.
+- Recommended settings:
+  - Keep `sdkconfig.p4.defaults`: dynamic recompiler, GPU thread, GPU
+    Approx Flat.
+  - `CONFIG_PCSX_PACE_GPU=y` (on for the P4C5).
+  - `CONFIG_PCSX_SD_LDO_CHAN=-1` when the card has its own supply.
+  - `CONFIG_PCSX_P4_WIFI` off without an ESP-Hosted 2.x co-processor.
+  - `CONFIG_ESP32P4_REV_MIN_*` for the chip revision.
 
 ## Use on the P4 boards
 
