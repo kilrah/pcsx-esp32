@@ -10,6 +10,8 @@
   - OSPTEK P4C5: 800x480 MIPI DSI LCD, touch panel, USB port.
   - Waveshare ESP32-P4-WIFI6-Touch-LCD-7B: 1024x600 MIPI DSI LCD, touch
     panel. Experimental; the hardware is untested.
+  - Guition JC1060P470: 1024x600 MIPI DSI LCD, touch
+    panel, SD Card
 - Features on the P4 boards:
   - RV32 dynamic recompiler on CPU0, GPU renderer (UNAI) on CPU1.
   - HLE BIOS; no BIOS file is needed.
