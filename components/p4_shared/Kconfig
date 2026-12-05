@@ -4,6 +4,11 @@ menu "PCSX P4 shared"
 config PCSX_WT9234
     bool
 
+# Set by the Guition JC1060P470 board (boards/guition_jc1060p470/Kconfig);
+# n on other boards.
+config PCSX_GUITION_JC1060P470
+    bool
+
 # The physical P4 boards build this component; the ESP-EMU backend does not.
 config PCSX_P4_BOARD
     bool
@@ -100,9 +105,20 @@ config PCSX_P4_AUDIO
     default y
     help
         ES8311 DAC (I2C0 SDA 7, SCL 8, address 0x18) and NS4150B amplifier
-        (enable GPIO 53) on I2S0 (MCLK 13, BCLK 12, WS 10, DOUT 9), 44100 Hz.
+        (enable PCSX_P4_AUDIO_AMPLIFIER_GPIO) on I2S0 (MCLK 13, BCLK 12,
+        WS 10, DOUT 9), 44100 Hz.
         Turns on frame pacing by default. Measurement configurations turn it
         off.
+
+config PCSX_P4_AUDIO_AMPLIFIER_GPIO
+    int "Speaker amplifier enable GPIO"
+    depends on PCSX_P4_AUDIO
+    range 0 54
+    default 11 if PCSX_GUITION_JC1060P470
+    default 53
+    help
+        The amplifier's enable pin, high to play: GPIO 53 on the P4 Nano,
+        P4C5 and Waveshare 7B, GPIO 11 on the JC1060P470.
 
 config PCSX_P4_AUDIO_CODEC_OPTIONAL
     bool "Keep the I2S output without a codec" if !PCSX_WT9234

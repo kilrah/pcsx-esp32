@@ -34,7 +34,7 @@
 #include "freertos/task.h"
 
 #define AUDIO_I2C_ADDRESS 0x18
-#define AUDIO_PIN_AMPLIFIER GPIO_NUM_53
+#define AUDIO_PIN_AMPLIFIER CONFIG_PCSX_P4_AUDIO_AMPLIFIER_GPIO
 /* I2S DMA: 2 buffers of AUDIO_I2S_FRAMES. */
 #define AUDIO_DMA_COUNT 2
 /* Bytes of all DMA buffers, also the size of the slots' frames */

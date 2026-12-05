@@ -1,0 +1,31 @@
+menu "PCSX Guition JC1060P470"
+
+# Declared in components/p4_shared/Kconfig: speaker amplifier on GPIO 11.
+config PCSX_GUITION_JC1060P470
+    bool
+    default y
+    select PCSX_VIDEO_RGB565
+    select PCSX_PROFILE_NO_DISC
+    select PCSX_PROFILE_NO_JSON
+    select PCSX_P4_VIRTUAL_PAD
+    select PCSX_P4_DSI
+
+# The panel is 1024x600 and shown as it is.
+config PCSX_DSI_NATIVE_WIDTH
+    int
+    default 1024
+
+config PCSX_DSI_NATIVE_HEIGHT
+    int
+    default 600
+
+config PCSX_DSI_ROTATION
+    int
+    default 180 if PCSX_LCD_ROTATE_180
+    default 0
+
+config PCSX_LCD_ROTATE_180
+    bool "Rotate the LCD by 180 degrees"
+    default n
+
+endmenu

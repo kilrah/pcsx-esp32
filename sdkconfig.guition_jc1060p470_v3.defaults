@@ -1,0 +1,10 @@
+# Guition JC1060P470-V3 (production ESP32-P4 v3.x), after
+# sdkconfig.guition_jc1060p470.defaults: 400 MHz CPU and PSRAM at 250 MHz,
+# the highest the IDF offers. Builds for chip v1.x and v3.x do not run on
+# each other.
+# CONFIG_ESP32P4_SELECTS_REV_LESS_V3 is not set
+CONFIG_ESP32P4_REV_MIN_300=y
+# CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360 is not set
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
+# CONFIG_SPIRAM_SPEED_200M is not set
+CONFIG_SPIRAM_SPEED_250M=y

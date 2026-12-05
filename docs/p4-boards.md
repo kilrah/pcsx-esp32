@@ -111,7 +111,8 @@ esptool --chip esp32p4 -p PORT write-flash \
 - Speaker (P4 Nano and P4C5, same pins): ES8311 DAC and NS4150B amplifier
   (`CONFIG_PCSX_P4_AUDIO`, default on). For the WT9234-TINY, see the WT9234-TINY notes above.
   - I2C0 SDA 7, SCL 8 (address 0x18); I2S0 MCLK 13, BCLK 12, WS 10, DOUT 9;
-    amplifier enable GPIO 53.
+    amplifier enable GPIO 53 (`CONFIG_PCSX_P4_AUDIO_AMPLIFIER_GPIO`; GPIO 11
+    on the JC1060P470).
   - 44100 Hz, the SPU's rate, with MCLK from the APLL. The boot log prints
     `Speaker: ES8311 44100 Hz, MCLK N Hz, volume N dB`.
   - The left and right channels are mixed for the one speaker.
